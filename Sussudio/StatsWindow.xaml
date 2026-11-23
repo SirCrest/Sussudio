@@ -80,7 +80,7 @@
                             <TextBlock x:Name="PreviewFpsValue" Text="—" Style="{StaticResource StatsValueStyle}" FontSize="26" />
                             <TextBlock Text="fps" Style="{StaticResource StatsLabelStyle}" />
                         </StackPanel>
-                        <TextBlock Text="Present-call cadence; not a scan-out measurement" Style="{StaticResource StatsLabelStyle}" FontSize="11" />
+                        <TextBlock Text="Measured at Present calls rather than display scan-out" Style="{StaticResource StatsLabelStyle}" FontSize="11" />
                         <StackPanel Orientation="Horizontal" Spacing="12">
                             <TextBlock x:Name="PreviewAvgValue" Text="— avg" Style="{StaticResource StatsValueStyle}" />
                             <TextBlock x:Name="PreviewP95Value" Text="— P95" Style="{StaticResource StatsValueStyle}" />
@@ -131,7 +131,7 @@
                 </Expander>
                 <Expander Header="Legacy health score" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                     <StackPanel Spacing="6">
-                        <TextBlock Text="A counter-based summary; use timing and warnings above to investigate hitches." Style="{StaticResource StatsLabelStyle}" />
+                        <TextBlock Text="A rough counter-based summary. Use the timing metrics and warnings above to diagnose hitches." Style="{StaticResource StatsLabelStyle}" />
                         <TextBlock x:Name="PerfScoreValue" Text="—" Style="{StaticResource StatsValueStyle}" />
                     </StackPanel>
                 </Expander>

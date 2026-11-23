@@ -169,7 +169,7 @@
                             </Grid>
                             <TextBlock x:Name="FrameTime_StatusValue"
                                        AutomationProperties.AutomationId="FrameTime_StatusValue"
-                                       Text="No preview frames · 10 s history"
+                                       Text="Waiting for preview frames · 10 s history"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                        FontSize="11" TextWrapping="Wrap" />
                             <TextBlock x:Name="FrameTime_LatencyValue" AutomationProperties.AutomationId="FrameTime_LatencyValue"
@@ -193,13 +193,13 @@
                                    Style="{ThemeResource SubtitleTextBlockStyle}"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                    HorizontalAlignment="Center"/>
-                        <TextBlock Text="Start preview (Ctrl+P), or choose a device in settings (Ctrl+D)"
+                        <TextBlock Text="Press Ctrl+P to start preview, or Ctrl+D to choose a capture device"
                                    Style="{ThemeResource CaptionTextBlockStyle}"
                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                                    HorizontalAlignment="Center"/>
                         <TextBlock x:Name="FlashbackKeepAliveHintText"
                                    AutomationProperties.AutomationId="FlashbackKeepAliveHintText"
-                                   Text="Flashback is still buffering, so the capture device stays in use"
+                                   Text="Flashback is still buffering, so the capture device remains active"
                                    Style="{ThemeResource CaptionTextBlockStyle}"
                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                                    HorizontalAlignment="Center"
@@ -249,12 +249,12 @@
                     </InfoBar.ActionButton>
                 </InfoBar>
 
-                <!-- Eviction is paused while a recording or export reads the buffer. -->
+                <!-- Eviction pauses while a recording or export is reading the buffer. -->
                 <InfoBar x:Name="DiskWarningInfoBar"
                          AutomationProperties.AutomationId="DiskWarningInfoBar"
                          Style="{StaticResource NoticeBannerStyle}"
                          Title="FLASHBACK STORAGE"
-                         Message="Flashback is keeping extra footage on disk while a recording or export runs. It trims back to the buffer length afterwards."
+                         Message="Flashback is holding extra footage on disk while a recording or export is in progress, and will trim back to your buffer length once it finishes."
                          Severity="Warning"
                          IsOpen="False"
                          IsClosable="False"/>
@@ -378,7 +378,7 @@
                                     </Grid>
                                     <TextBlock x:Name="Stats_SummaryRendererFpsValue" AutomationProperties.AutomationId="Stats_SummaryRendererFpsValue"
                                                Text="—" Style="{StaticResource DockStatsValueStyle}" FontSize="14" TextWrapping="Wrap"
-                                               ToolTipService.ToolTip="P99 equivalent FPS is 1000 divided by the P99 present interval. It is not an average of the slowest 1% of frames." />
+                                               ToolTipService.ToolTip="P99 equivalent FPS is 1,000 divided by the 99th-percentile present interval (not the average of the slowest 1% of frames)." />
                                     <TextBlock Text="Visual repeats in sampled crop" Style="{StaticResource DockStatsLabelStyle}" FontSize="11" Margin="0,3,0,0" />
                                     <TextBlock x:Name="Stats_SummaryVisualFpsValue" AutomationProperties.AutomationId="Stats_SummaryVisualFpsValue"
                                                Text="—" Style="{StaticResource DockStatsValueStyle}" FontSize="11" TextWrapping="Wrap" />
@@ -1002,7 +1002,7 @@
                                     x:Name="ApplyDeviceButton"
                                     AutomationProperties.AutomationId="ApplyDeviceButton"
                                     Click="ApplyDeviceButton_Click"
-                                    ToolTipService.ToolTip="Apply selected capture device"
+                                    ToolTipService.ToolTip="Switch to selected capture device"
                                     IsEnabled="False"
                                     Style="{StaticResource SettingsShelfIconButtonStyle}">
                                 <FontIcon Glyph="&#xE73E;" FontSize="13"/>
@@ -1011,7 +1011,7 @@
                                     x:Name="RefreshButton"
                                     AutomationProperties.AutomationId="RefreshButton"
                                     Click="RefreshButton_Click"
-                                    ToolTipService.ToolTip="Refresh device list"
+                                    ToolTipService.ToolTip="Scan for capture devices"
                                     Style="{StaticResource SettingsShelfIconButtonStyle}">
                                 <FontIcon Glyph="&#xE72C;" FontSize="13"/>
                             </Button>
@@ -1022,7 +1022,7 @@
                                       AutomationProperties.AutomationId="DeviceComboBox"
                                       HorizontalAlignment="Stretch"
                                       DisplayMemberPath="Name"
-                                      PlaceholderText="Select a capture device"/>
+                                      PlaceholderText="Choose a capture device"/>
                         </StackPanel>
                         <Grid Grid.Row="2" ColumnSpacing="6">
                             <Grid.ColumnDefinitions>
@@ -1083,7 +1083,7 @@
                                       HorizontalAlignment="Stretch"
                                       VerticalAlignment="Center"
                                       DisplayMemberPath="Name"
-                                      PlaceholderText="Select audio input"
+                                      PlaceholderText="Choose an audio input"
                                       IsEnabled="False"/>
                             <CheckBox x:Name="MicrophoneToggle"
                                       Grid.Row="1"
@@ -1096,7 +1096,7 @@
                                       HorizontalAlignment="Stretch"
                                       VerticalAlignment="Center"
                                       DisplayMemberPath="Name"
-                                      PlaceholderText="Select microphone"
+                                      PlaceholderText="Choose a microphone"
                                       IsEnabled="False"/>
                             <Slider x:Name="MicVolumeShelfSlider"
                                     Grid.Row="1" Grid.Column="2"
@@ -1334,12 +1334,12 @@
                                     Content="Apply"
                                     Height="30" Padding="10,0"
                                     VerticalAlignment="Center"
-                                    ToolTipService.ToolTip="Restart Flashback with these settings (clears the buffer)"
+                                    ToolTipService.ToolTip="Apply changes and restart Flashback (clears the current buffer)"
                                     Click="FlashbackApplyButton_Click"/>
                           </Grid>
                         </StackPanel>
                         <Grid Grid.Row="2" ColumnSpacing="6"
-                              ToolTipService.ToolTip="Decode Flashback playback on the GPU">
+                              ToolTipService.ToolTip="Use GPU hardware decoding for Flashback playback">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
@@ -1448,24 +1448,24 @@
                     <Button x:Name="FlashbackClearButton" AutomationProperties.AutomationId="FlashbackClearButton" Content="Clear" Height="28"
                             FontSize="11" Padding="8,0" CornerRadius="6"
                             Click="FlashbackClearButton_Click"
-                            ToolTipService.ToolTip="Clear in/out points"/>
+                            ToolTipService.ToolTip="Clear in and out points"/>
                     <Border Width="1" Height="16" Background="#30FFFFFF" Margin="4,0"/>
                     <Button x:Name="FlashbackPlayPauseButton" AutomationProperties.AutomationId="FlashbackPlayPauseButton" Width="36" Height="28"
                             Padding="0" CornerRadius="6"
                             Click="FlashbackPlayPauseButton_Click"
-                            ToolTipService.ToolTip="Play/Pause (Space)">
+                            ToolTipService.ToolTip="Play or pause (Space)">
                         <FontIcon x:Name="FlashbackPlayPauseIcon" Glyph="&#xE768;" FontSize="14"/>
                     </Button>
                     <Button x:Name="FlashbackGoLiveButton" AutomationProperties.AutomationId="FlashbackGoLiveButton" Content="Go live" Height="28"
                             FontSize="11" Padding="8,0" CornerRadius="6"
                             Foreground="#00CED1"
                             Click="FlashbackGoLiveButton_Click"
-                            ToolTipService.ToolTip="Return to live (L)"/>
+                            ToolTipService.ToolTip="Jump back to live (L)"/>
                     <Border Width="1" Height="16" Background="#30FFFFFF" Margin="4,0"/>
                     <Button x:Name="FlashbackExportButton" AutomationProperties.AutomationId="FlashbackExportButton" Height="28"
                             FontSize="11" Padding="8,0" CornerRadius="6"
                             Click="FlashbackExportButton_Click"
-                            ToolTipService.ToolTip="Export selection">
+                            ToolTipService.ToolTip="Export selected clip">
                         <StackPanel Orientation="Horizontal" Spacing="4">
                             <FontIcon Glyph="&#xE78C;" FontSize="12"/>
                             <TextBlock Text="Export" FontSize="11"/>
@@ -1474,7 +1474,7 @@
                     <Button x:Name="FlashbackSaveLast5mButton" AutomationProperties.AutomationId="FlashbackSaveLast5mButton" Content="Save last 5 min" Height="28"
                             FontSize="11" Padding="8,0" CornerRadius="6"
                             Click="FlashbackSaveLast5mButton_Click"
-                            ToolTipService.ToolTip="Save up to the last 5 minutes"/>
+                            ToolTipService.ToolTip="Save the last 5 minutes from Flashback"/>
                 </StackPanel>
 
                 <!-- Row 3: Export Progress -->
@@ -1844,7 +1844,7 @@
                             Width="36" Height="36"
                             Padding="0"
                             CornerRadius="8"
-                            ToolTipService.ToolTip="Device and output settings (Ctrl+D)">
+                            ToolTipService.ToolTip="Capture, audio, and output settings (Ctrl+D)">
                         <Button.KeyboardAccelerators>
                             <KeyboardAccelerator Key="D" Modifiers="Control"/>
                         </Button.KeyboardAccelerators>
@@ -1874,7 +1874,7 @@
                             Width="36" Height="36"
                             Padding="0"
                             CornerRadius="8"
-                            ToolTipService.ToolTip="Capture screenshot (Ctrl+Shift+S)">
+                            ToolTipService.ToolTip="Save a screenshot (Ctrl+Shift+S)">
                         <Button.KeyboardAccelerators>
                             <KeyboardAccelerator Key="S" Modifiers="Control,Shift"/>
                         </Button.KeyboardAccelerators>
@@ -1889,7 +1889,7 @@
                             Background="{ThemeResource RecordButtonBrush}"
                             BorderBrush="Transparent"
                             CornerRadius="18"
-                            ToolTipService.ToolTip="Start/stop recording (Ctrl+R)">
+                            ToolTipService.ToolTip="Start or stop recording (Ctrl+R)">
                         <Button.KeyboardAccelerators>
                             <KeyboardAccelerator Key="R" Modifiers="Control"/>
                         </Button.KeyboardAccelerators>
@@ -1961,7 +1961,7 @@
                                   AutomationProperties.AutomationId="HdrToggle"
                                   Height="32"
                                   Padding="8,0"
-                                  ToolTipService.ToolTip="HDR recording">
+                                  ToolTipService.ToolTip="10-bit HDR recording">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <FontIcon Glyph="&#xE706;" FontSize="14"/>
                             <TextBlock x:Name="HdrToggleLabel"
@@ -1976,7 +1976,7 @@
                                   IsChecked="True"
                                   Height="32"
                                   Padding="8,0"
-                                  ToolTipService.ToolTip="Record audio">
+                                  ToolTipService.ToolTip="Include audio in recordings">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <FontIcon Glyph="&#xE720;" FontSize="14"/>
                             <TextBlock x:Name="AudioRecordToggleLabel"
@@ -1990,7 +1990,7 @@
                     <ToggleButton x:Name="TrueHdrPreviewToggle"
                                   AutomationProperties.AutomationId="TrueHdrPreviewToggle"
                                   Height="32" Padding="8,0"
-                                  ToolTipService.ToolTip="True HDR preview">
+                                  ToolTipService.ToolTip="True HDR preview (render directly in HDR)">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <FontIcon Glyph="&#xE7B3;" FontSize="14"/>
                             <TextBlock x:Name="HdrPreviewToggleLabel" Text="HDR preview"
@@ -2002,7 +2002,7 @@
                                   AutomationProperties.AutomationId="AudioPreviewToggle"
                                   IsChecked="True"
                                   Height="32" Padding="8,0"
-                                  ToolTipService.ToolTip="Monitor source audio">
+                                  ToolTipService.ToolTip="Listen to live source audio">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <FontIcon Glyph="&#xE767;" FontSize="14"/>
                             <TextBlock x:Name="AudioPreviewToggleLabel" Text="Monitor"
@@ -2015,7 +2015,7 @@
                                   AutomationProperties.AutomationId="StatsToggle"
                                   Height="32"
                                   Padding="8,0"
-                                  ToolTipService.ToolTip="Frame statistics">
+                                  ToolTipService.ToolTip="Performance and capture stats">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <FontIcon Glyph="&#xE9D9;" FontSize="14"/>
                             <TextBlock x:Name="StatsToggleLabel"
@@ -2029,7 +2029,7 @@
                                   AutomationProperties.AutomationId="FrameTimeOverlayToggle"
                                   Height="32"
                                   Padding="8,0"
-                                  ToolTipService.ToolTip="Frame-time overlay">
+                                  ToolTipService.ToolTip="Live frame-time graph overlay">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <FontIcon Glyph="&#xE9D2;" FontSize="14"/>
                             <TextBlock x:Name="FrameTimeOverlayToggleLabel"
@@ -2044,7 +2044,7 @@
                                   AutomationProperties.AutomationId="FlashbackToggle"
                                   Height="32"
                                   Padding="8,0"
-                                  ToolTipService.ToolTip="Flashback timeline"
+                                  ToolTipService.ToolTip="Show Flashback timeline"
                                   Checked="FlashbackToggle_Checked"
                                   Unchecked="FlashbackToggle_Unchecked">
                         <StackPanel Orientation="Horizontal" Spacing="6">
@@ -2063,7 +2063,7 @@
                             VerticalAlignment="Center"
                             Width="36" Height="36"
                             Padding="0" CornerRadius="8"
-                            ToolTipService.ToolTip="Full screen (F11)">
+                            ToolTipService.ToolTip="Enter full screen (F11)">
                         <Button.KeyboardAccelerators>
                             <KeyboardAccelerator Key="F11"/>
                         </Button.KeyboardAccelerators>

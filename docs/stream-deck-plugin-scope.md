@@ -1,13 +1,13 @@
 # Stream Deck Plugin Scope
 
-> **Status: future roadmap.** No Stream Deck plugin is included in the current
-> signed portable prerelease ZIP. This document preserves the intended protocol
-> contract for a future implementation.
+> **Status: future roadmap.** A Stream Deck plugin is not included in the
+> current signed portable prerelease ZIP. This document captures the intended
+> protocol contract for a future implementation.
 
 ## Transport
 
-The Stream Deck plugin controls Sussudio through the existing named pipe
-automation server. Requests use the same JSON line envelope as the built-in
+The Stream Deck plugin communicates with Sussudio over the existing named-pipe
+automation server. Requests use the same JSON-line envelope as the built-in
 automation clients:
 
 ```json

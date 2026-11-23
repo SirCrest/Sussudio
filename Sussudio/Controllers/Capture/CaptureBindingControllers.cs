@@ -440,7 +440,7 @@ internal sealed class CaptureOptionBindingController
 internal static class CaptureOptionTooltipFormatter
 {
     // Matches the XAML tooltip, which a hint replaces while one applies.
-    public const string HdrToggleToolTip = "HDR recording";
+    public const string HdrToggleToolTip = "10-bit HDR recording";
     public const string HdrRecordingInSdrHint = "HDR was requested, but this recording is running in SDR.";
 
     public static string? BuildHdrHintText(string? resolutionHint, string? readinessHint, bool isRecording)

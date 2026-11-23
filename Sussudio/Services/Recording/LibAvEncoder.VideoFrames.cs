@@ -106,10 +106,10 @@ internal sealed unsafe partial class LibAvEncoder
             framesCtx->sw_format = options.IsP010 ? AVPixelFormat.AV_PIX_FMT_P010LE : AVPixelFormat.AV_PIX_FMT_NV12;
             framesCtx->width = options.Width;
             framesCtx->height = options.Height;
-            // initial_pool_size = 0: skip FFmpeg's internal pool. NV12/P010 texture arrays
-            // (ArraySize>1) fail with E_INVALIDARG on some GPUs, and FFmpeg's pool mechanism
-            // doesn't work with externally-provided individual textures. We manage our own
-            // pool of ArraySize=1 textures and construct AVFrames manually in SendGpuVideoFrame.
+            // initial_pool_size = 0 bypasses FFmpeg's internal pool: NV12/P010 texture arrays
+            // (ArraySize > 1) fail with E_INVALIDARG on some GPUs, and FFmpeg's pool does not
+            // support externally owned individual textures. Instead, we manage our own pool
+            // of ArraySize = 1 textures and populate AVFrames directly in SendGpuVideoFrame.
             framesCtx->initial_pool_size = 0;
 
             var d3d11FramesCtx = (AVD3D11VAFramesContext*)framesCtx->hwctx;
@@ -265,8 +265,8 @@ internal sealed unsafe partial class LibAvEncoder
         // Proactively check device health to fail fast rather than corrupt the recording.
         CheckDeviceRemoved(options.D3D11DevicePtr);
 
-        // Construct the AVFrame manually (bypass FFmpeg's pool which doesn't support
-        // individual textures). The pool texture outlives the frame, so use no-op free.
+        // Populate the AVFrame manually, bypassing FFmpeg's pool (which does not support
+        // individual textures). Pool textures outlive individual frames, so use a no-op free callback.
         ffmpeg.av_frame_unref(_hwFrame);
         _hwFrame->format = (int)AVPixelFormat.AV_PIX_FMT_D3D11;
         _hwFrame->width = options.Width;
@@ -274,7 +274,7 @@ internal sealed unsafe partial class LibAvEncoder
         _hwFrame->hw_frames_ctx = ffmpeg.av_buffer_ref(_hwFramesCtx);
         _hwFrame->data[0] = (byte*)poolTexture;
         _hwFrame->data[1] = (byte*)(nint)0; // subresource index = 0
-        // Create a buffer ref with no-op free so av_frame_unref doesn't release our pool texture
+        // Attach a buffer ref with a no-op free callback so av_frame_unref preserves our pool texture.
         _hwFrame->buf[0] = ffmpeg.av_buffer_create(
             (byte*)poolTexture, 0, HwPoolTextureFree, null, 0);
 

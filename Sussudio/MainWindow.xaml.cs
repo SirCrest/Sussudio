@@ -91,12 +91,12 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         SetupButtonHoverAnimations();
         SetupControlBarShadow();
 
-        // ESC key exits fullscreen
+        // Allow Esc to exit full-screen mode.
         ((FrameworkElement)Content).KeyDown += OnContentKeyDown;
 
         InitializeFullScreenController();
 
-        // Fullscreen overlay: show controls when mouse enters bottom hot zone
+        // Reveal the full-screen control overlay when the pointer enters the bottom edge.
         ((UIElement)Content).PointerMoved += OnFullScreenPointerActivity;
         FullScreenControlsOverlay.PointerEntered += OnFullScreenControlsPointerEntered;
         FullScreenControlsOverlay.PointerExited += OnFullScreenControlsPointerExited;
@@ -104,7 +104,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         PrepareLaunchEntranceInitialState();
         ApplyShellElevation();
 
-        // Refresh devices on load - use Loaded event to ensure XAML is fully parsed
+        // Defer initial device discovery until Loaded so XAML controls are fully initialized.
         var mainContent = (FrameworkElement)this.Content;
         mainContent.Loaded += MainWindow_Loaded;
         mainContent.SizeChanged += MainWindow_SizeChanged;
@@ -569,8 +569,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     {
         var audioPath = args.Role == WasapiWorkerRole.Playback ? "Audio monitoring" : "Audio capture";
         var message =
-            $"{audioPath} did not shut down safely, so Sussudio must close before its audio resources are reused. " +
-            "Sussudio is trying to save any recording in progress. The app closes when you select Close now, or after 10 seconds.";
+            $"{audioPath} did not shut down cleanly, so Sussudio needs to close before audio resources can be reused. " +
+            "Any recording in progress is being saved now. Select Close now to exit immediately, or Sussudio will close automatically in 10 seconds.";
         ViewModel.StatusText = StatusMessages.AudioShutdownTimedOut;
 
         Task emergencyCleanup;
@@ -592,7 +592,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             dialog = new ContentDialog
             {
                 XamlRoot = root.XamlRoot,
-                Title = "Sussudio must close",
+                Title = "Sussudio needs to close",
                 Content = message,
                 CloseButtonText = "Close now",
             };

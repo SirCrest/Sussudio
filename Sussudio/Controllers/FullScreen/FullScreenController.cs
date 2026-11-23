@@ -481,7 +481,7 @@ internal sealed class FullScreenController
         else
         {
             _context.FullScreenButtonIcon.Glyph = "\uE740";
-            ToolTipService.SetToolTip(_context.FullScreenButton, "Full screen (F11)");
+            ToolTipService.SetToolTip(_context.FullScreenButton, "Enter full screen (F11)");
             _context.FullScreenMenuItem.Text = "Full screen";
             if (_context.FullScreenMenuItem.Icon is FontIcon icon) icon.Glyph = "\uE740";
         }

@@ -139,13 +139,13 @@ public readonly struct RecordingStats
     public long TotalBytes => VideoBytes + AudioBytes;
 
     /// <summary>
-    /// True when the bytes come from the flashback buffer (estimated, not final file size).
+    /// True when byte counts come from the Flashback buffer (an estimate rather than the final file size).
     /// </summary>
     public bool IsFlashbackEstimate { get; }
 
     /// <summary>
-    /// True when the snapshot couldn't be computed (exception caught). Distinguishes
-    /// legitimate zero (no recording) from swallowed failure that previously read as zero.
+    /// True when the snapshot could not be computed due to a caught exception, distinguishing
+    /// a legitimate zero (no active recording) from a suppressed read failure.
     /// </summary>
     public bool IsFailure { get; }
 }
