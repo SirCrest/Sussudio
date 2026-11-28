@@ -1,6 +1,6 @@
 # AutomationClient
 
-Low-level command-line client for Sussudio's named-pipe JSON automation API. For
+Lightweight command-line transport for Sussudio's named-pipe automation API. For
 day-to-day operator and agent workflows, prefer `ssctl` (see [tools/README.md](../README.md)).
 
 ## Build
@@ -21,7 +21,7 @@ dotnet build tools/AutomationClient/AutomationClient.csproj -c Debug
 
 ## Notes
 
-- Pass commands by catalog name (`GetSnapshot`) or numeric ID; the client resolves names to the server's numeric command IDs automatically.
-- `--payload` must be a JSON object string.
-- `--payload-kv` can be repeated for quote-safe payload entries (`enabled=true`, `frameRate=60`, `format=HEVC (MP4)`).
+- Commands can be passed either by name (`GetSnapshot`) or by numeric ID; `AutomationClient` resolves names to the server's wire IDs automatically.
+- `--payload` expects a valid JSON object string.
+- `--payload-kv` can be repeated for shell-friendly, quote-safe parameters (`enabled=true`, `frameRate=60`, `format=HEVC (MP4)`).
 - Pass `--pipe` / `-p` to override `SUSSUDIO_AUTOMATION_PIPE` and the default `SussudioAutomation` pipe.

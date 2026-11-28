@@ -1,11 +1,11 @@
 # Tooling guide
 
-`tools/` owns runnable automation programs, hardware probes, and operational
-build, release, and validation helpers. Repository analysis and measurement
-workflows belong in purpose folders under `scripts/`, such as
+`tools/` contains Sussudio's runnable automation programs, hardware probes, and
+operational build, release, and validation helpers. Repository analysis and
+measurement workflows live in topic folders under `scripts/`, such as
 [dead-surface reports](../scripts/architecture/Report-DeadSurface.ps1)
 and [preview measurements](../scripts/performance/Measure-PreviewScenario.ps1).
-Keep helpers beside the program or workflow they serve.
+Keep supporting helpers alongside the program or workflow they serve.
 
 ## Buildable programs
 
@@ -13,42 +13,42 @@ These nine C# projects are included in [Sussudio.slnx](../Sussudio.slnx).
 
 | Project | Purpose |
 | --- | --- |
-| [ssctl](ssctl/ssctl.csproj) | Preferred automation CLI and diagnostic sessions. |
-| [McpServer](McpServer/McpServer.csproj) | MCP bridge to automation and diagnostics. |
+| [ssctl](ssctl/ssctl.csproj) | Primary automation CLI and diagnostic session runner. |
+| [McpServer](McpServer/McpServer.csproj) | MCP bridge exposing automation and diagnostics to AI agents. |
 | [AutomationClient](AutomationClient/AutomationClient.csproj) | Low-level named-pipe client; see its [usage guide](AutomationClient/README.md). |
 | [CoreAudioEndpointProbe](CoreAudioEndpointProbe/CoreAudioEndpointProbe.csproj) | Capture endpoint enumeration and volume-control probe. |
-| [EgavdsAudioProbe](EgavdsAudioProbe/EgavdsAudioProbe.csproj) | Audio routing and gain experiments through Elgato Studio's EGAVDeviceSupport DLL. |
-| [KsAudioNodeProbe](KsAudioNodeProbe/KsAudioNodeProbe.csproj) | Kernel Streaming audio node and control probes. |
-| [NativeXuAudioProbe](NativeXuAudioProbe/NativeXuAudioProbe.csproj) | Native extension-unit and AT command audio probes. |
+| [EgavdsAudioProbe](EgavdsAudioProbe/EgavdsAudioProbe.csproj) | Audio routing and gain experiments via Elgato Studio's `EGAVDeviceSupport` DLL. |
+| [KsAudioNodeProbe](KsAudioNodeProbe/KsAudioNodeProbe.csproj) | Kernel Streaming audio node and control probe. |
+| [NativeXuAudioProbe](NativeXuAudioProbe/NativeXuAudioProbe.csproj) | Native extension-unit (XU) and AT-command audio probe. |
 | [Sussudio.HdrLab](HdrLab/Sussudio.HdrLab/Sussudio.HdrLab.csproj) | WinRT P010 capture lab for testing HDR-capable video sources. |
 | [Sussudio.FfmpegEncodeLab](HdrLab/Sussudio.FfmpegEncodeLab/Sussudio.FfmpegEncodeLab.csproj) | FFmpeg encode and validation harness for HDR lab captures. |
 
-[RtkIoShim](RtkIoShim/rtk_io_shim.cpp) is a separate C++ DLL build. Its
+[RtkIoShim](RtkIoShim/rtk_io_shim.cpp) is a standalone C++ DLL build. Its
 [build.bat](RtkIoShim/build.bat) requires an x64 Visual Studio Developer Command
-Prompt and produces the RTK_IO shim; it is outside the C# solution build.
+Prompt and produces the `RTK_IO` shim outside the C# solution build.
 
 ## Shared source
 
-[Common](Common/) and [DiagnosticSession](DiagnosticSession/) have no project
-of their own. Both C# project files for `ssctl` and `McpServer` compile these
-folders through `Compile Include` globs:
+[Common](Common/) and [DiagnosticSession](DiagnosticSession/) do not have
+separate `.csproj` files. Both `ssctl` and `McpServer` compile these folders
+directly via `Compile Include` globs:
 
-- `Common/` owns shared snapshot formatting and the PresentMon process wrapper.
-- `DiagnosticSession/` owns scenario registration, execution, metrics, and reports.
+- `Common/` provides shared snapshot formatting and the PresentMon wrapper.
+- `DiagnosticSession/` handles scenario registration, execution, metrics, and reporting.
 
-An edit in either directory affects both binaries. Rebuild and validate both
-consumers after changing shared source. Automation wire contracts live in the
-separately referenced [Sussudio.Automation.Contracts](../Sussudio.Automation.Contracts/)
+Because both tools share these files, rebuild and validate both `ssctl` and
+`McpServer` after any change. Automation wire contracts live in the separately
+referenced [Sussudio.Automation.Contracts](../Sussudio.Automation.Contracts/)
 project.
 
 [Common/PresentMon/PresentMonProbe.cs](Common/PresentMon/PresentMonProbe.cs) is
-maintained wrapper code. The optional PresentMon executable downloaded into
-`tools/PresentMon/` is a local dependency.
+maintained wrapper code; the optional PresentMon binary downloaded into
+`tools/PresentMon/` is a local external dependency.
 
 `NativeXuAudioProbe` explicitly links the production capture model and native
-XU service sources listed in its project file. Its device model therefore stays
-identical to the app's model. The probe supplies a small Trace logging adapter
-suited to its console host; the app owns its file logger and background writer.
+XU service files listed in its project file, keeping its device model in lockstep
+with the app. The probe supplies a lightweight `Trace` logging adapter suited to
+a console host, while the desktop app owns its file logger and background writer.
 
 ## Operational scripts
 
@@ -61,6 +61,6 @@ Existing entry-point paths stay stable for callers and release documentation.
 | Live automation | [send-automation-command.ps1](send-automation-command.ps1), [automation-snapshot-smoke.ps1](automation-snapshot-smoke.ps1), [capture-rewrite-live-baseline.ps1](capture-rewrite-live-baseline.ps1) |
 | Recording validation | [validate_hdr.ps1](validate_hdr.ps1), [verify-dedicated-libav-recording.ps1](verify-dedicated-libav-recording.ps1) |
 
-The packaging entry point loads its adjacent `release/` helpers. Add new
-operational helpers beside their owning tool or workflow; add repository
-analysis and measurement scripts under `scripts/<purpose>/`.
+The packaging entry point loads its adjacent `release/` helpers. Place new
+operational helpers beside the tool or workflow they support, and place
+repository analysis or measurement scripts under `scripts/<purpose>/`.

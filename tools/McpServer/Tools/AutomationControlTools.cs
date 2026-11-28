@@ -15,18 +15,18 @@ namespace McpServer.Tools;
 // bitrate, and decoder count.
 public static class CaptureSettingsTools
 {
-    [McpServerTool, Description("Apply provided capture settings in this order: resolution, frame rate, video format override, recording format, quality, custom bitrate, preset, split encode mode, MJPEG decoder count. Stops at the first failure; earlier changes remain applied.")]
+    [McpServerTool, Description("Apply the provided capture settings in order: resolution, frame rate, video format override, recording format, quality, custom bitrate, preset, split-encode mode, and MJPEG decoder count. Stops at the first failure; earlier changes remain applied.")]
     public static async Task<CallToolResult> configure_capture(
         PipeClient pipeClient,
-        [Description("Recording resolution, for example 3840x2160")] string? resolution = null,
-        [Description("Frame rate in fps, for example 60")] double? frameRate = null,
-        [Description("Video format override, for example Auto, MJPG, NV12, or P010")] string? videoFormat = null,
-        [Description("Recording format, for example Hevc")] string? format = null,
-        [Description("Quality preset, for example High")] string? quality = null,
-        [Description("Custom bitrate in Mbps")] double? bitrateMbps = null,
-        [Description("Encoder preset, for example P5 or Quality")] string? preset = null,
-        [Description("Split encode mode, for example Auto or ForcedOn")] string? splitEncodeMode = null,
-        [Description("Number of MJPEG decoders to use for CPU MJPEG mode")] int? mjpegDecoderCount = null,
+        [Description("Recording resolution, such as 3840x2160.")] string? resolution = null,
+        [Description("Frame rate in fps, such as 60.")] double? frameRate = null,
+        [Description("Video format override, such as Auto, MJPG, NV12, or P010.")] string? videoFormat = null,
+        [Description("Recording format, such as HEVC, AV1, or H.264.")] string? format = null,
+        [Description("Quality preset, such as High.")] string? quality = null,
+        [Description("Custom bitrate in Mbps.")] double? bitrateMbps = null,
+        [Description("Encoder preset, such as P5 or Quality.")] string? preset = null,
+        [Description("Split-encode mode, such as Auto or ForcedOn.")] string? splitEncodeMode = null,
+        [Description("Number of parallel MJPEG decode threads to use in CPU MJPEG mode.")] int? mjpegDecoderCount = null,
         CancellationToken cancellationToken = default)
         => await ToolCommandFormatter.ExecuteBatchResultAsync(
                 pipeClient,
@@ -49,17 +49,17 @@ public static class CaptureSettingsTools
 // MCP tools for refreshing and selecting capture/audio/microphone devices.
 public static class DeviceTools
 {
-    [McpServerTool, Description("Apply requested device changes in this order: refresh the list, select capture device, select audio input, select microphone, toggle custom audio input. Stops at the first failure; earlier changes remain applied.")]
+    [McpServerTool, Description("Apply the requested device changes in order: refresh the device list, select the capture device, select the audio input, select the microphone, and toggle custom audio input. Stops at the first failure; earlier changes remain applied.")]
     public static async Task<CallToolResult> configure_device(
         PipeClient pipeClient,
-        [Description("Capture device id to select")] string? deviceId = null,
-        [Description("Capture device name to select when id is unknown")] string? deviceName = null,
-        [Description("Audio input device id to select")] string? audioDeviceId = null,
-        [Description("Audio input device name to select when id is unknown")] string? audioDeviceName = null,
-        [Description("Microphone device id to select")] string? microphoneDeviceId = null,
-        [Description("Microphone device name to select when id is unknown")] string? microphoneDeviceName = null,
-        [Description("Refresh the device list before making selections")] bool refresh = false,
-        [Description("Enable or disable custom audio input")] bool? customAudioInput = null,
+        [Description("Capture device ID to select.")] string? deviceId = null,
+        [Description("Capture device name to select when the ID is unknown.")] string? deviceName = null,
+        [Description("Audio input device ID to select.")] string? audioDeviceId = null,
+        [Description("Audio input device name to select when the ID is unknown.")] string? audioDeviceName = null,
+        [Description("Microphone device ID to select.")] string? microphoneDeviceId = null,
+        [Description("Microphone device name to select when the ID is unknown.")] string? microphoneDeviceName = null,
+        [Description("Refresh the device list before applying selections.")] bool refresh = false,
+        [Description("Enable or disable custom audio input.")] bool? customAudioInput = null,
         CancellationToken cancellationToken = default)
         => await ToolCommandFormatter.ExecuteBatchResultAsync(
                 pipeClient,
@@ -116,16 +116,16 @@ public static class CaptureOptionsTools
 // MCP tools for pipeline/debug knobs that affect capture and preview behavior.
 public static class PipelineSettingsTools
 {
-    [McpServerTool, Description("Apply provided pipeline settings in this order: HDR, true HDR preview, audio capture, audio preview, microphone recording, microphone volume, output path. Stops at the first failure; earlier changes remain applied.")]
+    [McpServerTool, Description("Apply the provided pipeline settings in order: HDR, true HDR preview, audio capture, audio preview, microphone recording, microphone volume, and output path. Stops at the first failure; earlier changes remain applied.")]
     public static async Task<CallToolResult> configure_pipeline(
         PipeClient pipeClient,
-        [Description("Enable or disable HDR")] bool? hdrEnabled = null,
-        [Description("Enable or disable audio capture")] bool? audioEnabled = null,
-        [Description("Enable or disable audio preview")] bool? audioPreviewEnabled = null,
-        [Description("Enable or disable microphone recording")] bool? microphoneEnabled = null,
-        [Description("Selected microphone endpoint volume percentage from 0 to 100")] double? microphoneVolumePercent = null,
-        [Description("Enable or disable true HDR preview (GPU HDR tone-mapping). Must stop preview first.")] bool? trueHdrPreviewEnabled = null,
-        [Description("Output folder path for recordings")] string? outputPath = null,
+        [Description("Enable or disable HDR recording.")] bool? hdrEnabled = null,
+        [Description("Enable or disable audio capture.")] bool? audioEnabled = null,
+        [Description("Enable or disable live audio monitoring.")] bool? audioPreviewEnabled = null,
+        [Description("Enable or disable microphone recording.")] bool? microphoneEnabled = null,
+        [Description("Selected microphone endpoint volume percentage from 0 to 100.")] double? microphoneVolumePercent = null,
+        [Description("Enable or disable true HDR preview (direct GPU HDR presentation). Stop preview before changing.")] bool? trueHdrPreviewEnabled = null,
+        [Description("Output folder path for recordings.")] string? outputPath = null,
         CancellationToken cancellationToken = default)
         => await ToolCommandFormatter.ExecuteBatchResultAsync(
                 pipeClient,
@@ -140,10 +140,10 @@ public static class PipelineSettingsTools
                 ToolCommandFormatter.Optional(AutomationCommandKind.SetOutputPath, AutomationPayloadKeys.OutputPath, outputPath))
             .ConfigureAwait(false);
 
-    [McpServerTool, Description("Set device audio mode to HDMI or analog")]
+    [McpServerTool, Description("Set the capture device audio input mode to HDMI or analog.")]
     public static async Task<CallToolResult> configure_audio_mode(
         PipeClient pipeClient,
-        [Description("Audio mode: hdmi or analog")] string mode,
+        [Description("Audio mode: hdmi or analog.")] string mode,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -156,10 +156,10 @@ public static class PipelineSettingsTools
         return await ToolCommandFormatter.ExecuteAndFormatResultAsync(pipeClient, AutomationCommandKind.SetDeviceAudioMode, payload, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
-    [McpServerTool, Description("Set analog audio input gain (0-100%)")]
+    [McpServerTool, Description("Set the analog audio input gain (0-100%).")]
     public static async Task<CallToolResult> configure_analog_gain(
         PipeClient pipeClient,
-        [Description("Gain value as a percentage (0-100)")] double gainPercent,
+        [Description("Gain percentage from 0 to 100.")] double gainPercent,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -172,15 +172,15 @@ public static class PipelineSettingsTools
 [McpServerToolType]
 public static class WindowTools
 {
-    [McpServerTool, Description("Control the application window: minimize, maximize, restore, close (requires arm_close), snap_left, snap_right, snap_top_left, snap_top_right, snap_bottom_left, snap_bottom_right, center, move (requires x,y), resize (requires width,height)")]
+    [McpServerTool, Description("Control the application window: minimize, maximize, restore, close (requires arm_close), snap_left, snap_right, snap_top_left, snap_top_right, snap_bottom_left, snap_bottom_right, center, move (requires x and y), or resize (requires width and height).")]
     public static async Task<CallToolResult> window_action(
         PipeClient pipeClient,
-        [Description("Window action: minimize, maximize, restore, close, snap_left, snap_right, snap_top_left, snap_top_right, snap_bottom_left, snap_bottom_right, center, move, resize")] string action,
-        [Description("Arm window close before sending a close action")] bool armClose = false,
-        [Description("X position in pixels (required for move)")] int? x = null,
-        [Description("Y position in pixels (required for move)")] int? y = null,
-        [Description("Width in pixels (required for resize)")] int? width = null,
-        [Description("Height in pixels (required for resize)")] int? height = null,
+        [Description("Window action: minimize, maximize, restore, close, snap_left, snap_right, snap_top_left, snap_top_right, snap_bottom_left, snap_bottom_right, center, move, or resize.")] string action,
+        [Description("Arm window close before sending a close action.")] bool armClose = false,
+        [Description("X position in pixels (required for move).")] int? x = null,
+        [Description("Y position in pixels (required for move).")] int? y = null,
+        [Description("Width in pixels (required for resize).")] int? width = null,
+        [Description("Height in pixels (required for resize).")] int? height = null,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -223,10 +223,10 @@ public static class WindowTools
         return McpToolResultFactory.FromResponse(actionResponse, string.Join(Environment.NewLine, results));
     }
 
-    [McpServerTool, Description("Enter or exit full-screen mode")]
+    [McpServerTool, Description("Enter or exit full-screen mode.")]
     public static async Task<CallToolResult> set_full_screen(
         PipeClient pipeClient,
-        [Description("True to enter full-screen mode, false to exit")] bool enabled,
+        [Description("True to enter full-screen mode, false to exit.")] bool enabled,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -238,7 +238,7 @@ public static class WindowTools
             .ConfigureAwait(false);
     }
 
-    [McpServerTool, Description("Open the current recordings output folder in Explorer")]
+    [McpServerTool, Description("Open the current recordings output folder in File Explorer.")]
     public static async Task<CallToolResult> open_recordings_folder(PipeClient pipeClient, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -252,15 +252,15 @@ public static class WindowTools
 }
 
 [McpServerToolType]
-// MCP tools for UI-only settings like stats visibility and window layout.
+// MCP tools for UI-only settings such as stats visibility and overlay state.
 public static class UiSettingsTools
 {
-    [McpServerTool, Description("Apply provided UI settings in this order: show-all compatibility acknowledgement (no-op), preview monitoring volume, stats panel visibility. Stops at the first failure; earlier changes remain applied.")]
+    [McpServerTool, Description("Apply the provided UI settings in order: show-all compatibility acknowledgement (no-op), preview monitoring volume, and stats panel visibility. Stops at the first failure; earlier changes remain applied.")]
     public static async Task<CallToolResult> configure_ui(
         PipeClient pipeClient,
         [Description("Compatibility setting. Show-all capture options are always enabled; provided values are acknowledged as a no-op.")] bool? showAllCaptureOptions = null,
-        [Description("Preview volume percentage from 0 to 100")] double? previewVolumePercent = null,
-        [Description("Show or hide the stats panel")] bool? statsVisible = null,
+        [Description("Preview monitoring volume percentage from 0 to 100.")] double? previewVolumePercent = null,
+        [Description("Show or hide the performance stats panel.")] bool? statsVisible = null,
         CancellationToken cancellationToken = default)
         => await ToolCommandFormatter.ExecuteBatchResultAsync(
                 pipeClient,
@@ -271,10 +271,10 @@ public static class UiSettingsTools
                 ToolCommandFormatter.Optional(AutomationCommandKind.SetStatsVisible, AutomationPayloadKeys.Visible, statsVisible))
             .ConfigureAwait(false);
 
-    [McpServerTool, Description("Show or hide the settings panel")]
+    [McpServerTool, Description("Show or hide the settings shelf.")]
     public static async Task<CallToolResult> configure_settings_panel(
         PipeClient pipeClient,
-        [Description("True to show the settings panel, false to hide it")] bool visible,
+        [Description("True to show the settings shelf, false to hide it.")] bool visible,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -282,10 +282,10 @@ public static class UiSettingsTools
         return await ToolCommandFormatter.ExecuteAndFormatResultAsync(pipeClient, AutomationCommandKind.SetSettingsVisible, payload, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
-    [McpServerTool, Description("Show or hide the frametime graph overlay")]
+    [McpServerTool, Description("Show or hide the live frame-time graph overlay.")]
     public static async Task<CallToolResult> configure_frametime_graph(
         PipeClient pipeClient,
-        [Description("True to show the frametime graph, false to hide it")] bool visible,
+        [Description("True to show the frame-time graph overlay, false to hide it.")] bool visible,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -293,10 +293,10 @@ public static class UiSettingsTools
         return await ToolCommandFormatter.ExecuteAndFormatResultAsync(pipeClient, AutomationCommandKind.SetFrameTimeOverlayVisible, payload, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
-    [McpServerTool, Description("Show or hide the Flashback timeline UI")]
+    [McpServerTool, Description("Show or hide the Flashback timeline panel.")]
     public static async Task<CallToolResult> configure_flashback_timeline(
         PipeClient pipeClient,
-        [Description("True to show the Flashback timeline, false to hide it")] bool visible,
+        [Description("True to show the Flashback timeline, false to hide it.")] bool visible,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -304,11 +304,11 @@ public static class UiSettingsTools
         return await ToolCommandFormatter.ExecuteAndFormatResultAsync(pipeClient, AutomationCommandKind.SetFlashbackTimelineVisible, payload, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
-    [McpServerTool, Description("Show or hide a specific stats section by name")]
+    [McpServerTool, Description("Show or hide a specific stats section by name.")]
     public static async Task<CallToolResult> configure_stats_section(
         PipeClient pipeClient,
-        [Description("Section name (e.g. Capture, Audio, Pipeline, Recording, Flashback, Performance, Memory, Preview, Source)")] string section,
-        [Description("True to show the section, false to hide it")] bool visible,
+        [Description("Section name (for example Capture, Audio, Pipeline, Recording, Flashback, Performance, Memory, Preview, or Source).")] string section,
+        [Description("True to show the section, false to hide it.")] bool visible,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -322,13 +322,13 @@ public static class UiSettingsTools
 }
 
 [McpServerToolType]
-// MCP tools for preview start/stop and preview-related toggles.
+// MCP tools for starting and stopping the live preview.
 public static class PreviewTools
 {
-    [McpServerTool, Description("Start or stop the live preview")]
+    [McpServerTool, Description("Start or stop the live preview.")]
     public static async Task<CallToolResult> control_preview(
         PipeClient pipeClient,
-        [Description("True to start preview, false to stop")] bool enabled,
+        [Description("True to start preview, false to stop.")] bool enabled,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -350,10 +350,10 @@ public static class PreviewTools
 // MCP tools for starting and stopping user recordings.
 public static class RecordingTools
 {
-    [McpServerTool, Description("Start or stop recording")]
+    [McpServerTool, Description("Start or stop recording.")]
     public static async Task<CallToolResult> control_recording(
         PipeClient pipeClient,
-        [Description("True to start recording, false to stop")] bool enabled,
+        [Description("True to start recording, false to stop.")] bool enabled,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -378,12 +378,12 @@ public static class WaitTools
 {
     private const int ResponseTimeoutBufferMs = 5000;
 
-    [McpServerTool, Description("Wait for a condition to be met. Blocks until satisfied or timeout. Conditions: PreviewFramesActive, PreviewRendererHealthy, AudioSignalPresent, RecordingFileGrowing, RecordingStopped, VerificationReady, HdrModeApplied, PerformancePerfectionMet, HdrVerificationReady, AudioFramesFlowing, VideoFramesFlowing")]
+    [McpServerTool, Description("Wait until a condition is met or the timeout expires. Conditions: PreviewFramesActive, PreviewRendererHealthy, AudioSignalPresent, RecordingFileGrowing, RecordingStopped, VerificationReady, HdrModeApplied, PerformancePerfectionMet, HdrVerificationReady, AudioFramesFlowing, and VideoFramesFlowing.")]
     public static async Task<CallToolResult> wait_for_condition(
         PipeClient pipeClient,
-        [Description("Condition name to wait for")] string condition,
-        [Description("Timeout in milliseconds (default: 10000)")] int timeoutMs = 10000,
-        [Description("Polling interval in milliseconds (default: 250)")] int pollMs = 250,
+        [Description("Condition name to wait for.")] string condition,
+        [Description("Timeout in milliseconds (default: 10000).")] int timeoutMs = 10000,
+        [Description("Polling interval in milliseconds (default: 250).")] int pollMs = 250,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -430,7 +430,7 @@ public static class FlashbackTools
     [McpServerTool, Description("Enable or disable the Flashback rolling buffer. Disable it before dedicated LibAv recording verification.")]
     public static async Task<CallToolResult> flashback_enabled(
         PipeClient pipeClient,
-        [Description("True to enable Flashback, false to disable it")] bool enabled,
+        [Description("True to enable Flashback, false to disable it.")] bool enabled,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -453,11 +453,11 @@ public static class FlashbackTools
             .ConfigureAwait(false);
     }
 
-    [McpServerTool, Description("Apply provided Flashback settings in this order: rolling-buffer duration, then GPU decode. Stops at the first failure; earlier changes remain applied. Use flashback_apply to restart manually when needed.")]
+    [McpServerTool, Description("Apply the provided Flashback settings in order: rolling-buffer duration, then GPU decode. Stops at the first failure; earlier changes remain applied. Call flashback_apply to restart Flashback when needed.")]
     public static async Task<CallToolResult> flashback_settings(
         PipeClient pipeClient,
-        [Description("Rolling-buffer duration in minutes. Allowed values: 1, 2, 5, 10, 15, 30.")] int? bufferMinutes = null,
-        [Description("True to enable Flashback GPU decode, false to disable it")] bool? gpuDecode = null,
+        [Description("Rolling-buffer duration in minutes. Allowed values: 1, 2, 5, 10, 15, or 30.")] int? bufferMinutes = null,
+        [Description("True to enable Flashback GPU decode, false to disable it.")] bool? gpuDecode = null,
         CancellationToken cancellationToken = default)
         => await ToolCommandFormatter.ExecuteBatchResultAsync(
                 pipeClient,
@@ -467,7 +467,7 @@ public static class FlashbackTools
                 ToolCommandFormatter.Optional(AutomationCommandKind.SetFlashbackGpuDecode, AutomationPayloadKeys.Enabled, gpuDecode))
             .ConfigureAwait(false);
 
-    [McpServerTool, Description("List all flashback buffer segments with their file paths, durations, and frame counts")]
+    [McpServerTool, Description("List all Flashback buffer segments with their file paths, durations, and frame counts.")]
     public static async Task<CallToolResult> flashback_segments(PipeClient pipeClient, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -484,11 +484,11 @@ public static class FlashbackTools
         return McpToolResultFactory.FromResponse(response, builder.ToString().TrimEnd());
     }
 
-    [McpServerTool, Description("Control flashback playback: play, pause, go_live, seek, begin_scrub, update_scrub, end_scrub, set_in_point, set_out_point, or clear_in_out_points")]
+    [McpServerTool, Description("Control Flashback playback and markers: play, pause, go_live, seek, begin_scrub, update_scrub, end_scrub, set_in_point, set_out_point, or clear_in_out_points.")]
     public static async Task<CallToolResult> flashback_action(
         PipeClient pipeClient,
-        [Description("Action: play, pause, go_live, seek, begin_scrub, update_scrub, end_scrub, set_in_point, set_out_point, clear_in_out_points")] string action,
-        [Description("Position in milliseconds (required for seek, begin_scrub, and update_scrub; optional for end_scrub)")] double? positionMs = null,
+        [Description("Action: play, pause, go_live, seek, begin_scrub, update_scrub, end_scrub, set_in_point, set_out_point, or clear_in_out_points.")] string action,
+        [Description("Position in milliseconds (required for seek, begin_scrub, and update_scrub; optional for end_scrub).")] double? positionMs = null,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -540,13 +540,13 @@ public static class FlashbackTools
             .ConfigureAwait(false);
     }
 
-    [McpServerTool, Description("Export flashback buffer to an MP4 file. Exports the most recent N seconds of the rolling buffer. Refuses to overwrite an existing destination file; choose a path that does not exist.")]
+    [McpServerTool, Description("Export the Flashback rolling buffer to an MP4 file (either the most recent N seconds or the active in/out selection). Refuses to overwrite an existing file; choose a destination path that does not exist.")]
     public static async Task<CallToolResult> flashback_export(
         PipeClient pipeClient,
-        [Description("Number of seconds to export from the buffer (default: 300)")] double seconds = 300,
-        [Description("Output file path (default: temp/flashback_export_<timestamp>.mp4)")] string? outputPath = null,
-        [Description("True to export the current in/out selection instead of the most recent N seconds")] bool useSelectionRange = false,
-        [Description("Deprecated compatibility flag. Existing destinations are refused even when this is true.")] bool force = false,
+        [Description("Number of recent seconds to export from the buffer (default: 300).")] double seconds = 300,
+        [Description("Output file path (default: temp/flashback_export_<timestamp>.mp4).")] string? outputPath = null,
+        [Description("True to export the active in/out selection instead of the most recent N seconds.")] bool useSelectionRange = false,
+        [Description("Deprecated compatibility flag. Existing destination files are never overwritten, even when true.")] bool force = false,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -594,7 +594,7 @@ public static class FlashbackTools
 // MCP tools for verifying recordings and exported Flashback files.
 public static class VerificationTools
 {
-    [McpServerTool, Description("Run ffprobe validation on the last recording. Checks codec, resolution, HDR metadata parity.")]
+    [McpServerTool, Description("Run ffprobe validation on the most recent recording, checking codec, resolution, and HDR metadata parity.")]
     public static async Task<CallToolResult> verify_recording(PipeClient pipeClient, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -609,10 +609,10 @@ public static class VerificationTools
         return McpToolResultFactory.FromResponse(response, BuildRecordingVerificationText(response, verification, message));
     }
 
-    [McpServerTool, Description("Run programmatic assertions against the current app state snapshot. Each assertion has a field name, operator (eq/neq/gt/gte/lt/lte/contains), and expected value.")]
+    [McpServerTool, Description("Run programmatic assertions against the current application state snapshot. Each assertion specifies a field name, operator (eq, neq, gt, gte, lt, lte, or contains), and expected value.")]
     public static async Task<CallToolResult> assert_snapshot(
         PipeClient pipeClient,
-        [Description("JSON array of assertion objects with field, op, value")] string assertions,
+        [Description("JSON array of assertion objects with field, op, and value properties.")] string assertions,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -630,11 +630,11 @@ public static class VerificationTools
         return McpToolResultFactory.FromResponse(response, BuildSnapshotAssertionText(response));
     }
 
-    [McpServerTool, Description("Run ffprobe validation on an arbitrary file path. Checks codec, resolution, HDR metadata.")]
+    [McpServerTool, Description("Run ffprobe validation on an arbitrary media file, checking codec, resolution, and HDR metadata.")]
     public static async Task<CallToolResult> verify_file(
         PipeClient pipeClient,
-        [Description("Absolute path to the media file to verify")] string filePath,
-        [Description("Optional verifier profile, e.g. flashback-export for Flashback exports whose codec may differ from the selected recording format.")] string? verificationProfile = null,
+        [Description("Absolute path to the media file to verify.")] string filePath,
+        [Description("Optional verifier profile, such as flashback-export for Flashback exports whose codec may differ from the selected recording format.")] string? verificationProfile = null,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

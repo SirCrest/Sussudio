@@ -282,11 +282,10 @@ public static class Logger
     private static long _droppedLogMessages;
     private static long _unreportedDroppedLogMessages;
 
-    // Categorized init outcome so callers can distinguish "log file isn't being
-    // written" from "log file rotation failed but writer started anyway".
-    // Keeps initialization non-throwing by recording failure
-    // rather than rethrowing. AccessViolationException remains uncatchable per
-    // CLAUDE.md — this enum only covers ordinary I/O.
+    // Categorized initialization outcome so callers can distinguish between
+    // a log file that cannot be opened and a background writer that failed to start.
+    // Initialization stays non-throwing by recording I/O failures here; fatal
+    // runtime faults such as AccessViolationException remain uncatchable.
     public enum LoggerInitState
     {
         NotInitialized = 0,

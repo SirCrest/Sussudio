@@ -727,8 +727,8 @@ internal static class CaptureSettingsProjectionBuilder
                IsFourKHighFrameRateMjpegCandidate(input.SelectedFormat, input.IsHdrEnabled);
     }
 
-    // The UVC driver reports NV12 at 4K/100fps+, but it's actually CPU-decoded MJPG
-    // that drops frames; forcing raw MJPG lets MF use GPU DXVA decode instead.
+    // The UVC driver advertises NV12 at 4K/100+ fps, but internally CPU-decodes MJPG
+    // and drops frames; requesting raw MJPG lets Media Foundation use GPU DXVA decode instead.
     private static bool IsFourKHighFrameRateMjpegCandidate(MediaFormat? format, bool isHdrEnabled)
         => format != null &&
            !isHdrEnabled &&

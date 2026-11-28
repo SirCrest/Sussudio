@@ -125,8 +125,8 @@ internal sealed class LaunchEntranceAnimationController
         var easing = new CubicEase { EasingMode = EasingMode.EaseOut };
         var easingIn = new CubicEase { EasingMode = EasingMode.EaseIn };
 
-        // Phase 0: grey window settles in first; title and loading text bloom in
-        // shortly after so the entrance feels staged rather than slapped down.
+        // Phase 0: let the dark window settle first, then fade the title and loading
+        // phrase in shortly afterward so startup feels composed rather than abrupt.
         var contentFadeIn = new DoubleAnimation
         {
             From = 0,

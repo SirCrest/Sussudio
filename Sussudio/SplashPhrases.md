@@ -1,15 +1,16 @@
 # Splash Loading Phrases
 
-The intro splash picks a random phrase from this list and rotates through more
-while the app finishes loading. Edit freely — one phrase per line.
+During startup, the intro splash picks a random phrase from this list and cycles
+through additional lines while Sussudio finishes initializing. Feel free to edit
+or add your own — one phrase per line.
 
-Rules:
-- Phrases must live under a `## ` section heading. Anything before the first
+Formatting rules:
+- Phrases must appear under a `## ` section heading. Everything before the first
   `## ` heading is treated as documentation and ignored.
-- Lines starting with `#` are ignored (headings/comments).
+- Lines starting with `#` are ignored (headings and comments).
 - Blank lines are ignored.
-- Leading `-`, `*`, or `+` bullets are stripped.
-- Do **not** include the trailing `...` — the app appends it.
+- Leading `-`, `*`, or `+` bullet markers are stripped automatically.
+- Omit the trailing `...` — Sussudio appends it for you.
 
 ## Phrases
 

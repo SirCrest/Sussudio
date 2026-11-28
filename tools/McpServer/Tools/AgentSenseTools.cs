@@ -13,12 +13,12 @@ namespace McpServer.Tools;
 // ambiguous target, the analysis of a silent capture), because that evidence is how the agent recovers.
 public static class AgentSenseTools
 {
-    [McpServerTool(UseStructuredContent = true), Description("Listen to what Sussudio actually renders: records the app's own audio output for a few seconds (Windows process loopback of this process, mixed before the endpoint, so system sounds and other apps are excluded) and returns an analysis: RMS and peak dBFS per channel, channel balance, clipping, clicks, dropouts, packet discontinuities, a verdict and plain-language findings. outputPath also saves the capture as a float WAV. measureLatency estimates the delay from capture delivery to the mixer by correlating the app's capture-delivery tap with the loopback signal; it excludes device input latency and endpoint output latency (the response states this scope). Silence is reported as status no-audio-rendered (a failed call that still returns the analysis), never as a pass; turn the preview audio on first. Needs Windows 10 build 20348 or later.")]
+    [McpServerTool(UseStructuredContent = true), Description("Listen to Sussudio's rendered audio output via Windows process loopback (pre-endpoint mix of this process only, excluding system sounds and other apps). Returns RMS and peak dBFS per channel, channel balance, clipping, clicks, dropouts, packet discontinuities, a verdict, and plain-language findings. Optionally saves a float32 WAV to outputPath. Setting measureLatency estimates capture-delivery-to-mixer delay by correlating the capture-delivery tap with loopback audio (excluding hardware input and endpoint output latency). Silence returns status no-audio-rendered as a failed call while keeping the analysis; enable preview audio first. Requires Windows 10 build 20348 or later.")]
     public static async Task<CallToolResult> listen_audio_output(
         PipeClient pipeClient,
-        [Description("Capture length in seconds, 0.5 to 30 (default 5). Out-of-range values are rejected, not clamped.")] double? seconds = null,
+        [Description("Capture duration in seconds, from 0.5 to 30 (default: 5). Out-of-range values are rejected rather than clamped.")] double? seconds = null,
         [Description("Optional absolute path ending in .wav to save the captured audio (float32 stereo).")] string? outputPath = null,
-        [Description("Also measure capture-delivery-to-mixer latency (default false).")] bool measureLatency = false,
+        [Description("Also measure capture-delivery-to-mixer latency (default: false).")] bool measureLatency = false,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

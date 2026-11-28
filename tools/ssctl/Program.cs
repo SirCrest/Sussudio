@@ -30,7 +30,7 @@ internal static class Program
             e.Cancel = true;
             try
             {
-                Console.Error.WriteLine("ssctl: Ctrl-C received; cancelling. If a recording was started, run 'ssctl record stop' to clean up.");
+                Console.Error.WriteLine("ssctl: Ctrl-C received; canceling. If a recording is active, run 'ssctl record stop' to finalize it cleanly.");
             }
             catch
             {

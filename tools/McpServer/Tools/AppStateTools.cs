@@ -9,10 +9,10 @@ using ModelContextProtocol.Server;
 namespace McpServer.Tools;
 
 [McpServerToolType]
-// MCP tools for retrieving the current app snapshot and high-level state.
+// MCP tools for retrieving the current application state snapshot.
 public static class AppStateTools
 {
-    [McpServerTool, Description("Get the full application state snapshot including device, preview, recording, HDR, audio, and performance status")]
+    [McpServerTool, Description("Get a formatted summary of the current application state, including device, preview, recording, HDR, audio, Flashback, and performance status.")]
     public static async Task<CallToolResult> get_app_state(PipeClient pipeClient, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -27,7 +27,7 @@ public static class AppStateTools
             AutomationSnapshotFormatter.FormatSnapshot(response, includeFlashback: true));
     }
 
-    [McpServerTool(UseStructuredContent = true), Description("Get the raw structured application state snapshot for agent consumption.")]
+    [McpServerTool(UseStructuredContent = true), Description("Get the raw structured application state snapshot as JSON.")]
     public static async Task<CallToolResult> get_app_state_raw(PipeClient pipeClient, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -37,13 +37,13 @@ public static class AppStateTools
 }
 
 [McpServerToolType]
-// MCP tools for recent diagnostic events and health summaries.
+// MCP tools for reading recent diagnostic events and health entries.
 public static class DiagnosticsTools
 {
-    [McpServerTool, Description("Get recent diagnostic events with severity, category, and timestamps")]
+    [McpServerTool, Description("Get recent diagnostic events with severity, category, and timestamps.")]
     public static async Task<CallToolResult> get_diagnostics(
         PipeClient pipeClient,
-        [Description("Maximum number of events to return (default: 50)")] int maxEvents = 50,
+        [Description("Maximum number of events to return (default: 50).")] int maxEvents = 50,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -139,7 +139,7 @@ public static class DiagnosticSessionTools
         [Description("Capture PresentMon during the session.")] bool presentMon = false,
         [Description("Optional PresentMon executable path.")] string? presentMonPath = null,
         [Description("Verify the last recording after the session. Recording scenarios verify automatically.")] bool verifyRecording = false,
-        [Description("Leave preview/recording/flashback running after the session instead of restoring what this tool started.")] bool leaveRunning = false,
+        [Description("Leave preview, recording, or Flashback running after the session instead of restoring what this tool started.")] bool leaveRunning = false,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

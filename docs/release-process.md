@@ -17,8 +17,8 @@ rechecks the commit immediately before signing. The gate:
 1. builds the complete `Sussudio.slnx` solution for x64;
 2. rebuilds `ssctl`, `McpServer`, `AutomationClient`, and
    `NativeXuAudioProbe`, whose shared-source inputs require explicit freshness;
-3. runs the real xUnit suite, parses a fresh TRX file, and requires a nonzero
-   total with zero failures;
+3. runs the xUnit test suite, parses a fresh TRX file, and verifies a nonzero
+   test count with zero failures;
 4. runs the offline assembly/freshness harness as a separate stage;
 5. runs the package-contract helper tests; and
 6. runs `git diff --check`.

@@ -59,10 +59,10 @@ public static class PerfTelemetryTools
             .ConfigureAwait(false);
     }
 
-    [McpServerTool(UseStructuredContent = true), Description("Add an annotation to the performance timeline, recorded with the time it was added. Markers appear in perf reports and in frame trace dumps, so a scenario step can be located afterwards.")]
+    [McpServerTool(UseStructuredContent = true), Description("Add a timestamped annotation to the performance timeline. Markers appear in performance reports and frame-trace dumps so individual scenario steps are easy to locate afterward.")]
     public static async Task<CallToolResult> add_perf_marker(
         PipeClient pipeClient,
-        [Description("Marker text (long text is truncated).")] string text,
+        [Description("Marker text (overly long text is truncated).")] string text,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
