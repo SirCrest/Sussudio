@@ -50,7 +50,7 @@ The desktop app lives in `Sussudio/`, automation tools and operational helpers i
 
 Official builds ship as a signed, self-contained Windows x64 prerelease ZIP containing the app, `ssctl`, the MCP server, and `AutomationClient`. First-party binaries are Authenticode-signed and Microsoft-timestamped via Azure Artifact Signing; bundled third-party FFmpeg DLLs are verified against the tracked hash manifest and keep their original signatures.
 
-Official archives are built only from a clean commit with an exact `v<SemVer-prerelease>` tag, and every ZIP is published alongside a SHA-256 checksum. See [`docs/release-process.md`](docs/release-process.md) for the full release workflow.
+Official archives are built only from a clean commit with an exact `v<SemVer-prerelease>` tag (any `0.y.z` before 1.0), and every ZIP is published alongside a SHA-256 checksum. See [`docs/release-process.md`](docs/release-process.md) for the full release workflow.
 
 MSIX packaging and the Stream Deck plugin are on the future roadmap and are not included in the current ZIP.
 

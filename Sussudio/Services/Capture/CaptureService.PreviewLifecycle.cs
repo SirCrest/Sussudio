@@ -6,6 +6,7 @@ using Sussudio.Services.Audio;
 using Sussudio.Services.Capture.Mjpeg;
 using Sussudio.Services.Gpu;
 using Sussudio.Services.Preview;
+using Sussudio.Services.Runtime;
 
 namespace Sussudio.Services.Capture;
 
@@ -13,12 +14,27 @@ namespace Sussudio.Services.Capture;
 // live input switching, microphone monitoring, and preview pipeline cleanup.
 public partial class CaptureService
 {
+    // Fault injection for the preview start failure live check: the first N video-preview starts fail
+    // before any start work, as a start on an uninitialized capture does. 0 (default) is off.
+    private readonly int _previewStartFaultFailures = EnvironmentHelpers.GetIntFromEnv("SUSSUDIO_CAPTURE_FAULT_PREVIEW_START_FAILURES", 0, 0, 100);
+    private int _previewStartFaultCount;
+
     public Task StartVideoPreviewAsync(CaptureSettings settings, CancellationToken cancellationToken = default)
         => RunTransitionAsync(CaptureSessionState.Previewing, async transitionToken =>
         {
             EnsureInitialized();
             if (_currentDevice == null) throw new InvalidOperationException("No selected video device is available for preview.");
             if (_isVideoPreviewActive) return;
+            if (_previewStartFaultFailures > 0)
+            {
+                var faultCount = Interlocked.Increment(ref _previewStartFaultCount);
+                if (faultCount <= _previewStartFaultFailures)
+                {
+                    Logger.Log($"CAPTURE_FAULT_PREVIEW_START_FAILED count={faultCount} of={_previewStartFaultFailures}");
+                    throw new InvalidOperationException("Injected fault: video preview start failed.");
+                }
+            }
+
             transitionToken.ThrowIfCancellationRequested();
             var previousSettings = _flashbackBackend.SettingsSnapshot ?? _currentSettings;
             var flashbackBackendSettingsChanged = _flashbackBackend.Sink != null &&
@@ -317,6 +333,15 @@ public partial class CaptureService
             _activeVideoInputPixelFormat = unifiedVideoCapture.IsP010 ? "p010le" : "nv12";
 
             wasapiCapture = await StartPreviewAudioGraphAsync(settings, audioDeviceId, transitionToken).ConfigureAwait(false);
+            if (_previewFlashbackFaultFailures > 0)
+            {
+                var faultCount = Interlocked.Increment(ref _previewFlashbackFaultCount);
+                if (faultCount <= _previewFlashbackFaultFailures)
+                {
+                    Logger.Log($"CAPTURE_FAULT_PREVIEW_FLASHBACK_FAILED count={faultCount} of={_previewFlashbackFaultFailures}");
+                    throw new InvalidOperationException("Injected fault: the preview start failed starting its Flashback backend, after its audio graph started.");
+                }
+            }
 
             // Start flashback AFTER all preview components are running.
             // This eliminates the ~840ms A/V sync drift caused by WASAPI audio
@@ -353,7 +378,7 @@ public partial class CaptureService
                 }
             }
 
-            await RollbackPreviewAudioCaptureStartupAsync(wasapiCapture).ConfigureAwait(false);
+            await RollbackPreviewAudioGraphStartupAsync(wasapiCapture).ConfigureAwait(false);
             Volatile.Write(ref _cleanupRequired, 0);
 
             throw;
@@ -773,7 +798,7 @@ public partial class CaptureService
         }
         catch
         {
-            await RollbackPreviewAudioCaptureStartupAsync(wasapiCapture).ConfigureAwait(false);
+            await RollbackPreviewAudioGraphStartupAsync(wasapiCapture).ConfigureAwait(false);
             throw;
         }
     }
@@ -995,7 +1020,10 @@ public partial class CaptureService
         }
     }
 
-    private async Task RollbackPreviewAudioCaptureStartupAsync(WasapiAudioCapture? wasapiCapture)
+    // Releases what StartPreviewAudioGraphAsync started: program audio, then the microphone monitor, in the order
+    // the preview pipeline teardown releases them. Dispose failures are logged, not thrown, so a fresh-start
+    // rollback still rethrows the start's own error.
+    private async Task RollbackPreviewAudioGraphStartupAsync(WasapiAudioCapture? wasapiCapture)
     {
         if (wasapiCapture != null)
         {
@@ -1020,6 +1048,8 @@ public partial class CaptureService
                 Logger.Log($"WASAPI capture rollback dispose warning: {disposeEx.Message}");
             }
         }
+
+        await DisposeMicrophoneCaptureAsync().ConfigureAwait(false);
     }
 
     public Task StopAudioPreviewAsync(CancellationToken cancellationToken = default)

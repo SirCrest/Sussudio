@@ -605,6 +605,8 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
     private bool _isAutoFrameRateSelected = true;
     private readonly CaptureModeSelectionState _captureModeSelection = new();
     private long _deviceScanGeneration;
+    // Written on the UI thread by the device refresh; read by automation off the UI thread.
+    private volatile bool _isDeviceScanPending = true;
 
     // Flag to prevent reinitialization during initial device setup.
     private bool _isChangingDevice;
@@ -1285,7 +1287,8 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
     internal Task StopRecordingForEmergencyAsync(CancellationToken cancellationToken = default)
         => _sessionCoordinator.StopRecordingForEmergencyAsync(cancellationToken);
 
-    public event EventHandler? PreviewStartRequested;
+    public event EventHandler<PreviewStartRequest>? PreviewStartRequested;
+    public event EventHandler<PreviewStartFailure>? PreviewStartFailed;
     public event EventHandler? PreviewStopRequested;
     public event Func<string, Task>? PreviewReinitRequested;
     public event Func<Task>? PreviewRendererStopRequested;
@@ -1941,6 +1944,8 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
     [ObservableProperty]
     public partial double SelectedFrameRate { get; set; } = 60;
 
+    public bool IsDeviceScanPending => _isDeviceScanPending;
+
     public bool IsAutoFrameRateSelected
     {
         get => _isAutoFrameRateSelected;
@@ -2116,6 +2121,10 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
 
     partial void OnIsPreviewingChanged(bool value)
     {
+        // A committed preview start or stop is where capture opens, closes, or stays open only
+        // for Flashback, so buffering is republished here, before the window reacts to the
+        // preview change, rather than up to a second later on the lifecycle tick.
+        IsFlashbackBuffering = _sessionCoordinator.IsFlashbackActive;
         if (!value && !IsRecording)
         {
             ResetLiveCaptureInfo();
@@ -2550,6 +2559,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
                     GetSelectedDevice = () => viewModel.SelectedDevice,
                     GetPendingSavedDeviceId = () => viewModel._pendingSavedDeviceId,
                     SetPendingSavedDeviceId = value => viewModel._pendingSavedDeviceId = value,
+                    SetDeviceScanPending = pending => viewModel._isDeviceScanPending = pending,
                 },
                 previewLifecycleController);
         }
@@ -2963,7 +2973,8 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
                     ShouldStartAudioPreview = () => viewModel.IsAudioPreviewEnabled && viewModel.IsAudioEnabled,
                     IsAudioPreviewActive = () => viewModel._captureService.IsAudioPreviewActive,
                     SetStatusText = value => viewModel.StatusText = value,
-                    RaisePreviewStartRequested = () => viewModel.PreviewStartRequested?.Invoke(viewModel, EventArgs.Empty),
+                    RaisePreviewStartRequested = request => viewModel.PreviewStartRequested?.Invoke(viewModel, request),
+                    RaisePreviewStartFailed = failure => viewModel.PreviewStartFailed?.Invoke(viewModel, failure),
                     RaisePreviewStopRequested = () => viewModel.PreviewStopRequested?.Invoke(viewModel, EventArgs.Empty),
                     ApplyLatestSourceTelemetryForPreviewStart = () =>
                         viewModel._sourceTelemetryController.ApplySourceTelemetrySnapshot(
