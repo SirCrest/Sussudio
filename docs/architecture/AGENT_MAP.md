@@ -190,3 +190,13 @@ Key operator and fault-injection variables not settable through `SetTuningKnob`:
 | `SUSSUDIO_CAPTURE_FAULT_PREVIEW_INSTALL_FAILURES` | `CaptureService.PreviewLifecycle.cs` | Live-test fault injection: fails fresh preview starts before pipeline install (`Test-CaptureLateCleanupRecovery.ps1`). |
 | `SUSSUDIO_CAPTURE_FAULT_PREVIEW_FLASHBACK_FAILURES` | `CaptureService.PreviewLifecycle.cs` | Live-test fault injection: fails fresh preview starts after audio startup (`Test-CaptureLateCleanupRecovery.ps1`). |
 | `SUSSUDIO_PREVIEW_FAULT_WEDGE_RENDERER_START` | `PreviewRendererHostController.cs` | Live-test fault injection: holds a preview render thread for 30 s (`Test-PreviewRendererWedgeRecovery.ps1`). |
+
+## Evaluated and rejected performance ideas
+
+Do not re-propose these without fresh per-frame or lock-contention measurements:
+
+- **NVDEC MJPEG (`mjpeg_cuvid`):** Offline throughput showed no capacity advantage over the parallel CPU workers and adds CUDA/D3D11 interop complexity; revisit only with measured per-frame latency wins.
+- **`libjpeg-turbo`:** Matches FFmpeg on entropy-bound YUV decode (~16 ms at 4K); do not add a native dependency without a direct benchmark beating FFmpeg + NV12 pack.
+- **NVENC `delay=0` on standard recording:** Serializes `avcodec_send_frame` and risks falling behind real time at 4K120 p6/p7.
+- **Separate D3D11 device for the encoder:** Still requires an immediate-context copy; revisit only if copy-duration histograms show lock contention.
+- **Exclusive-mode WASAPI:** Locks out vendor capture software and other apps on the user's audio output.

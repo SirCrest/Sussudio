@@ -68,8 +68,8 @@ Until shared models and pure services move into a neutral `net8.0` library:
 
 ## Remaining cleanup
 
-See [test-suite-audit-2026-10-02.md](../../docs/research/test-suite-audit-2026-10-02.md)
-for the full audit and the October 2026 pruning pass. Remaining items:
+After the October 2026 pruning pass (~8,600 lines of source-text, shape, and
+duplicate tests removed), the remaining cleanup items are:
 
 1. **Retire remaining source-text / shape tests (~4,700 lines)** in
    `XUnit.PresentationPreviewContractsTests.cs`, `MainWindowControllerOwnershipTests.cs`,

@@ -1,7 +1,6 @@
 # Documentation
 
-This directory holds Sussudio's architecture references, operational guides, and
-dated engineering investigations.
+This directory holds Sussudio's architecture references and operational guides.
 
 ## Active references
 
@@ -21,12 +20,3 @@ dated engineering investigations.
 ## Roadmap
 
 - [Stream Deck plugin scope](stream-deck-plugin-scope.md) — Planned named-pipe protocol and authentication contract for a future Stream Deck plugin.
-
-## Research and audits (point-in-time)
-
-Dated investigations and audits kept for historical context and open follow-ups:
-
-- [Preview performance implementation (2026-09-04)](research/preview-performance-2026-09-04.md) — Native compositor frame-time graph, shared stats sampler, and bounded input-view cache.
-- [Latency and frame-time research (2026-09-28)](research/latency-frame-time-2026-09-28.md) — Code-level pipeline latency audit, OS/library adoption notes, and implemented low-risk fixes.
-- [Flashback responsiveness research (2026-10-02)](research/flashback-responsiveness-2026-10-02.md) — 4K60 HEVC scrub/play/pause measurements, A/V drift diagnosis, and Phases A–D implementations.
-- [Test suite audit (2026-10-02)](research/test-suite-audit-2026-10-02.md) — Classification of the xUnit suite, mutation checks, and pruning results.
