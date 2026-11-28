@@ -1,6 +1,6 @@
 # AutomationClient
 
-Small transport executable for Sussudio's named-pipe automation API.
+Lightweight command-line transport for Sussudio's named-pipe automation API.
 
 ## Build
 
@@ -34,7 +34,7 @@ dotnet build tools/AutomationClient/AutomationClient.csproj -c Debug
 
 ## Notes
 
-- Commands can be passed by name (`GetSnapshot`) or numeric id.
-- Payload must be a JSON object string.
-- `--payload-kv` can be repeated for quote-safe payload values (`enabled=true`, `frameRate=60`, `format=HEVC (MP4)`).
-- Current server enum parsing uses numeric command values under the hood; the client handles that mapping.
+- Commands can be passed either by name (`GetSnapshot`) or by numeric ID.
+- `--payload` expects a valid JSON object string.
+- `--payload-kv` can be repeated for shell-friendly, quote-safe parameters (`enabled=true`, `frameRate=60`, `format=HEVC (MP4)`).
+- The server uses numeric command IDs on the wire; `AutomationClient` resolves command names automatically.

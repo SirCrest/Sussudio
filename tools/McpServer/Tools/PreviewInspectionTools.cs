@@ -201,10 +201,10 @@ public static class VideoSourceProbeTools
 // MCP tools for capturing the current preview frame to disk for visual checks.
 public static class PreviewFrameCaptureTools
 {
-    [McpServerTool, Description("Capture the next rendered preview frame from the D3D11 swap chain back buffer, save it as BMP or 16-bit RGB PNG, and report frame statistics with diagnosis hints.")]
+    [McpServerTool, Description("Capture the next rendered preview frame from the D3D11 swap-chain back buffer, save it as a BMP or 16-bit RGB PNG, and report pixel statistics with diagnostic hints.")]
     public static async Task<CallToolResult> capture_preview_frame(
         PipeClient pipeClient,
-        [Description("Optional output path. Use .png for 16-bit RGB capture; other paths use BMP. Defaults to ./temp/preview_capture.bmp")] string? outputPath = null,
+        [Description("Optional output path. Use .png for 16-bit RGB capture; other extensions save as BMP. Defaults to ./temp/preview_capture.bmp.")] string? outputPath = null,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

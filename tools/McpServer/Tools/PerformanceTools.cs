@@ -14,11 +14,11 @@ namespace McpServer.Tools;
 // and counters for investigation; it does not compute or mutate app state.
 public static class PerformanceTimelineTools
 {
-    [McpServerTool, Description("Get a time-series performance timeline showing capture/preview frame times, D3D present CPU timing, DXGI missed refreshes, queue depths, drops, memory, GC, and thread pool metrics over the last ~2 minutes (240 samples at 500ms intervals). Use to identify trends, regressions, stutter, present-call blocking, and GC pressure.")]
+    [McpServerTool, Description("Get a time-series performance timeline covering capture and preview frame times, D3D present CPU timing, DXGI missed refreshes, queue depths, drops, memory, GC, and thread pool metrics over the last ~2 minutes (240 samples at 500 ms intervals). Useful for identifying trends, regressions, stutter, present-call blocking, and GC pressure.")]
     public static async Task<CallToolResult> get_performance_timeline(
         PipeClient pipeClient,
-        [Description("Maximum number of timeline entries to return (default: 240, which is ~2 minutes)")] int maxEntries = 240,
-        [Description("Target 1% low FPS for preview/playback budget diagnostics (default: 118).")] double targetOnePercentLowFps = 118,
+        [Description("Maximum number of timeline entries to return (default: 240, roughly 2 minutes).")] int maxEntries = 240,
+        [Description("Target 1% low FPS for preview and playback budget diagnostics (default: 118).")] double targetOnePercentLowFps = 118,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

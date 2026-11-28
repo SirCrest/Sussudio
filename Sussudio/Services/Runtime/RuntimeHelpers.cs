@@ -469,8 +469,8 @@ internal static class TelemetryAgeHelper
 }
 
 // Win32 WNDPROC subclass that enforces a minimum window size by intercepting
-// WM_GETMINMAXINFO. WinUI 3 doesn't expose this without dropping to interop,
-// and both the main window and the stats window need the same boilerplate.
+// WM_GETMINMAXINFO. WinUI 3 does not expose minimum window dimensions directly,
+// so both the main window and the detached stats window share this helper.
 internal static class MinSizeWindowSubclass
 {
     public static MinSizeHandle Install(IntPtr hwnd, int minWidthDip, int minHeightDip)

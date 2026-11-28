@@ -1,89 +1,58 @@
 # Sussudio
 
-Sussudio is a Windows app for recording HDMI capture devices. Plug in a capture
-card, see a live low-latency preview, and record straight to MP4 — including
-proper 10-bit HDR when your source and codec support it.
+Sussudio is a Windows app for HDMI capture cards. Plug in a capture device, watch a low-latency live preview, and record straight to MP4 — including true 10-bit HDR whenever your source and codec support it.
 
-It started as a vibecoded side project and grew into a real capture app. It's
-still pre-release and rough in places, but the core pipeline works.
+It started as a side project and grew into a dedicated capture app. It is still pre-release and evolving, with a focused, hardware-accelerated core pipeline at its center.
 
 ## What it can do
 
-- **Live preview** of your HDMI source, rendered on the GPU with D3D11.
-- **Record to MP4** in H.264, HEVC, or AV1 using NVIDIA hardware encoding.
-- **Real HDR recording** (HEVC/AV1). If the HDR pipeline can't be set up
-  correctly, recording fails loudly instead of silently falling back to SDR.
-- **Flashback** — a rolling retroactive buffer, so you can scrub back through
-  the last few minutes and export a clip of something that already happened.
-- **Audio done right**: HDMI audio via WASAPI, optional microphone on a
-  separate track, live monitoring with volume control, and switching between
-  HDMI and analog/Chat Link inputs.
-- **Up to 4K120 capture**, including an MJPEG path with GPU decode.
-- **Remote control**: everything the app does can be driven externally — a
-  `ssctl` command-line tool, an MCP server (so AI agents can operate the app),
-  and a named-pipe JSON protocol underneath both.
+- **Low-latency live preview** of your HDMI source, rendered on the GPU with Direct3D 11.
+- **Hardware-accelerated MP4 recording** in H.264, HEVC, or AV1 using NVIDIA NVENC.
+- **True 10-bit HDR recording** (HEVC and AV1). If the HDR pipeline cannot be established cleanly, recording fails explicitly instead of silently falling back to SDR.
+- **Flashback** — a rolling replay buffer that lets you scrub back through the last several minutes and export a clip of something that already happened.
+- **Clean audio routing**: HDMI audio via WASAPI, optional microphone capture on a separate track, live monitoring with volume control, and switching between HDMI and analog/Chat Link inputs.
+- **Up to 4K120 capture**, including an MJPEG path with GPU-assisted decoding.
+- **Full remote control**: everything the app can do is automatable through the `ssctl` CLI, an MCP server for AI agents, and a named-pipe JSON protocol underneath both.
 
 ## What powers it
 
-- **WinUI 3** on **.NET 8** for the app itself.
-- **Media Foundation** for capture — preview and recording share one capture
-  stream, so starting a recording never interrupts the preview.
+- **WinUI 3** on **.NET 8** for the desktop interface.
+- **Media Foundation** for capture — preview and recording share a single capture stream, so starting or stopping a recording never interrupts the preview.
 - **Direct3D 11** for preview rendering and video processing.
-- **WASAPI** for audio capture and monitoring.
-- **FFmpeg/libav** (via FFmpeg.AutoGen) for encoding and muxing, with **NVENC**
-  doing the heavy lifting. Release downloads bundle the native FFmpeg DLLs; if
-  you're building from source, drop them in `Sussudio/ffmpeg/` yourself (they
-  aren't checked into the repo). Their required filenames, build versions, and
-  SHA-256 hashes are pinned in `Sussudio/ffmpeg/manifest.json`.
+- **WASAPI** for audio capture and live monitoring.
+- **FFmpeg/libav** (via `FFmpeg.AutoGen`) for encoding and muxing, powered by **NVENC**. Release archives bundle the native FFmpeg DLLs; when building from source, place them in `Sussudio/ffmpeg/` yourself (they are not checked into the repository). Expected filenames, versions, and SHA-256 checksums are pinned in `Sussudio/ffmpeg/manifest.json`.
 
-## What supports it
+## Requirements
 
-- Windows 10/11, x64.
-- An NVIDIA GPU for recording (the encoder path is NVENC-only right now — no
-  software fallback yet).
-- The main hardware target today is the **Elgato 4K X**. Other UVC capture
-  devices may work, but broader support is future work.
+- Windows 10 or 11 (x64).
+- An NVIDIA GPU for recording (encoding is currently NVENC-only, with no software fallback yet).
+- Primary hardware target: **Elgato 4K X**. Other UVC capture cards may work, with broader device support planned for the future.
 
-## Building it
+## Building from source
 
-You'll need the .NET 8 SDK and Visual Studio (or Build Tools) with Windows
-desktop / Windows App SDK support.
+Install the .NET 8 SDK and Visual Studio (or Build Tools) with Windows desktop and Windows App SDK support.
 
 ```powershell
 dotnet build Sussudio.slnx -p:Platform=x64
 ```
 
-Tests:
+Run the test suite:
 
 ```powershell
 dotnet test tests\Sussudio.Tests\Sussudio.Tests.csproj
 ```
 
-The canonical pre-release check is `tools\reliability-gates.ps1`. It builds the
-complete x64 solution and shared-contract tools, runs the real xUnit suite with
-a nonzero-result check, runs the offline assembly/freshness harness separately,
-and checks the working diff.
+For full pre-release verification, run `tools\reliability-gates.ps1`. It builds the full x64 solution and shared-contract tools, runs the xUnit test suite (requiring nonzero executed tests), runs the offline assembly/freshness check separately, and verifies the working diff.
 
-The app lives in `Sussudio/`, automation programs and operational helpers in
-`tools/`, repository analysis and measurement workflows in `scripts/`, and tests
-in `tests/`. See the [tooling guide](tools/README.md) for project boundaries,
-shared source consumers, and script placement. Logs land in
-`temp/logs/Sussudio_Debug.log` when running from the repo.
+The desktop app lives in `Sussudio/`, automation tools and operational helpers in `tools/`, repository analysis and measurement scripts in `scripts/`, and tests in `tests/`. See the [tooling guide](tools/README.md) for project boundaries, shared source consumers, and script layout. Local debug logs are written to `temp/logs/Sussudio_Debug.log`.
 
 ## Releases
 
-The current supported distribution is a signed, self-contained Windows x64
-prerelease ZIP. It contains the app plus `ssctl`, the MCP server, and
-`AutomationClient`. First-party binaries are Authenticode-signed and Microsoft-
-timestamped through Azure Artifact Signing; bundled third-party FFmpeg DLLs are
-verified against the tracked hash manifest and retain their own identity.
+Official builds ship as a signed, self-contained Windows x64 prerelease ZIP containing the app, `ssctl`, the MCP server, and `AutomationClient`. First-party binaries are Authenticode-signed and Microsoft-timestamped via Azure Artifact Signing; bundled third-party FFmpeg DLLs are verified against the tracked hash manifest and keep their original signatures.
 
-Official archives are built only from a clean commit with an exact
-`v<SemVer-prerelease>` tag (any `0.y.z` before 1.0), and each ZIP has a published SHA-256 checksum. See
-[`docs/release-process.md`](docs/release-process.md) for the operator workflow.
+Official archives are built only from a clean commit with an exact `v<SemVer-prerelease>` tag (any `0.y.z` before 1.0), and every ZIP is published alongside a SHA-256 checksum. See [`docs/release-process.md`](docs/release-process.md) for the full release workflow.
 
-MSIX distribution and the Stream Deck plugin remain future roadmap work; they
-are not shipped in the current ZIP.
+MSIX packaging and the Stream Deck plugin are on the future roadmap and are not included in the current ZIP.
 
 ## License
 

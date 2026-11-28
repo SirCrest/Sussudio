@@ -202,8 +202,8 @@ internal sealed class FlashbackPollingController
         _statusTimer.Tick += StatusTimer_Tick;
         _statusTimer.Start();
 
-        // Pre-warm hook: nudge the playback thread up as soon as the timeline
-        // panel starts polling, so the first play/pause/scrub isn't cold.
+        // Pre-warm hook: wake the playback thread as soon as the timeline panel
+        // starts polling so the first play, pause, or scrub responds immediately.
         _context.ViewModel.PreWarmFlashbackPlayback();
     }
 

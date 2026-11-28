@@ -48,7 +48,7 @@ internal static class StatusMessages
     public const string AudioMonitoringUnavailableVideoRunning = "Audio monitoring unavailable; video preview is still running";
     public const string Recording = "Recording";
     public const string FlashbackRecovered = "Flashback recovered after an error";
-    public const string FlashbackStoppedAfterRepeatedErrors = "Flashback stopped after repeated errors; use Restart Flashback to retry";
+    public const string FlashbackStoppedAfterRepeatedErrors = "Flashback stopped after repeated errors; select Restart Flashback to try again";
 
     // Work in flight.
     public const string ScanningForDevices = "Scanning for devices...";
@@ -57,14 +57,14 @@ internal static class StatusMessages
     public const string ApplyingCaptureSettings = "Applying capture settings...";
     public const string StartingRecording = "Starting recording...";
     public const string FinalizingRecording = "Finalizing recording...";
-    public const string StoppingRecordingBeforeClose = "Stopping recording before close...";
+    public const string StoppingRecordingBeforeClose = "Stopping recording before closing...";
 
     // Cancellation.
     public const string DeviceScanCanceled = "Device scan canceled";
     public const string DeviceInitializationCanceled = "Device initialization canceled";
     public const string RecordingStartCanceled = "Recording start canceled";
     public const string RecordingStopCanceled = "Recording stop canceled";
-    public const string CloseCanceledRecordingStillSaving = "Still saving recording; close canceled";
+    public const string CloseCanceledRecordingStillSaving = "Still saving your recording; close canceled";
 
     // Blocked actions and unmet preconditions.
     public const string NoDeviceSelected = "No device selected";
@@ -72,22 +72,22 @@ internal static class StatusMessages
     public const string StopRecordingBeforeSwitchingDevices = "Stop recording before switching capture devices";
     public const string StopRecordingBeforeChangingSettings = "Stop recording before changing capture settings";
     public const string StopRecordingBeforeSwitchingHdr = "Stop recording before switching between HDR and SDR pipelines";
-    public const string WaitForSettingsBeforeRecording = "Wait for capture settings to finish applying before recording";
+    public const string WaitForSettingsBeforeRecording = "Wait for capture settings to finish updating before recording";
     public const string StartPreviewBeforeScreenshot = "Start preview before capturing a screenshot";
     public const string FlashbackNotActiveForExport = "Flashback export unavailable: Flashback is not active";
-    public const string NoHdrResolutionAvailable = "No HDR-capable resolution available for this device";
-    public const string HdrRecordingNeedsTenBitCodec = "HDR recording requires HEVC or AV1 (10-bit)";
-    public const string SplitEncodeCheckInconclusive = "Split encode availability could not be checked; your selected mode is unchanged";
+    public const string NoHdrResolutionAvailable = "No HDR-capable resolution is available for this device";
+    public const string HdrRecordingNeedsTenBitCodec = "HDR recording requires a 10-bit codec (HEVC or AV1)";
+    public const string SplitEncodeCheckInconclusive = "Split-encode support could not be checked; keeping your current mode";
     public const string AnalogGainNotPersisted = "Analog audio gain applied but could not be saved to the device; it may revert after power cycle";
-    public const string AudioShutdownTimedOut = "Audio shutdown timed out; Sussudio must close";
+    public const string AudioShutdownTimedOut = "Audio did not shut down in time; Sussudio needs to close";
 
     // InfoBar copy. An InfoBar message is a full sentence and keeps its period, unlike the
     // footer fragments above; the other rules (ASCII, product-name casing) still apply.
     public const string FlashbackSnapToLiveNotice = "Returned to live after a playback error.";
     public const string FlashbackNotRunningNotice = "Flashback is not buffering.";
-    public const string RecordingRecoveryFallbackNotice = "The recording was not finalized.";
+    public const string RecordingRecoveryFallbackNotice = "The previous recording did not finish cleanly.";
     public const string RecordingUnavailableNoNvencNotice =
-        "The loaded FFmpeg build has no NVENC encoders. Close Sussudio, copy the FFmpeg DLLs that ship with Sussudio into its ffmpeg folder, and reopen it.";
+        "The loaded FFmpeg libraries do not include NVIDIA NVENC encoders. Close Sussudio, copy the FFmpeg DLLs that ship with Sussudio into its ffmpeg folder, and relaunch.";
 
     /// <summary>
     /// Recovery banner message from a stored failure reason. The banner title already says
@@ -127,7 +127,7 @@ internal static class StatusMessages
     public static string FlashbackFailed(string? reason) => Failed("Flashback", reason);
     public static string FlashbackRestartFailed(string? reason) => Failed("Flashback restart", reason);
     public static string CloseFailed(string? reason) => Failed("Close", reason) + "; close again to retry";
-    public static string SettingsSaveFailed(string? reason) => Failed("Settings save", reason) + "; changes may revert after restart";
+    public static string SettingsSaveFailed(string? reason) => Failed("Settings save", reason) + "; changes may not persist after restart";
     public static string RecordingStopFailedCloseCanceled(string? reason) => Failed("Recording stop", reason) + "; close canceled";
 
     // Parameterized states.
@@ -154,10 +154,10 @@ internal static class StatusMessages
         => $"No HDR-capable frame rate available for {resolution}";
 
     public static string RecordingFormatUnavailable(string format)
-        => $"Recording format '{format}' is unavailable in this FFmpeg runtime; choose another format";
+        => $"Recording format '{format}' is unavailable in this FFmpeg build; choose another format";
 
     public static string SplitEncodeModeUnavailable(string mode)
-        => $"Split encode mode '{mode}' is unavailable in this FFmpeg runtime; choose another mode";
+        => $"Split-encode mode '{mode}' is unavailable in this FFmpeg build; choose another mode";
 
     public static string ScreenshotSaved(string fileName) => $"Screenshot saved: {fileName}";
 

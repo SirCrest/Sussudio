@@ -15,12 +15,12 @@ namespace McpServer.Tools;
 // verdict before humans rely on 1% or 5% low numbers.
 public static class FramePacingVerdictTools
 {
-    [McpServerTool, Description("Get a compact frame pacing verdict that combines snapshot cadence, raw recent frame intervals, visual cadence, MJPEG fingerprint cadence, and performance timeline counters. Use for 120fps-vs-60fps suspicion, hidden stutter, and sample-quality checks before trusting 1%/5% lows.")]
+    [McpServerTool, Description("Get a compact frame-pacing verdict combining snapshot cadence, raw recent frame intervals, visual cadence, MJPEG fingerprint cadence, and performance timeline counters. Helpful for diagnosing 120 fps vs. 60 fps halving, hidden stutter, and sample readiness before relying on 1% or 5% low metrics.")]
     public static async Task<CallToolResult> get_frame_pacing_verdict(
         PipeClient pipeClient,
-        [Description("Maximum performance timeline entries to inspect for counter deltas. Default 240 is roughly two minutes at 500ms samples.")] int maxTimelineEntries = 240,
-        [Description("Minimum per-channel cadence sample duration in seconds before lows are considered trustworthy. Default 15 seconds.")] double minSampleSeconds = 15,
-        [Description("Optional target high-frame-rate FPS. Use 0 to infer from snapshot source/capture/playback fields.")] double targetFpsOverride = 0,
+        [Description("Maximum performance timeline entries to inspect for counter deltas (default: 240, roughly 2 minutes at 500 ms intervals).")] int maxTimelineEntries = 240,
+        [Description("Minimum per-channel cadence sample duration in seconds before low-percentile metrics are treated as trustworthy (default: 15).")] double minSampleSeconds = 15,
+        [Description("Optional target high-frame-rate FPS. Use 0 to infer from snapshot source, capture, or playback fields.")] double targetFpsOverride = 0,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

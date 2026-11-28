@@ -57,11 +57,11 @@ namespace Sussudio
         private static bool IsRecoverableUnhandled(Exception ex)
         {
             // Task-based exceptions often arrive wrapped in AggregateException when they
-            // surface through Task.Wait/.Result or escape the async machinery on a worker
-            // thread. Unwrap to a single inner before triage so a wrapped MF_E_NOTACCEPTING
-            // or DXGI device-removed isn't misclassified as fatal and routed to FailFast.
-            // We unwrap only when there's exactly one inner - a multi-fault aggregate is
-            // unusual enough that we'd rather fail fast than guess which inner to trust.
+            // surface through Task.Wait/.Result or escape async state machines on a worker
+            // thread. Unwrap a single inner exception before triage so a wrapped
+            // MF_E_NOTACCEPTING or DXGI device-removed error is not misclassified as fatal.
+            // Multi-fault aggregates are left unwrapped so we fail fast rather than guessing
+            // which inner exception to trust.
             if (ex is AggregateException agg && agg.InnerExceptions.Count == 1 && agg.InnerException is not null)
             {
                 ex = agg.InnerException;

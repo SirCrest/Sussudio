@@ -76,7 +76,7 @@ internal sealed class FrameTimeGraphController : IDisposable
         _context.SetHistoryStatus?.Invoke(HistoryStatus);
     }
 
-    public string HistoryStatus { get; private set; } = "No preview frames · 10 s history";
+    public string HistoryStatus { get; private set; } = "Waiting for preview frames · 10 s history";
 
     public void SetActive(bool active)
     {
@@ -93,7 +93,7 @@ internal sealed class FrameTimeGraphController : IDisposable
             _timer.Stop();
             FreezeClock();
             PublishStatus(_fps?.ActiveCount > 0
-                ? "Preview inactive · history paused" : "No preview frames · 10 s history");
+                ? "Preview paused · history frozen" : "Waiting for preview frames · 10 s history");
             return;
         }
 
@@ -234,12 +234,12 @@ internal sealed class FrameTimeGraphController : IDisposable
 
     private void UpdateStatus(long oldestVisible)
     {
-        var status = _fps!.ActiveCount == 0 ? "No preview frames · 10 s history"
-            : !_active ? "Preview inactive · history paused"
+        var status = _fps!.ActiveCount == 0 ? "Waiting for preview frames · 10 s history"
+            : !_active ? "Preview paused · history frozen"
             : _fps.OutOfRangeCount + _frameTime!.OutOfRangeCount > 0
-                ? "10 s history · amber marks values beyond scale"
+                ? "10 s history · amber indicates values beyond scale"
                 : _lastGapQpc >= oldestVisible && _lastGapQpc > 0
-                    ? "10 s history · gaps are not interpolated"
+                    ? "10 s history · gaps are shown without interpolation"
                     : "10 s history · present-call cadence";
         PublishStatus(status);
     }
