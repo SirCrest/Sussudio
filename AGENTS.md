@@ -94,7 +94,7 @@ The detection is deliberately conservative: false negatives are fine, false posi
 
 ## Windows And Worktree Notes
 
-- Read `.claude/napkin.md` before substantial work; it contains repo-specific traps and recent lessons.
+- Read `.claude/napkin.md` if present; it contains repo-specific traps and recent lessons.
 - Do not rely on remembered worktree names. Verify current checkouts with `git worktree list --porcelain`.
 - If working in a sibling worktree, run Git and build commands against that exact path.
 - Use PowerShell syntax rather than bash idioms. Prefer separate commands for clarity and compatibility with Windows PowerShell 5.1; PowerShell 7 supports `&&`.

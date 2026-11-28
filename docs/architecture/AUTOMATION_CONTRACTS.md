@@ -1,26 +1,24 @@
 # Automation Contracts
 
-The app exposes a JSON automation protocol over a named pipe. The default pipe
-name is:
+Sussudio exposes a newline-delimited JSON automation protocol over a local
+Windows named pipe.
 
-```text
-SussudioAutomation
-```
+## Transport and shared contract source
 
-Clients use `SUSSUDIO_AUTOMATION_PIPE` when no pipe name is supplied, then fall
-back to `SussudioAutomation`. Set the variable for both the app and client
-processes when connecting through a custom pipe. `ssctl --pipe` and
-AutomationClient `--pipe`/`-p` values override the environment for that client.
+- Default pipe name: `SussudioAutomation`.
+- Environment override: `SUSSUDIO_AUTOMATION_PIPE` (set on both app and client
+  processes). Client flags (`ssctl --pipe`, `AutomationClient --pipe`/`-p`)
+  override the environment variable.
+- Source of truth: `Sussudio.Automation.Contracts/` owns numeric command IDs,
+  manifest revision, protocol constants, payload keys, readiness gating,
+  timeouts, path policy, CLI help text, MCP descriptions, and pipe security
+  policy.
+- `tools/Common/` holds shared helpers only (snapshot formatters, PresentMon,
+  offline trace/experiment tools) — never put protocol or catalog contracts
+  there.
 
-The shared command IDs, protocol constants, manifest/catalog, and pipe security
-policy live in `Sussudio.Automation.Contracts/`.
-`tools/Common/` remains helper-only for shared clients, formatters, diagnostic
-sessions, and probes; do not put protocol/catalog/security contract sources
-there.
-When adding automation commands, treat `Sussudio.Automation.Contracts/` as the
-source of truth for command IDs, protocol constants, command metadata, payload
-shape, readiness gating, timeouts, path policy, CLI help, and MCP descriptions.
-Then keep these consumers in sync:
+When adding or changing a command, update `Sussudio.Automation.Contracts/` first
+and keep every consumer in sync:
 
 - `Sussudio/Services/Automation/AutomationCommandDispatcher*.cs`
 - `Sussudio.Automation.Contracts/AutomationCommandCatalog.cs`
@@ -31,115 +29,92 @@ Then keep these consumers in sync:
 - `tools/send-automation-command.ps1`
 - `tests/Sussudio.Tests/`
 
-The app reads `SUSSUDIO_AUTOMATION_TOKEN` at startup. When a nonblank server token
-is configured, every command requires the same token, including
-`GetAutomationManifest`. Clients should send it in the request's top-level
-`authToken` field; comparison is exact and case-sensitive.
+Command IDs are append-only; never renumber or reuse an ID.
 
-ssctl accepts the global `--token` or `-t` option **before** the command. MCP
-accepts `--token` when its server process starts; credentials are configured once
-for the server, not exposed as arguments on individual MCP tools:
+## Authentication and error codes
 
-```powershell
-ssctl --token "<token>" manifest
-ssctl -t "<token>" state
-McpServer --token "<token>"
-```
+The app reads `SUSSUDIO_AUTOMATION_TOKEN` once at startup. When a nonblank token
+is set, every command requires an exact, case-sensitive match — including
+`GetAutomationManifest`.
 
-Both clients pass an explicitly supplied token unchanged. When that value is
-omitted or null, the shared request builder reads the client's
-`SUSSUDIO_AUTOMATION_TOKEN` environment variable. A non-null empty or whitespace
-value remains explicit and does not trigger that environment fallback. These
-options do not modify the process environment. AutomationClient and
-`tools/send-automation-command.ps1` retain their existing explicit-token route.
+- **Preferred location**: top-level `authToken` field on the request envelope.
+- **Legacy fallback**: `payload.authToken` is accepted on all commands only when
+  top-level `authToken` is null, empty, or whitespace. A wrong nonblank
+  top-level token is never rescued by a matching payload token.
+- **Client flags**:
+  - `ssctl --token "<token>" <command>` or `ssctl -t "<token>" <command>` (global flag before the command).
+  - `McpServer --token "<token>"` (configured once at server startup, not per MCP tool call).
+  - `AutomationClient --token "<token>"` and `tools/send-automation-command.ps1` take explicit tokens directly.
+  - When a client omits the token (or passes `null`), the shared request builder falls back to the client's `SUSSUDIO_AUTOMATION_TOKEN`. Passing an explicit empty or whitespace token disables that fallback.
+- **Manifest metadata**: `GetAutomationManifest` includes an `Authentication`
+  object documenting credential locations and precedence. It is static metadata
+  only — it never exposes a token or reveals whether the running server has one
+  configured.
+- **Common rejection codes**:
+  - `unauthorized` — missing or mismatched credentials.
+  - `invalid-request` — malformed payload, unknown knob/command, out-of-range value, or an unresolvable UI target that the caller can fix by rewording.
+  - `invalid-state` — valid request that cannot run in the current app state (e.g., changing Flashback settings during a Flashback recording, or mutating a knob held by a perf experiment lease).
+  - `command-failed` — runtime or live-UI failure that rewording will not fix.
 
-For compatibility, the server accepts `payload.authToken` on **all commands**
-when the top-level `authToken` is null, empty, or whitespace. A wrong nonblank
-top-level token takes precedence and cannot be rescued by a matching payload
-token. Missing or incorrect effective credentials produce `unauthorized`.
-New clients should use the top-level field.
+## Performance telemetry commands (IDs 58–64, 68)
 
-- `invalid-state` means the request was valid but cannot be applied in the current
-  app state, such as changing Flashback settings during a Flashback recording.
+Manifest revision 3 adds commands 58–64 (`GetPerfReport`, `PerfWindow`,
+`AddPerfMarker`, `FrameTrace`, `GetTuningKnobs`, `SetTuningKnob`, `GetLogTail`)
+and command 68 (`PerfExperimentLease`, appended later in revision 3).
 
-The manifest's `Authentication` object describes these locations, precedence,
-and the server-token configuration rule. It is static contract metadata: it
-contains no credential and does not report whether a particular running server
-has configured a token. Retrieve the manifest with valid credentials when the
-server requires authentication.
+- All are ready-independent (they work with no capture device attached) and
+  return their payload in `Data` without an embedded automation snapshot.
+- `FrameTrace dump` enforces the `WriteFile` path policy.
+- `SetTuningKnob` rejects unknown names, wrong types, and out-of-range values
+  with `invalid-request` (never clamping). `SUSSUDIO_AUTOMATION_TOKEN`, pipe
+  name, storage roots, and fault-injection variables are excluded from runtime
+  tuning.
+- `GetLogTail` supports case-insensitive substring filters (`contains`,
+  `exclude`); `maxEntries` counts kept lines after filtering.
+- `PerfExperimentLease` (`status | acquire | renew | release`) grants one
+  experiment exclusive ownership of the knobs it varies. While held,
+  `SetTuningKnob` rejects changes to those knobs without the holder's `lease` ID
+  (`invalid-state`), and expiry restores the baseline automatically.
+- `ssctl` (`perf report|window|mark|trace|lease`, `knobs`, `knob`, `log`) and
+  MCP (`get_perf_report`, `perf_window`, `add_perf_marker`, `frame_trace`,
+  `get_tuning_knobs`, `set_tuning_knob`, `perf_experiment_lease`,
+  `get_log_tail`) project these commands.
+- **Tool-only surfaces** (no app command behind them): `ssctl perf trace analyze`
+  / MCP `analyze_frame_trace` (offline trace analyzer) and
+  `ssctl perf experiment` / MCP `run_perf_experiment` (shared runner in
+  `tools/Common/Performance/` driving existing commands).
 
-## Performance telemetry commands
+See [performance-telemetry.md](performance-telemetry.md#3-automation-commands)
+for full request/response schemas.
 
-Manifest revision 3 appends commands 58-64: `GetPerfReport`, `PerfWindow`,
-`AddPerfMarker`, `FrameTrace`, `GetTuningKnobs`, `SetTuningKnob` and
-`GetLogTail`. They read and control process-wide telemetry only, so they are
-ready-independent (they work with no capture device) and their responses carry
-the result in `Data` without an embedded automation snapshot. `FrameTrace dump`
-writes a file under the `WriteFile` path policy; `SetTuningKnob` rejects unknown
-names, wrong types and out-of-range values with `invalid-request` and never
-clamps. `SUSSUDIO_AUTOMATION_TOKEN` is not a settable knob. `GetLogTail` takes
-`contains` and `exclude` (keep and drop lines by case-insensitive substring;
-`maxEntries` counts kept lines). The wire contract is specified in
-`docs/architecture/performance-telemetry.md` section 3.
+## Agent sense commands (IDs 65–67)
 
-Command 68, `PerfExperimentLease`, was appended later in revision 3 (no bump):
-`{ action: status|acquire|renew|release, lease?, holder?, knobs?, ttlSeconds?,
-force? }`. One perf experiment at a time holds the knobs it varies; while it
-does, `SetTuningKnob` refuses those knobs with `invalid-state` unless its new
-optional `lease` field carries the holder's id. A holder that stops renewing
-loses the lease at expiry and the app restores its knobs. The experiment runner
-uses acquire, renew and release; ssctl `perf lease [status|release --force]` and
-MCP `perf_experiment_lease` expose status and the forced release only
-(performance-telemetry.md section 2.12).
+Manifest revision 3 also adds three commands that let an agent inspect rendered
+audio and interact with the live UI. All three are ready-independent, omit the
+embedded automation snapshot, use the extended response timeout, and return full
+diagnostic `Data` even on failure (including as structured content in MCP tools)
+so callers can recover.
 
-Eight ssctl verbs and eight MCP tools are projections of those commands
-(ssctl `perf report|window|mark|trace|lease`, `knobs`, `knob`, `log`; MCP
-`get_perf_report`, `perf_window`, `add_perf_marker`, `frame_trace`,
-`get_tuning_knobs`, `set_tuning_knob`, `perf_experiment_lease`, `get_log_tail`). The performance surface
-also has tool-only members that have no app command behind them (section 7 of the
-spec): ssctl `perf trace analyze` reads a trace dump on the local machine and
-needs no running app, ssctl `perf experiment` and MCP `run_perf_experiment` are
-clients of the existing commands driven by the shared runner in
-`tools/Common/Performance`, and MCP `analyze_frame_trace` is the MCP form of the
-offline analyzer. A consumer audit must therefore not assume that every perf verb
-or tool maps to one command, or that every command appears as a tool.
+- **`CaptureAudioOutput` (65)** — `{ seconds?, outputPath?, measureLatency? }`
+  Records this process's rendered audio via Windows process loopback (`seconds`:
+  0.5–30, default 5; `outputPath`: `WriteFile` `.wav`). Silent or empty output
+  (`no-audio-rendered`) returns `command-failed` with full analysis in `Data`.
+  `measureLatency` measures capture-delivery-to-mixer latency only (excluding
+  device input and endpoint output latency).
+- **`GetUiTree` (66)** — `{ root?, maxDepth?, interactiveOnly? }`
+  Reads the live WinUI visual tree (window content plus open popups) on the UI
+  thread. `maxDepth` is 1–64 (default 10), output is capped, and truncation is
+  explicitly reported.
+- **`InvokeUiElement` (67)** — `{ target, action?, value?, force? }`
+  Operates a control through its UI Automation peer. Rewordable issues
+  (`not-found`, `ambiguous`, `invalid-action`, `invalid-value`,
+  `action-unsupported`) return `invalid-request`; live UI state issues
+  (`hidden`, `disabled`, `action-failed`, `window-unavailable`) return
+  `command-failed`. `accelerator` is intentionally unsupported because WinUI has
+  no public API to raise a `KeyboardAccelerator`; agents should invoke the
+  owning element directly.
 
-## Agent sense commands
-
-Manifest revision 3 also appends commands 65-67, which give an automation agent
-ears and fingers. All three are ready-independent, return their result in `Data`
-without an embedded automation snapshot, and use the extended response timeout.
-
-- `CaptureAudioOutput` (65) `{ seconds?, outputPath?, measureLatency? }` records
-  this process's own rendered audio through Windows process loopback and returns
-  an analysis. `seconds` is 0.5 to 30 (default 5) and is rejected, never
-  clamped, outside that range. `outputPath` is a `WriteFile` path and must end in
-  `.wav`. A capture that did not produce audible audio is a failed response
-  (`command-failed`) that still carries the full result in `Data`; status
-  `no-audio-rendered` is never reported as a pass. `measureLatency` measures
-  capture delivery to the mixer and excludes device input latency and endpoint
-  output latency; the result states that scope.
-- `GetUiTree` (66) `{ root?, maxDepth?, interactiveOnly? }` reads the live WinUI
-  visual tree (window content plus open popups) on the UI thread. `maxDepth` is
-  1 to 64 (default 10). The output is capped and says when it truncated.
-- `InvokeUiElement` (67) `{ target, action?, value?, force? }` operates a control
-  through its automation peer. A request the agent can fix by rewording
-  (`not-found`, `ambiguous`, `invalid-action`, `invalid-value` (including a
-  list `select` whose value matches no item or several), `action-unsupported`)
-  is `invalid-request`; a state of the live UI it cannot
-  change by rewording (`hidden`, `disabled`, `action-failed`,
-  `window-unavailable`) is `command-failed`. Both carry the full result in `Data`.
-  The `accelerator` action is not supported: WinUI has no public API to raise a
-  `KeyboardAccelerator`, so the tree lists accelerators and the agent invokes the
-  element that owns one.
-
-The wire contract is specified in `docs/architecture/performance-telemetry.md`
-sections 2.9 and 2.10. The ssctl verbs `audio listen`, `ui tree` and `ui invoke`
-and the MCP tools `listen_audio_output`, `get_ui_tree` and `invoke_ui_element` are
-projections of those three commands; there is no tool-only member. The MCP tools
-return a failed call's `Data` as structured content as well (unlike the query
-tools), because the candidate list of an ambiguous target and the analysis of a
-silent capture are how the agent recovers.
-
-Ownership for each consumer is mapped in `docs/architecture/AGENT_MAP.md`; the
-architecture guardrail tests cross-check this checklist against that map.
+`ssctl` (`audio listen`, `ui tree`, `ui invoke`) and MCP (`listen_audio_output`,
+`get_ui_tree`, `invoke_ui_element`) project these three commands directly. See
+[performance-telemetry.md](performance-telemetry.md#29-ears-audio-output-probe)
+for detailed behavior.

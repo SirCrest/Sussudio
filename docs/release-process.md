@@ -19,7 +19,7 @@ rechecks the commit immediately before signing. The gate:
    `NativeXuAudioProbe`, whose shared-source inputs require explicit freshness;
 3. runs the real xUnit suite, parses a fresh TRX file, and requires a nonzero
    total with zero failures;
-4. runs the offline assembly/freshness harness as a separate stage; and
+4. runs the offline assembly/freshness harness as a separate stage;
 5. runs the package-contract helper tests; and
 6. runs `git diff --check`.
 

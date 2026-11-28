@@ -1,9 +1,16 @@
-# Diagnostic composition compatibility fixtures
+# Diagnostic Composition Compatibility Fixtures
 
-These fixtures were captured from the existing `ssctl.dll` before removing the diagnostic result projection layers and scenario flag matrix. The binary contained `DiagnosticSessionResultProjectionSet` and had SHA-256 `1D2C51A0AEB9D7526256008B4E1F08D667ECB5E64183AB5B8A5F4B3E8AD9D760`.
+Golden outputs captured from `ssctl.dll` (SHA-256
+`1D2C51A0AEB9D7526256008B4E1F08D667ECB5E64183AB5B8A5F4B3E8AD9D760`) before
+removing the intermediate diagnostic result projection layers.
 
-- `retained-analysis.json` records all 197 serialized result fields. `DiagnosticCompositionFixture.BuildResult` supplies distinct deterministic values in the retained analysis so field swaps and omissions are visible.
-- `playback-metrics.json` records extraction when playback was observed and when it was not observed, including the retained counters and observed-only snapshot defaults.
-- `scenarios.json` records the public scenario names in catalog order and each scenario's flashback export verification filename (null when it has none).
+- `retained-analysis.json` — All 197 serialized result fields seeded with
+  distinct deterministic values so field swaps or omissions fail immediately.
+- `playback-metrics.json` — Playback metric extraction when playback was
+  observed vs. unobserved, including retained counters and observed-only defaults.
+- `scenarios.json` — Public scenario names in catalog order and each scenario's
+  Flashback export verification filename (`null` when none).
 
-The fixture capture invokes only managed result, metric, and catalog code. It does not run a diagnostic session or access devices. Update an expected fixture only for an intentional contract change after examining the field-level differences.
+Tests invoke managed result, metric, and catalog code only (no live session or
+devices) and never regenerate these files. Update them only for an intentional
+contract change.

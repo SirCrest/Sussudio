@@ -66,9 +66,10 @@ and checks the working diff.
 
 The app lives in `Sussudio/`, automation programs and operational helpers in
 `tools/`, repository analysis and measurement workflows in `scripts/`, and tests
-in `tests/`. See the [tooling guide](tools/README.md) for project boundaries,
-shared source consumers, and script placement. Logs land in
-`temp/logs/Sussudio_Debug.log` when running from the repo.
+in `tests/`. See the [documentation index](docs/README.md) for architecture maps,
+automation contracts, telemetry specs, and dated research notes, or the
+[tooling guide](tools/README.md) for project boundaries and script placement.
+Logs land in `temp/logs/Sussudio_Debug.log` when running from the repo.
 
 ## Releases
 
