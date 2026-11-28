@@ -9,8 +9,6 @@ dated engineering investigations.
 - [Automation contracts](architecture/AUTOMATION_CONTRACTS.md) — Named-pipe JSON protocol, authentication, and command consumers.
 - [Performance telemetry](architecture/performance-telemetry.md) — Histograms, frame tracing, sensors, tuning knobs, agent senses (audio probe and UI automation), and experiment playbooks.
 - [Portable prerelease process](release-process.md) — Reliability gates, Azure Artifact Signing, FFmpeg manifest checks, and GitHub release steps.
-- [Architecture cleanup plan](architecture/cleanup-plan.md) — Refactoring guardrails, open structural priorities, and rationale for retained large files.
-- [Defragmentation policy](architecture/Sussudio-Defragmentation-Goal.md) — File-size and partial-class standards, paired with the [generated baseline](architecture/Sussudio-Defragmentation-Baseline.generated.md).
 
 ## Related guides outside `docs/`
 

@@ -4,8 +4,6 @@ This map links each subsystem to its live source owners and key runtime
 invariants. Update it in the same commit whenever you move or split a
 responsibility.
 
-- Pending structural work and retained large-file rationales: [cleanup-plan.md](cleanup-plan.md)
-- Measured file/line counts: [Sussudio-Defragmentation-Baseline.generated.md](Sussudio-Defragmentation-Baseline.generated.md)
 - Automation wire protocol: [AUTOMATION_CONTRACTS.md](AUTOMATION_CONTRACTS.md)
 - Performance telemetry and agent senses: [performance-telemetry.md](performance-telemetry.md)
 
@@ -170,7 +168,7 @@ See [tools/README.md](../../tools/README.md) for all nine C# tool projects, the
 | Automation CLI & MCP | `tools/ssctl/`, `tools/McpServer/`, `tools/AutomationClient/`, `tools/send-automation-command.ps1` | Operator CLI (`ssctl`), MCP server bridge, low-level pipe client, and PowerShell wrapper. Fixed commands use typed `AutomationCommandKind` overloads. |
 | Shared tool source | `tools/Common/` (`AutomationSnapshotFormatter.cs`, `PresentMon/`, `Performance/`), `tools/DiagnosticSession/` | Compiled into both `ssctl` and `McpServer` via `Compile Include` globs — rebuild both after edits. Includes offline `FrameTraceAnalyzer`, `PerfExperimentRunner`, PresentMon wrapper, and diagnostic scenarios. |
 | Hardware probes & labs | `tools/{CoreAudioEndpointProbe,EgavdsAudioProbe,KsAudioNodeProbe,NativeXuAudioProbe,HdrLab,RtkIoShim}/` | Audio/XU/KS/HDR diagnostic probes. `NativeXuAudioProbe` links production capture/XU sources directly. |
-| Validation & perf scripts | `scripts/validate.ps1`, `scripts/architecture/{Report-DeadSurface,Capture-SussudioDefragBaseline}.ps1`, `scripts/performance/*.ps1`, `tools/reliability-gates.ps1`, `tools/package-github-release.ps1` | Single-entry validation, dead-surface audit, architecture baseline generator, live telemetry/sense/recovery checks, release gating, and signed ZIP packaging. |
+| Validation & perf scripts | `scripts/validate.ps1`, `scripts/architecture/Report-DeadSurface.ps1`, `scripts/performance/*.ps1`, `tools/reliability-gates.ps1`, `tools/package-github-release.ps1` | Single-entry validation, dead-surface audit, live telemetry/sense/recovery checks, release gating, and signed ZIP packaging. |
 | Test suite | `tests/Sussudio.Tests/` | xUnit regression suite + `HarnessCore.cs` assembly-load smoke check. See [tests/Sussudio.Tests/MIGRATION.md](../../tests/Sussudio.Tests/MIGRATION.md). |
 
 ## Environment variables

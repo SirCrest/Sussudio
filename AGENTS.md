@@ -26,6 +26,10 @@ A cleanup is successful only if the system is easier to reason about afterward. 
 
 Avoid changes that only move code around, hide complexity behind vague names, create abstractions before the responsibility boundary is proven, or make future debugging require more guesswork.
 
+- Optimize for behavioral locality, not file or line count. Do not split a cohesive file just because it is long, and do not merge unrelated code just to shrink file count.
+- `partial class` is not an architectural boundary. Use it only for generated/XAML code, platform splits, or an established multi-way split of one cohesive type (such as `CaptureService` or `D3D11PreviewRenderer`).
+- Keep sub-80-line files only when they represent a clear standalone boundary (leaf model, interface, enum, policy, adapter, or XAML companion).
+
 ## Hard Safety Rails
 
 - Do not silently fall back from HDR or selected recording codecs.

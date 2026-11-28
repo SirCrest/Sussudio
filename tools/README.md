@@ -3,7 +3,7 @@
 `tools/` owns runnable automation programs, hardware probes, and operational
 build, release, and validation helpers. Repository analysis and measurement
 workflows belong in purpose folders under `scripts/`, such as
-[architecture baselines](../scripts/architecture/Capture-SussudioDefragBaseline.ps1)
+[dead-surface reports](../scripts/architecture/Report-DeadSurface.ps1)
 and [preview measurements](../scripts/performance/Measure-PreviewScenario.ps1).
 Keep helpers beside the program or workflow they serve.
 
