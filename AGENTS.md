@@ -1,102 +1,41 @@
 # Sussudio Agent Guide
 
-## Engineering Taste
+WinUI 3 / .NET 8 Windows capture and recording app. App source lives under `Sussudio/`.
 
-Sussudio values careful, measured, high-performance engineering. Make the code feel intentional and durable.
+## Project Invariants & Safety Rails
+- **UI bindings:** Manual code-behind binding (`PropertyChanged` switch + `SetupBindings`). No `x:Bind`.
+- **HDR & codecs:** Never silently degrade from HDR / P010 (no 8-bit fallback) or selected recording codecs.
+- **Hot paths:** Do not introduce blocking waits into source-reader hot paths.
+- **Automation & IPC:** Preserve every `AutomationProperties.AutomationId` and wire contract. When changing named-pipe automation, check shared contracts, `ssctl`, MCP, `AutomationClient`, PowerShell helpers, and tests.
+- **Exceptions:** `AccessViolationException` cannot be caught in .NET 8+ (corrupted-state exception)—do not wrap it in `try/catch`.
+- **Working tree & worktrees:** Verify the active checkout with `git rev-parse --show-toplevel` (or `git worktree list --porcelain`) before editing; multiple sibling worktrees exist. Never stash, reset, clean, or discard changes as a debugging step, and do not edit files another active agent/Codex task is modifying.
+- **Repo notes & ownership:** Check `.claude/napkin.md` for repo-specific traps before substantial work, and update `docs/architecture/AGENT_MAP.md` when moving behavior ownership.
+- **Gotchas:** Search for type names (not only method calls) before trimming `using`s or dependencies, and preserve UTF-8 when rewriting files with PowerShell.
 
-- Prefer boring, explicit ownership over clever abstraction.
-- Prefer measured performance preservation over speculative optimization.
-- Prefer small, verified steps over dramatic rewrites.
-- Prefer names that explain the runtime role of a thing, not just its implementation detail.
-- Prefer code that a performance-minded engineer could audit quickly: clear state transitions, bounded queues, explicit lifetimes, and visible failure modes.
-- When touching hot paths, think in allocations, copies, locks, thread hops, GPU/CPU synchronization, and shutdown behavior.
-- When touching UI, preserve polish: transitions, spacing, visible state, and demo-facing behavior matter.
-- When unsure, investigate the uncertainty and leave evidence.
+## App Interaction & MCP
+- Prefer MCP tools (`get_app_state`, `capture_window_screenshot`, `window_action`, `control_preview`, `control_recording`, `get_diagnostics`, `run_diagnostic_session`, `wait_for_condition`, `verify_recording`, `assert_snapshot`) over hand-built pipe JSON—enum ordinals drift.
+- Runtime log: `temp/logs/Sussudio_Debug.log`. Check recent entries after launching the app or diagnosing runtime/A-V failures (no need to read it after pure compiles/unit tests or sit in a 60-second `tail -f` loop).
 
-## Preferred Agent Behavior
-
-- Start from live repo evidence. Re-read the files you are about to change, even if the prompt includes a detailed summary.
-- Give each behavior one obvious owner. When moving behavior to a new file, controller, facade, or partial, update `docs/architecture/AGENT_MAP.md` in the same slice. Do not add tests that pin which file a symbol lives in.
-- Preserve runtime contracts. Capture, recording, HDR, Flashback, audio, preview pacing, and automation protocol behavior should stay identical unless the task explicitly asks for a behavior change.
-- Commit coherent checkpoints during long-running cleanup work so rollback stays easy. Commit only changes belonging to the current task; inspect the staged diff and preserve unrelated work.
-
-## Refactor Standard
-
-A cleanup is successful only if the system is easier to reason about afterward. Reduce the number of files an agent must inspect before making a safe change, and keep names and folders deliberate.
-
-Avoid changes that only move code around, hide complexity behind vague names, create abstractions before the responsibility boundary is proven, or make future debugging require more guesswork.
-
-## Hard Safety Rails
-
-- Do not silently fall back from HDR or selected recording codecs.
-- Do not reintroduce blocking waits into source-reader hot paths.
-- Do not change automation command IDs, names, or wire protocol behavior without updating every consumer and test.
-- Do not claim work is complete if validation was skipped or failed.
-
-## Agent Failure Modes To Watch For
-
-Agents have repeatedly made these mistakes in this repo. Check for them before finishing:
-
-- Looking in old pre-rename paths. The app source is under `Sussudio/`.
-- Treating named-pipe automation as only app plus dispatcher. Check shared contracts, `ssctl`, MCP, AutomationClient, PowerShell helper scripts, and tests.
-- Trimming usings or dependencies by only searching for method calls. Search for type names too.
-- Making mechanical PowerShell rewrites without preserving UTF-8 and inspecting the diff immediately afterward.
-
-## Testing Policy
-
-- Never write unit tests after you write code.
-- Highly prefer E2E tests as the sole testing mechanism. Use them to verify complex features work: drive the live app through `ssctl` diagnostic sessions or the MCP tools (`run_diagnostic_session`, `control_recording`, `wait_for_condition`, `verify_recording`, `assert_snapshot`). At the end of E2E tests, produce a verifiable and repeatable artifact — a recording checked by `verify_recording`/`RecordingVerifier`, a diagnostic-session report, or a JSON result under `artifacts/` — that another agent can re-run and re-check.
-- If you must test a system in isolation, first write down all the ways it could fail, then write the code. Isolated tests are for failure modes E2E cannot reach: fault injection, cancellation, races, timeouts, shutdown, crash recovery, malformed input, and wire contracts consumed by external tools.
-- Do not write tests that assert on source text, file layout, file existence, or which file owns a method. They catch refactors, not bugs.
-- Test-harness code (child-process runners, fixtures, skip classifiers) gets its own tests only when a harness bug could turn a failing test into a pass or a skip. A harness bug that makes tests fail, hang, or error is already caught by the tests that use it.
-
-## Validation
-
-After meaningful code changes, including ownership moves and runtime changes, run the single validation entry point:
+## Build & Validation
+Preferred validation entry point (builds, runs xUnit, assembly-load smoke check, and `git diff --check`, writing `artifacts/validation.json`):
 
 ```powershell
 powershell -NoProfile -File scripts\validate.ps1
-```
-
-It builds the solution, runs the xUnit suite, performs the assembly-load smoke check, and runs `git diff --check`, then writes `artifacts/validation.json` describing what ran, what passed, and what the run does not prove. Exit code is 0 only when every step succeeded. Read the JSON rather than scraping console output.
-
-That smoke step only loads the built app assembly and executes **zero tests**; it is reported as its own step kind and must never be cited as regression coverage. The xUnit suite is the only source of test results.
-
-`scripts\validate.ps1` uses `--no-restore` because NuGet writes to the global package cache, which a workspace-scoped agent sandbox denies silently. Run it with `-Restore` when running outside a confined sandbox, and note that a confined sandbox also blocks both MSBuild compiler paths (the shared `VBCSCompiler` named pipe and the piped-stdio `csc` task), so builds inside one require elevated access.
-
-When editing shared automation or tool sources, also rebuild affected tools such as `ssctl` and `NativeXuAudioProbe`.
-
-Passing automated checks does not prove live capture, audible output, HDR display correctness, or recording playback. When those behaviors change, also run relevant live checks where possible. Report automated results and live observations separately, and identify any failed, skipped, or unavailable checks and the resulting limits on what was verified.
-
-Treat build failures diagnostically. Check for locked app/tool processes and stale binaries before assuming the source is broken. Before stopping a process such as `Sussudio.exe` or `McpServer.exe` that locks build outputs, check whether it is recording or serving an active session. Coordinate any interruption with the session owner, using existing authorization where applicable. Once the lock is safely cleared, rerun the real build path and restore the session afterward where possible.
-
-The common case is `MSB3027`/`MSB3026` on `tools\McpServer\bin\...\Sussudio.Automation.Contracts.dll`: a running `McpServer` locks the copy step, which fails the build even though `McpServer.csproj` compiled fine. **The Codex desktop app relaunches McpServer whenever it opens**, so this recurs and killing the processes by hand is not a fix. Run validation with `-ClearToolLocks`, which stops only lockers whose image lives under this repository and records what it stopped:
-
-```powershell
 powershell -NoProfile -File scripts\validate.ps1 -ClearToolLocks
 ```
 
-`artifacts/validation.json` reports `environmentLockDetected` and the `lockClearing` record, so a locked build is never mistaken for broken source. If `lockClearing.respawned` lists anything, the launcher won the race and the build will still fail.
+- **File locks (`MSB3027`/`MSB3026`):** Running `Sussudio.exe` or `McpServer.exe` (which Codex desktop relaunches automatically) locks `Sussudio.Automation.Contracts.dll`. Close an active preview via MCP `window_action(close, armClose=true)` or use `-ClearToolLocks` (check `lockClearing` in `artifacts/validation.json`; never interrupt an active recording session without checking first).
+- **Restore & sandboxes:** `validate.ps1` defaults to `--no-restore` for sandbox compatibility (pass `-Restore` outside a confined sandbox; confined sandboxes also block MSBuild compiler pipes).
+- **Direct build/test commands:**
+  ```powershell
+  dotnet build Sussudio/Sussudio.csproj -p:Platform=x64 -p:StageLatestBuild=true
+  dotnet test tests/Sussudio.Tests/Sussudio.Tests.csproj -p:Platform=x64
+  ```
+- **Smoke check caveat:** `dotnet run --project tests/Sussudio.Tests/ -- <Sussudio.dll>` only loads the assembly and runs zero tests—never cite it as regression coverage.
+- **Tools:** When changing shared automation/tool sources, rebuild affected tools (`ssctl`, `NativeXuAudioProbe`).
+- **Live verification:** Automated checks do not prove live capture, audio, HDR display, or recording playback—report automated results and live observations separately.
 
-## Dead Surface
-
-Run before starting work in an area, and after finishing a cleanup slice:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\architecture\Report-DeadSurface.ps1
-```
-
-It writes `artifacts/dead-surface.json` and reports production code that nothing uses: environment variables read but never set or documented, private fields assigned but never read, private methods with no call site, and public, internal or protected methods that nothing in the repo names except their own declarations. The last category skips methods a framework or the runtime can call without naming them: overrides, virtual, abstract, extern and partial methods, attributed methods, pattern-bound names such as `GetEnumerator`, and every method of a type whose partial family derives from a type the repo does not declare.
-
-**Every reported item is either deleted, or annotated in place with a comment saying why it must stay.** There is no third option. A report that is read and then ignored is worse than no report, because the next agent cannot tell a deliberate keeper from an oversight.
-
-The detection is deliberately conservative: false negatives are fine, false positives are not, because a report that cries wolf gets ignored. A `ref`/`out` use counts as a read, event and delegate fields are skipped, XAML-wired handlers are resolved from markup, and field reads are resolved across partial-class siblings. If you find a new false-positive class, fix the script rather than dismissing the report.
-
-## Windows And Worktree Notes
-
-- Read `.claude/napkin.md` before substantial work; it contains repo-specific traps and recent lessons.
-- Do not rely on remembered worktree names. Verify current checkouts with `git worktree list --porcelain`.
-- If working in a sibling worktree, run Git and build commands against that exact path.
-- Use PowerShell syntax rather than bash idioms. Prefer separate commands for clarity and compatibility with Windows PowerShell 5.1; PowerShell 7 supports `&&`.
-- Prefer `rg PATTERN folder --glob "*.cs"` over wildcard path arguments such as `Sussudio/MainWindow*.cs`.
-- Avoid broad repo-wide `Select-String`; narrow the path or use `rg`.
+## Testing, Debugging & Cleanup Guidance
+- **Testing:** Prefer E2E tests via `ssctl`/MCP (leaving verifiable artifacts under `artifacts/`) for runtime, capture, and recording behavior. Use isolated unit tests for pure logic, wire contracts, cancellation, races, timeouts, shutdown, crash recovery, and malformed input. Do not write tests that assert on source text, file layout, or which file owns a method.
+- **Debugging A/V & runtime bugs:** Symptoms in capture/encoder/playback paths often mislead. For non-obvious A/V bugs, trace the full path (`capture -> buffer -> encoder -> sink -> muxer`) and verify with logs or an MCP diagnostic probe before guessing; reconsider the design after 3 failed incremental attempts.
+- **Dead-surface cleanup:** For dedicated cleanup slices, run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\architecture\Report-DeadSurface.ps1` (`artifacts/dead-surface.json`) and either delete or annotate items in scope (fix false-positive classes in the script rather than ignoring reports).
