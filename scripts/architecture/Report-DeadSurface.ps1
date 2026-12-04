@@ -116,11 +116,12 @@ function Test-Annotated {
 }
 
 # Corpus: everything that could reference or set a symbol. Read once.
-# docs/ matters: an environment knob documented in AGENT_MAP.md is a deliberate
-# operator control, not dead surface. .xaml matters: a Click handler is wired by
-# markup and has no C# call site.
+# Prose is deliberately not part of the corpus: a knob or method that only a markdown
+# file names is still dead surface. Deliberate operator controls say so in code with
+# a `dead-surface:` annotation. .xaml matters: a Click handler is wired by markup and
+# has no C# call site.
 $corpusFiles = @($production)
-foreach ($extra in @("tests", "scripts", ".github", "docs", ".claude")) {
+foreach ($extra in @("tests", "scripts", ".github")) {
     $path = Join-Path $Root $extra
     if (-not (Test-Path -LiteralPath $path)) { continue }
     $corpusFiles += Get-FilteredFiles -StartPath $path -Extensions $corpusExtensions
