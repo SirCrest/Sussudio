@@ -31,7 +31,10 @@ Categories:
 
 param(
     [string]$Root = (Get-Location).Path,
-    [string]$OutputJson = "artifacts/dead-surface.json"
+    [string]$OutputJson = "artifacts/dead-surface.json",
+    # Exit 1 when anything is reported. scripts\validate.ps1 passes this so an unannotated
+    # keeper or a new dead symbol fails validation instead of waiting to be read.
+    [switch]$FailOnFindings
 )
 
 Set-StrictMode -Version Latest
@@ -424,3 +427,5 @@ $fieldUnread | Select-Object -First 12 | ForEach-Object { "  {0}" -f $_.name }
 $methodUncalled | Select-Object -First 12 | ForEach-Object { "  {0}" -f $_.name }
 "--- member-uncalled ---"
 $memberUncalled | ForEach-Object { "  {0}" -f $_.name }
+
+if ($FailOnFindings -and $findings.Count -gt 0) { exit 1 }

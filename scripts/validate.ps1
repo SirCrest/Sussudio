@@ -272,6 +272,17 @@ else {
 $steps += Invoke-Step -Name "whitespace" -Kind "diff" -Command @(
     "git", "diff", "--check")
 
+# Repository-policy lints. Each replaces prose that used to ask agents to remember the rule:
+#   dead-surface    every unused symbol is deleted or annotated with a `dead-surface:` comment
+#   text-hygiene    UTF-8 and BOM integrity, PowerShell parse errors, dangling doc links and paths
+$steps += Invoke-Step -Name "dead-surface" -Kind "lint" -Command @(
+    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+    (Join-Path $Root "scripts\architecture\Report-DeadSurface.ps1"), "-Root", $Root, "-FailOnFindings")
+
+$steps += Invoke-Step -Name "text-hygiene" -Kind "lint" -Command @(
+    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+    (Join-Path $Root "scripts\architecture\Test-RepoTextHygiene.ps1"), "-Root", $Root)
+
 $testStep = $steps | Where-Object { $_.name -eq "tests" } | Select-Object -First 1
 $totals = Get-TestTotals -Text $testStep.output
 $failedTests = Get-FailedTestNames -Text $testStep.output
