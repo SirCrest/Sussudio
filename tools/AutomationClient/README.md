@@ -1,7 +1,7 @@
 # AutomationClient
 
 Lightweight command-line transport for Sussudio's named-pipe automation API. For
-day-to-day operator and agent workflows, prefer `ssctl` (see [tools/README.md](../README.md)).
+day-to-day operator and agent workflows, prefer `ssctl`.
 
 ## Build
 

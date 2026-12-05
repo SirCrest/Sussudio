@@ -431,6 +431,28 @@ public sealed class AutomationCommandCatalogTests
         }
     }
 
+    [Fact]
+    public void CatalogCliHelpOmitsGlobalFlags()
+    {
+        // ssctl prints global flags in its Flags section and appends [--json] via
+        // WriteCatalogHelpLine. Embedding them inside Catalog.CliHelp causes
+        // duplicate tokens such as "paths [--json] [--json]".
+        var globalFlags = new[] { "--json", "--pipe", "--timeout", "--token", "--verbose" };
+        foreach (var kind in Enum.GetValues<AutomationCommandKind>())
+        {
+            var cliHelp = AutomationCommandCatalog.Get(kind).CliHelp;
+            if (string.IsNullOrWhiteSpace(cliHelp))
+            {
+                continue;
+            }
+
+            foreach (var flag in globalFlags)
+            {
+                Assert.DoesNotContain(flag, cliHelp, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+    }
+
     // ── Helpers ──────────────────────────────────────────────────────────────
 
     private static string CreateScratchDirectory()
