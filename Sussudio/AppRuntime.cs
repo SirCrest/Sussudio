@@ -23,6 +23,10 @@ namespace Sussudio;
 public static class RuntimePaths
 {
     private const string LogRootEnvVar = "SUSSUDIO_LOG_ROOT";
+    // Isolation seam for the stable recovery root. Tests point it at a private
+    // temp directory so suites never touch the user's real recovery folder.
+    private const string RecoveryDirectoryEnvVar = "SUSSUDIO_RECOVERY_DIRECTORY";
+    private const string RecoveryDirectoryName = "RecordingRecovery";
     private static readonly Lazy<string> RepoRoot = new(ResolveRepoRoot, LazyThreadSafetyMode.ExecutionAndPublication);
     private static readonly Lazy<string> RepoTempRoot = new(
         () => EnsureDirectory(Path.Combine(RepoRoot.Value, "temp")),
@@ -36,6 +40,17 @@ public static class RuntimePaths
     public static string GetRepoLogRoot() => RepoLogRoot.Value;
     public static string GetRepoTempFile(string fileName) => Path.Combine(GetRepoTempRoot(), fileName);
     public static string GetRepoLogFile(string fileName) => Path.Combine(GetRepoLogRoot(), fileName);
+
+    public static string GetRecordingRecoveryDirectory()
+    {
+        var overrideDirectory = Environment.GetEnvironmentVariable(RecoveryDirectoryEnvVar);
+        return !string.IsNullOrWhiteSpace(overrideDirectory)
+            ? overrideDirectory
+            : Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Sussudio",
+                RecoveryDirectoryName);
+    }
 
     private static string ResolveLogRoot()
     {
