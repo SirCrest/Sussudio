@@ -2383,6 +2383,7 @@ internal sealed unsafe class FlashbackExporter : IDisposable
             outputPtsOffsetUs,
             videoStreamIndex,
             segmentVideoFrameDurUs);
+        segmentPacketState.IsZeroBasedContainer = IsZeroBasedSegmentContainer(_activeInputContext);
 
         try
         {
@@ -2568,13 +2569,71 @@ internal sealed unsafe class FlashbackExporter : IDisposable
                 }
 
                 if (localSeekUs == 0)
+                {
+                    if (state.SegmentInOffsetUs <= 250_000 &&
+                        TrySeekFirstSegmentKeyframeForward(videoStream, in state, streamMap, packet, ct))
+                    {
+                        return;
+                    }
+
                     throw new FlashbackExportException("Flashback export failed: no decodable keyframe precedes the requested start.", FlashbackExportFailureCodes.InputReadFailed);
+                }
                 searchLeadUs = Math.Min(state.SegmentInOffsetUs, searchLeadUs > long.MaxValue / 2 ? long.MaxValue : searchLeadUs * 2);
             }
         }
         finally
         {
             ffmpeg.av_packet_free(&packet);
+        }
+    }
+
+    private bool TrySeekFirstSegmentKeyframeForward(
+        AVStream* videoStream,
+        in SegmentPacketWriteState state,
+        int[] streamMap,
+        AVPacket* packet,
+        CancellationToken ct)
+    {
+        var seekTimestamp = ffmpeg.av_rescale_q(state.TimestampOriginUs, SegmentPacketUsTimeBase, videoStream->time_base);
+        var seekResult = ffmpeg.av_seek_frame(_activeInputContext, state.VideoStreamIndex, seekTimestamp, ffmpeg.AVSEEK_FLAG_BACKWARD);
+        if (seekResult < 0)
+        {
+            return false;
+        }
+
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            ffmpeg.av_packet_unref(packet);
+            var readResult = ffmpeg.av_read_frame(_activeInputContext, packet);
+            if (readResult == ffmpeg.AVERROR_EOF || readResult < 0)
+            {
+                return false;
+            }
+
+            if (packet->stream_index != state.VideoStreamIndex || packet->pts == ffmpeg.AV_NOPTS_VALUE)
+            {
+                continue;
+            }
+
+            var ptsUs = ffmpeg.av_rescale_q(packet->pts, videoStream->time_base, SegmentPacketUsTimeBase);
+            var relativePtsUs = ptsUs - state.TimestampOriginUs;
+            if (state.SegmentOutOffsetUs < long.MaxValue && relativePtsUs > state.SegmentOutOffsetUs)
+            {
+                return false;
+            }
+
+            if ((packet->flags & ffmpeg.AV_PKT_FLAG_KEY) == 0)
+            {
+                continue;
+            }
+
+            var outputStream = _activeOutputContext->streams[streamMap[state.VideoStreamIndex]];
+            ffmpeg.av_packet_rescale_ts(packet, videoStream->time_base, outputStream->time_base);
+            state.BufferedPackets.Add((IntPtr)ClonePacketOrThrow(packet, "segment_preroll_forward"));
+            state.BufferedStreamIndices.Add(state.VideoStreamIndex);
+            Logger.Log($"FLASHBACK_EXPORT_PREROLL_SEEK_FIRST_KEYFRAME seg={state.SegmentIndex} keyframe_us={ptsUs} local_in_us={state.SegmentInOffsetUs}");
+            return true;
         }
     }
 
@@ -2609,9 +2668,12 @@ internal sealed unsafe class FlashbackExporter : IDisposable
             var comparePtsUs = state.UseSegmentTimeline
                 ? absolutePtsUs - state.TimestampOriginUs
                 : absolutePtsUs;
-            if (sourceStreamIndex == state.VideoStreamIndex && absolutePtsUs > state.AbsMaxPtsUs)
+            var sessionAbsolutePtsUs = state.UseSegmentTimeline
+                ? state.SegmentTimelineStartUs + comparePtsUs
+                : absolutePtsUs;
+            if (sourceStreamIndex == state.VideoStreamIndex && sessionAbsolutePtsUs > state.AbsMaxPtsUs)
             {
-                state.AbsMaxPtsUs = absolutePtsUs;
+                state.AbsMaxPtsUs = sessionAbsolutePtsUs;
             }
 
             if (state.SegmentOutOffsetUs < long.MaxValue && comparePtsUs > state.SegmentOutOffsetUs)
@@ -2745,7 +2807,9 @@ internal sealed unsafe class FlashbackExporter : IDisposable
         public int SegmentIndex { get; }
         public bool UseSegmentTimeline { get; }
         public long SegmentTimelineStartUs { get; }
-        public long TimestampOriginUs => UseSegmentTimeline ? SegmentTimelineStartUs : MinBaseUs!.Value;
+        public bool IsZeroBasedContainer { get; set; }
+        public long TimestampOriginUs =>
+            ResolveSegmentTimestampOriginUs(UseSegmentTimeline, SegmentTimelineStartUs, MinBaseUs, IsZeroBasedContainer);
         public long SegmentInOffsetUs { get; }
         public long SegmentOutOffsetUs { get; }
         public long OutputPtsOffsetUs { get; }
@@ -2761,6 +2825,61 @@ internal sealed unsafe class FlashbackExporter : IDisposable
         public long AbsMaxPtsUs { get; set; }
         public long VideoTimestampRepairUs { get; set; }
         public int VideoPacketsSeen { get; set; }
+    }
+
+    private static long ResolveSegmentTimestampOriginUs(
+        bool useSegmentTimeline,
+        long segmentTimelineStartUs,
+        long? minBaseUs,
+        bool isZeroBasedContainer)
+    {
+        if (!useSegmentTimeline)
+        {
+            return minBaseUs!.Value;
+        }
+
+        if (IsZeroBasedSegmentTimeline(segmentTimelineStartUs, minBaseUs, isZeroBasedContainer))
+        {
+            return Math.Max(0, minBaseUs!.Value);
+        }
+
+        return segmentTimelineStartUs;
+    }
+
+    private static bool IsZeroBasedSegmentTimeline(
+        long segmentTimelineStartUs,
+        long? minBaseUs,
+        bool isZeroBasedContainer)
+    {
+        if (segmentTimelineStartUs <= 0 || !minBaseUs.HasValue)
+        {
+            return false;
+        }
+
+        var fileBaseUs = minBaseUs.Value;
+        if (isZeroBasedContainer)
+        {
+            return Math.Abs(fileBaseUs) < Math.Abs(fileBaseUs - segmentTimelineStartUs);
+        }
+
+        return segmentTimelineStartUs >= 500_000 && Math.Abs(fileBaseUs) < 50_000;
+    }
+
+    private static bool IsZeroBasedSegmentContainer(AVFormatContext* formatContext)
+    {
+        if (formatContext == null || formatContext->iformat == null || formatContext->iformat->name == null)
+        {
+            return false;
+        }
+
+        var name = Marshal.PtrToStringAnsi((IntPtr)formatContext->iformat->name);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        return name.Contains("mp4", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("mov", StringComparison.OrdinalIgnoreCase);
     }
 
     private static long AddNonNegativeSaturated(long left, long right)

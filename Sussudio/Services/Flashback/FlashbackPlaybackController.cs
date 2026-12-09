@@ -1023,7 +1023,8 @@ internal sealed partial class FlashbackPlaybackController : IDisposable
         var decoder = new FlashbackDecoder
         {
             KeyframeLookup = (path, target) =>
-                _bufferManager.TryFindKeyframeAtOrBefore(path, target, out var keyframe) ? keyframe : null
+                _bufferManager.TryFindKeyframeAtOrBefore(path, target, out var keyframe) ? keyframe : null,
+            SegmentStartPtsLookup = _bufferManager.GetSegmentStartPts
         };
         decoder.Initialize(devicePtr, contextPtr);
 
@@ -1264,61 +1265,68 @@ internal sealed partial class FlashbackPlaybackController : IDisposable
             return false;
         }
 
-        var nextPath = _bufferManager.GetNextSegmentFile(currentPath);
-        if (string.IsNullOrWhiteSpace(nextPath) || IsSamePlaybackPath(nextPath, currentPath))
+        const int MaxAdjacentSegmentHops = 3;
+        var probePath = currentPath;
+        for (var hop = 0; hop < MaxAdjacentSegmentHops; hop++)
         {
-            return false;
-        }
-
-        var nextStart = _bufferManager.GetSegmentStartPts(nextPath);
-        if (!nextStart.HasValue)
-        {
-            return false;
-        }
-
-        var targetGap = (nextStart.Value - seekTarget).Duration();
-        if (targetGap > AdjacentSegmentSeekFallbackWindow)
-        {
-            return false;
-        }
-
-        effectiveSeekTarget = seekTarget < nextStart.Value ? nextStart.Value : seekTarget;
-        try
-        {
-            Logger.Log(
-                $"FLASHBACK_PLAYBACK_ADJACENT_SEGMENT_SEEK reason={reason} " +
-                $"from='{System.IO.Path.GetFileName(currentPath)}' next='{System.IO.Path.GetFileName(nextPath)}' " +
-                $"target_ms={(long)seekTarget.TotalMilliseconds} effective_ms={(long)effectiveSeekTarget.TotalMilliseconds}");
-            ReopenDecoderPlaybackFile(
-                decoder,
-                nextPath,
-                ref fileOpen,
-                updateCurrentOpenPath: true,
-                closeOnlyWhenOpen: true);
-            cancellationToken.ThrowIfCancellationRequested();
-            if (SeekToWithCapTelemetry(decoder, effectiveSeekTarget, reason, cancellationToken))
+            var nextPath = _bufferManager.GetNextSegmentFile(probePath);
+            if (string.IsNullOrWhiteSpace(nextPath) || IsSamePlaybackPath(nextPath, probePath))
             {
-                Interlocked.Increment(ref _playbackSegmentSwitches);
-                Interlocked.Exchange(ref _lastSegmentSwitchUtcUnixMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                ResetPlaybackPtsCadenceBaseline();
-                return true;
+                return false;
             }
 
-            SetReopenFailure(reason, "adjacent_seek_failed", effectiveSeekTarget);
-            Logger.Log($"FLASHBACK_PLAYBACK_ADJACENT_SEGMENT_SEEK_FAIL reason={reason} path='{nextPath}' offset_ms={(long)effectiveSeekTarget.TotalMilliseconds}");
-            return false;
+            var nextStart = _bufferManager.GetSegmentStartPts(nextPath);
+            if (!nextStart.HasValue)
+            {
+                return false;
+            }
+
+            var targetGap = (nextStart.Value - seekTarget).Duration();
+            if (targetGap > AdjacentSegmentSeekFallbackWindow)
+            {
+                return false;
+            }
+
+            effectiveSeekTarget = seekTarget < nextStart.Value ? nextStart.Value : seekTarget;
+            try
+            {
+                Logger.Log(
+                    $"FLASHBACK_PLAYBACK_ADJACENT_SEGMENT_SEEK reason={reason} hop={hop + 1} " +
+                    $"from='{System.IO.Path.GetFileName(probePath)}' next='{System.IO.Path.GetFileName(nextPath)}' " +
+                    $"target_ms={(long)seekTarget.TotalMilliseconds} effective_ms={(long)effectiveSeekTarget.TotalMilliseconds}");
+                ReopenDecoderPlaybackFile(
+                    decoder,
+                    nextPath,
+                    ref fileOpen,
+                    updateCurrentOpenPath: true,
+                    closeOnlyWhenOpen: true);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (SeekToWithCapTelemetry(decoder, effectiveSeekTarget, reason, cancellationToken))
+                {
+                    Interlocked.Increment(ref _playbackSegmentSwitches);
+                    Interlocked.Exchange(ref _lastSegmentSwitchUtcUnixMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    ResetPlaybackPtsCadenceBaseline();
+                    return true;
+                }
+
+                SetReopenFailure(reason, "adjacent_seek_failed", effectiveSeekTarget);
+                Logger.Log($"FLASHBACK_PLAYBACK_ADJACENT_SEGMENT_SEEK_FAIL reason={reason} hop={hop + 1} path='{nextPath}' offset_ms={(long)effectiveSeekTarget.TotalMilliseconds}");
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                SetReopenFailure(reason, ex.GetType().Name, effectiveSeekTarget);
+                Logger.Log($"FLASHBACK_PLAYBACK_ADJACENT_SEGMENT_SEEK_ERROR reason={reason} hop={hop + 1} path='{nextPath}' type={ex.GetType().Name} msg='{ex.Message}'");
+                MarkDecoderPlaybackFileClosed(ref fileOpen);
+            }
+
+            probePath = nextPath;
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            SetReopenFailure(reason, ex.GetType().Name, effectiveSeekTarget);
-            Logger.Log($"FLASHBACK_PLAYBACK_ADJACENT_SEGMENT_SEEK_ERROR reason={reason} path='{nextPath}' type={ex.GetType().Name} msg='{ex.Message}'");
-            MarkDecoderPlaybackFileClosed(ref fileOpen);
-            return false;
-        }
+
+        return false;
     }
 
     private void ReopenDecoderPlaybackFile(

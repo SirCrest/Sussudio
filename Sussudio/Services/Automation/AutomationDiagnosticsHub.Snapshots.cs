@@ -915,7 +915,13 @@ public sealed partial class AutomationDiagnosticsHub
 
         try
         {
-            var size = new FileInfo(lastOutputPath).Length;
+            var info = new FileInfo(lastOutputPath);
+            if (!info.Exists)
+            {
+                return BuildLastOutputProbe(lastOutputPath, exists: false, sizeBytes: null, isRecording: isRecording);
+            }
+
+            var size = info.Length;
             if (!isRecording)
             {
                 _cachedFinalOutputSize = size;

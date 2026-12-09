@@ -350,6 +350,46 @@ public sealed class CleanupRegressionContractsTests
         }
     }
 
+    [Fact]
+    public void FlashbackExporter_ZeroBasedFmp4Segment_ResolvesLocalTimestampOrigin()
+    {
+        var exporterType = RequireType("Sussudio.Services.Flashback.FlashbackExporter");
+        var resolveOrigin = exporterType.GetMethod("ResolveSegmentTimestampOriginUs", AnyStatic)!;
+
+        // Zero-based fMP4 (AV1) rotated segment: session start is 60.483s, file packets start at 0.
+        Assert.Equal(0L, (long)resolveOrigin.Invoke(null, new object?[] { true, 60_483_000L, 0L, true })!);
+        // Short fMP4 rotation (500ms) with file packets starting at 0 still resolves local origin.
+        Assert.Equal(0L, (long)resolveOrigin.Invoke(null, new object?[] { true, 500_000L, 0L, true })!);
+        // Negative audio priming in a zero-based fMP4 clamps origin to 0 so video frame 0 maps to StartPts.
+        Assert.Equal(0L, (long)resolveOrigin.Invoke(null, new object?[] { true, 15_641_000L, -21_333L, true })!);
+        // Absolute-PTS MPEG-TS rotated segment with delayed tail packets keeps SegmentTimelineStartUs.
+        Assert.Equal(165_700_000L, (long)resolveOrigin.Invoke(null, new object?[] { true, 165_700_000L, 165_630_667L, false })!);
+        // Synthetic MP4 carrying absolute session timestamps still keeps SegmentTimelineStartUs.
+        Assert.Equal(60_483_000L, (long)resolveOrigin.Invoke(null, new object?[] { true, 60_483_000L, 60_483_000L, true })!);
+        // When segment timeline is disabled, always uses discovered MinBaseUs.
+        Assert.Equal(12_345L, (long)resolveOrigin.Invoke(null, new object?[] { false, 60_483_000L, 12_345L, true })!);
+    }
+
+    [Fact]
+    public void FlashbackDecoder_ResolveSegmentPtsOffset_TranslatesZeroBasedFmp4Only()
+    {
+        var decoderType = RequireType("Sussudio.Services.Flashback.FlashbackDecoder");
+        var resolveOffset = decoderType.GetMethod("ResolveSegmentPtsOffset", AnyStatic)!;
+
+        var startPts = TimeSpan.FromMilliseconds(60_483);
+
+        // Zero-based fMP4 segment (stream start_time=0) translates by segmentStartPts.
+        Assert.Equal(startPts, (TimeSpan)resolveOffset.Invoke(null, new object?[] { false, startPts, TimeSpan.Zero })!);
+        // fMP4 with missing stream start_time defaults to segmentStartPts.
+        Assert.Equal(startPts, (TimeSpan)resolveOffset.Invoke(null, new object?[] { false, startPts, null })!);
+        // MPEG-TS carries continuous session PTS; offset must remain zero.
+        Assert.Equal(TimeSpan.Zero, (TimeSpan)resolveOffset.Invoke(null, new object?[] { true, startPts, TimeSpan.Zero })!);
+        // fMP4 whose stream start_time already matches session StartPts requires no offset.
+        Assert.Equal(TimeSpan.Zero, (TimeSpan)resolveOffset.Invoke(null, new object?[] { false, startPts, startPts })!);
+        // First segment (StartPts == 0) requires no offset.
+        Assert.Equal(TimeSpan.Zero, (TimeSpan)resolveOffset.Invoke(null, new object?[] { false, TimeSpan.Zero, TimeSpan.Zero })!);
+    }
+
     private Type RequireType(string fullName)
         => _assembly.GetType(fullName, throwOnError: true)!;
 

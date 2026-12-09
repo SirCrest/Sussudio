@@ -708,7 +708,7 @@ internal sealed unsafe partial class LibAvEncoder : IDisposable
                 $"Split encode mode '{SplitEncodeModeParser.ToWireString(options.SplitEncodeMode)}' is not supported by codec '{options.CodecName}'.");
         }
 
-        if (IsMpegTsParameterSetFilterCandidate(options))
+        if (IsMpegTsParameterSetFilterCandidate(options) || options.FragmentedMp4)
         {
             ThrowIfError(
                 ffmpeg.av_opt_set_int(codecContext->priv_data, "forced-idr", 1, 0),

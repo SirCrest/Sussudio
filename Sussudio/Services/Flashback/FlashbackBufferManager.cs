@@ -49,6 +49,7 @@ internal sealed class FlashbackBufferManager : IDisposable
     private int _completedSegmentSequence;
     private long _completedSegmentBytes; // running total — avoids iterating the list
     private long _previousActiveSegmentBytes; // for monotonic written counter
+    private bool _recoveryPreserveEvictSkipLogged;
 
     private record CompletedSegment(string Path, int SequenceNumber, TimeSpan StartPts, TimeSpan EndPts, long SizeBytes)
     {
@@ -715,6 +716,7 @@ internal sealed class FlashbackBufferManager : IDisposable
             Interlocked.Exchange(ref _evictionPauseCount, 0);
             _preserveSessionForRecovery = false;
             _retireSessionForStartupCleanup = false;
+            _recoveryPreserveEvictSkipLogged = false;
             _sessionId = sessionId;
             _sessionDirectory = sessionDirectory;
 
@@ -1761,7 +1763,11 @@ internal sealed class FlashbackBufferManager : IDisposable
         // Must be called under _indexLock
         if (IsSessionPreservedForRecoveryUnsafe())
         {
-            Logger.Log($"FLASHBACK_BUFFER_EVICT_SKIP reason=recovery_preserved dir='{_sessionDirectory}' segments={_completedSegments.Count}");
+            if (!_recoveryPreserveEvictSkipLogged)
+            {
+                _recoveryPreserveEvictSkipLogged = true;
+                Logger.Log($"FLASHBACK_BUFFER_EVICT_SKIP reason=recovery_preserved dir='{_sessionDirectory}' segments={_completedSegments.Count}");
+            }
             return;
         }
 

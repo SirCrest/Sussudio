@@ -141,12 +141,19 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
     /// </summary>
     public Func<string, TimeSpan, FlashbackKeyframeLocation?>? KeyframeLookup { get; set; }
 
+    /// <summary>
+    /// Resolves the session-timeline start PTS for a segment path so zero-based containers
+    /// (fragmented MP4 / AV1 segments) can translate seamlessly between file-local and session PTS.
+    /// </summary>
+    public Func<string, TimeSpan?>? SegmentStartPtsLookup { get; set; }
+
     public int StashedVideoPacketCount => _stashedVideoPackets.Count;
 
     private bool _isOpen;
     private bool _disposed;
     private bool _initialized;
     private string? _currentFilePath;
+    private TimeSpan _ptsOffset;
 
     /// <summary>
     /// When set, audio packets encountered during video reads are decoded and
@@ -496,6 +503,7 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
 
             var codecStartedAt = Stopwatch.GetTimestamp();
             InitializeVideoDecoder();
+            _ptsOffset = ResolveOpenSegmentPtsOffset(filePath);
 
             if (_audioStreamIndex >= 0)
             {
@@ -509,13 +517,14 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
                 throw CreateException("Failed to allocate AVPacket.");
             }
 
-            _currentPosition = TimeSpan.Zero;
+            _currentPosition = _ptsOffset;
             _isOpen = true;
 
             Logger.Log($"FLASHBACK_DECODER_OPEN path='{filePath}' " +
                        $"video={_videoWidth}x{_videoHeight} fps={_frameRate:F2} hdr={_isHdr} " +
                        $"hw_accel={((_isD3D11HwAccelerated ? "D3D11VA" : "Software"))} " +
                        $"audio={(_audioStreamIndex >= 0 ? "yes" : "no")} hinted={hinted} " +
+                       $"pts_offset_ms={(long)_ptsOffset.TotalMilliseconds} " +
                        $"probe_ms={probeMs:F1} codec_ms={Stopwatch.GetElapsedTime(codecStartedAt).TotalMilliseconds:F1} total_ms={Stopwatch.GetElapsedTime(openStartedAt).TotalMilliseconds:F1}");
         }
         catch (Exception ex)
@@ -890,6 +899,7 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
         _lastCalibrationPtsTicks = 0;
         _currentPosition = TimeSpan.Zero;
         _currentFilePath = null;
+        _ptsOffset = TimeSpan.Zero;
         _needsConvert = false;
         _currentVideoBufferIndex = 0;
     }
@@ -1157,7 +1167,8 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
     /// </summary>
     private bool SeekDemuxerToTimestamp(TimeSpan target, CancellationToken cancellationToken)
     {
-        var streamTimestamp = ToStreamTimestamp(target, _videoTimeBase);
+        var fileTarget = target > _ptsOffset ? target - _ptsOffset : TimeSpan.Zero;
+        var streamTimestamp = ToStreamTimestamp(fileTarget, _videoTimeBase);
         var result = ffmpeg.av_seek_frame(
             _formatCtx, _videoStreamIndex, streamTimestamp, ffmpeg.AVSEEK_FLAG_BACKWARD);
         cancellationToken.ThrowIfCancellationRequested();
@@ -1165,7 +1176,7 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
         if (result < 0)
         {
             var streamSeekResult = result;
-            var timestampUs = ToAvTimeBaseTimestamp(target);
+            var timestampUs = ToAvTimeBaseTimestamp(fileTarget);
             result = ffmpeg.av_seek_frame(
                 _formatCtx, -1, timestampUs, ffmpeg.AVSEEK_FLAG_BACKWARD);
             cancellationToken.ThrowIfCancellationRequested();
@@ -1174,19 +1185,19 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
             {
                 Logger.Log(
                     $"FLASHBACK_DECODER_SEEK_WARN keyframe_seek_failed code={result} " +
-                    $"stream_code={streamSeekResult} target_ms={(long)target.TotalMilliseconds} stream_ts={streamTimestamp}");
+                    $"stream_code={streamSeekResult} target_ms={(long)target.TotalMilliseconds} file_target_ms={(long)fileTarget.TotalMilliseconds} stream_ts={streamTimestamp}");
                 return false;
             }
 
             Logger.Log(
                 $"FLASHBACK_DECODER_SEEK_FALLBACK_OK target_ms={(long)target.TotalMilliseconds} " +
-                $"stream_ts={streamTimestamp} us_ts={timestampUs}");
+                $"file_target_ms={(long)fileTarget.TotalMilliseconds} stream_ts={streamTimestamp} us_ts={timestampUs}");
         }
 
         ResetDecodeStateAfterSeek();
         Logger.Log(
             $"FLASHBACK_DECODER_SEEK_OK target_ms={(long)target.TotalMilliseconds} " +
-            $"stream_index={_videoStreamIndex} stream_ts={streamTimestamp}");
+            $"file_target_ms={(long)fileTarget.TotalMilliseconds} stream_index={_videoStreamIndex} stream_ts={streamTimestamp}");
         return true;
     }
 
@@ -1219,6 +1230,9 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
 
         ReleaseStashedVideoPackets();
         ClearPendingVideoFrame("seek_pending");
+        _ptsCalibrationCount = 0;
+        _firstCalibrationPtsTicks = 0;
+        _lastCalibrationPtsTicks = 0;
         _suppressRecoverableSeekLogsForNextVideoFrame = true;
     }
 
@@ -1708,7 +1722,7 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
     private DecodedAudioChunk ConvertAndOutputAudioFrame()
     {
         var inputSamples = _audioFrame->nb_samples;
-        var pts = DecodePtsToTimeSpan(ResolveBestEffortFrameTimestamp(_audioFrame), _audioTimeBase);
+        var pts = ApplyPtsOffset(DecodePtsToTimeSpan(ResolveBestEffortFrameTimestamp(_audioFrame), _audioTimeBase));
         byte[]? result = null;
         var returnResultToPool = true;
 
@@ -2311,7 +2325,74 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
     }
 
     private TimeSpan ResolveRawFramePts(AVFrame* frame)
-        => DecodePtsToTimeSpan(ResolveBestEffortFrameTimestamp(frame), _videoTimeBase);
+        => ApplyPtsOffset(DecodePtsToTimeSpan(ResolveBestEffortFrameTimestamp(frame), _videoTimeBase));
+
+    private TimeSpan ApplyPtsOffset(TimeSpan filePts)
+    {
+        if (_ptsOffset <= TimeSpan.Zero)
+        {
+            return filePts;
+        }
+
+        return filePts.Ticks > TimeSpan.MaxValue.Ticks - _ptsOffset.Ticks
+            ? TimeSpan.MaxValue
+            : filePts + _ptsOffset;
+    }
+
+    private TimeSpan ResolveOpenSegmentPtsOffset(string filePath)
+    {
+        var lookup = SegmentStartPtsLookup;
+        if (lookup == null || _formatCtx == null || _videoStreamIndex < 0)
+        {
+            return TimeSpan.Zero;
+        }
+
+        TimeSpan? segmentStartPts;
+        try
+        {
+            segmentStartPts = lookup(filePath);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"FLASHBACK_DECODER_SEGMENT_START_LOOKUP_WARN type={ex.GetType().Name} msg='{ex.Message}'");
+            return TimeSpan.Zero;
+        }
+
+        TimeSpan? streamStartPts = null;
+        var videoStream = _formatCtx->streams[_videoStreamIndex];
+        if (videoStream->start_time != ffmpeg.AV_NOPTS_VALUE)
+        {
+            streamStartPts = DecodePtsToTimeSpan(videoStream->start_time, _videoTimeBase);
+        }
+        else if (_formatCtx->start_time != ffmpeg.AV_NOPTS_VALUE && _formatCtx->start_time >= 0)
+        {
+            streamStartPts = TimeSpan.FromTicks(_formatCtx->start_time * (TimeSpan.TicksPerSecond / ffmpeg.AV_TIME_BASE));
+        }
+
+        return ResolveSegmentPtsOffset(IsMpegTsPath(filePath), segmentStartPts, streamStartPts);
+    }
+
+    internal static TimeSpan ResolveSegmentPtsOffset(
+        bool isMpegTs,
+        TimeSpan? segmentStartPts,
+        TimeSpan? streamStartPts)
+    {
+        if (isMpegTs || !segmentStartPts.HasValue || segmentStartPts.Value <= TimeSpan.Zero)
+        {
+            return TimeSpan.Zero;
+        }
+
+        if (!streamStartPts.HasValue)
+        {
+            return segmentStartPts.Value;
+        }
+
+        var startTicks = streamStartPts.Value.Ticks;
+        var expectedTicks = segmentStartPts.Value.Ticks;
+        return Math.Abs(startTicks) < Math.Abs(startTicks - expectedTicks)
+            ? segmentStartPts.Value
+            : TimeSpan.Zero;
+    }
 
     /// <summary>
     /// Converts a decoded frame into a <see cref="DecodedVideoFrame"/>. With
