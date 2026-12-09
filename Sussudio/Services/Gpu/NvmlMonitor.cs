@@ -292,10 +292,24 @@ public sealed class NvmlMonitor : IDisposable
         var timerDrained = true;
         if (timer != null)
         {
-            using var waitHandle = new ManualResetEvent(false);
-            if (timer.Dispose(waitHandle))
+            var waitHandle = new ManualResetEvent(false);
+            var disposeWaitHandle = true;
+            try
             {
-                timerDrained = waitHandle.WaitOne(TimeSpan.FromSeconds(2));
+                if (timer.Dispose(waitHandle))
+                {
+                    timerDrained = waitHandle.WaitOne(TimeSpan.FromSeconds(2));
+                    // If the callback is still stuck in nvml.dll, leave the wait handle
+                    // alive so the late timer completion can signal it without crashing.
+                    disposeWaitHandle = timerDrained;
+                }
+            }
+            finally
+            {
+                if (disposeWaitHandle)
+                {
+                    waitHandle.Dispose();
+                }
             }
         }
 

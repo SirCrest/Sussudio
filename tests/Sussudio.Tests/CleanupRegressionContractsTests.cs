@@ -312,7 +312,8 @@ public sealed class CleanupRegressionContractsTests
                 modifiers: null)!.CreateDelegate<TryEnqueueRawSpanDelegate>(libAvSink);
 
             Assert.False(enqueueSpan(payload, payload.Length));
-            Assert.Equal(1L, (long)libAvSinkType.GetField("_videoDropsQueueSaturated", AnyInstance)!.GetValue(libAvSink)!);
+            Assert.Equal(1L, (long)libAvSinkType.GetField("_videoDropsGpuModeMismatch", AnyInstance)!.GetValue(libAvSink)!);
+            Assert.Equal(0L, (long)libAvSinkType.GetField("_videoDropsQueueSaturated", AnyInstance)!.GetValue(libAvSink)!);
         }
         finally
         {

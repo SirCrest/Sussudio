@@ -948,20 +948,31 @@ internal sealed partial class FlashbackPlaybackController
             var steps = Math.Clamp((int)Math.Round(cmd.Delta.Ticks / (double)frameDuration.Ticks), 1, 2);
             DecodedVideoFrame nudgeFrame = default;
             var got = false;
-            for (var step = 0; step < steps; step++)
+            try
             {
-                if (!TryReadNextPlaybackFrame(worker.Decoder, worker.PrebufferedFrames, out var nextFrame, cts.Token))
+                for (var step = 0; step < steps; step++)
                 {
-                    break;
-                }
+                    if (!TryReadNextPlaybackFrame(worker.Decoder, worker.PrebufferedFrames, out var nextFrame, cts.Token))
+                    {
+                        break;
+                    }
 
+                    if (got)
+                    {
+                        ReleaseHeldFrameBestEffort(nudgeFrame, "nudge_intermediate");
+                    }
+
+                    nudgeFrame = nextFrame;
+                    got = true;
+                }
+            }
+            catch
+            {
                 if (got)
                 {
-                    ReleaseHeldFrameBestEffort(nudgeFrame, "nudge_intermediate");
+                    ReleaseHeldFrameBestEffort(nudgeFrame, "nudge_step_interrupted");
                 }
-
-                nudgeFrame = nextFrame;
-                got = true;
+                throw;
             }
 
             if (got)

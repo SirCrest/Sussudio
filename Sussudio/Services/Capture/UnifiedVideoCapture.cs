@@ -91,6 +91,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
     public bool IsHighFrameRateMjpegMode => Volatile.Read(ref _isHighFrameRateMjpegMode);
     public bool IsGpuNativeMjpegDecodeActive => Volatile.Read(ref _isGpuNativeMjpegDecodeActive);
     public bool IsSoftwareMjpegPipelineActive => Volatile.Read(ref _mjpegPipeline) != null;
+    public bool IsD3DOutputEnabled => Volatile.Read(ref _capture)?.IsD3DOutputEnabled == true;
     public string NativeInputFormat => Volatile.Read(ref _nativeInputFormat);
     public string NegotiatedFormat => Volatile.Read(ref _negotiatedFormat);
     public long VideoFramesArrived => Interlocked.Read(ref _videoFramesArrived);

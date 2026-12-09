@@ -1864,7 +1864,8 @@ internal sealed unsafe class FlashbackExporter : IDisposable
 
                 var candidateMappedStreamCount = CountUsableTemplateStreams(_activeInputContext, candidateStreamCount);
                 Logger.Log($"FLASHBACK_EXPORT_TEMPLATE_CANDIDATE seg={templateSegIdx} path='{Path.GetFileName(templatePath)}' mapped_streams={candidateMappedStreamCount} video_idx={candidateVideoStreamIndex}");
-                if (candidateMappedStreamCount == candidateStreamCount)
+                if (candidateMappedStreamCount == candidateStreamCount &&
+                    (segments.Count == 1 || candidateStreamCount >= 2))
                 {
                     // Every declared stream in this segment already has complete parameters;
                     // initialize the output directly from the open input instead of probing
