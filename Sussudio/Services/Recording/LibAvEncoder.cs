@@ -509,8 +509,8 @@ internal sealed unsafe partial class LibAvEncoder : IDisposable
 
             ThrowIfError(ffmpeg.avcodec_open2(_videoCodecCtx, codec, null), "avcodec_open2");
 
-            // After avcodec_open2, NVENC creates its own hw_frames_ctx if we only provided hw_device_ctx.
-            // Grab the reference so we can use av_hwframe_get_buffer later.
+            // After avcodec_open2, verify NVENC retained a valid hardware frames context.
+            // Never mutate pix_fmt on an already-open D3D11 codec context; fail cleanly instead.
             if (_useHardwareFrames &&
                 _hwFramesCtx == null &&
                 _videoCodecCtx->hw_frames_ctx != null)
@@ -518,21 +518,17 @@ internal sealed unsafe partial class LibAvEncoder : IDisposable
                 _hwFramesCtx = ffmpeg.av_buffer_ref(_videoCodecCtx->hw_frames_ctx);
                 if (_hwFramesCtx == null)
                 {
-                    Logger.Log("LIBAV_ENCODER_HW_FRAMES_WARN stage=post_open2_frames_ref msg='Failed to ref codec hw_frames_ctx' fallback=software");
-                    _useHardwareFrames = false;
-                    _videoCodecCtx->pix_fmt = options.IsP010 ? AVPixelFormat.AV_PIX_FMT_P010LE : AVPixelFormat.AV_PIX_FMT_NV12;
+                    throw CreateLibAvException(
+                        "LIBAV_ENCODER_ERROR operation=post_open2_frames_ref msg=Failed to reference codec hw_frames_ctx after avcodec_open2.");
                 }
-                else
-                {
-                    Logger.Log("LIBAV_ENCODER_HW_FRAMES mode=d3d11va_nvenc_managed frames_ctx_from_codec=true");
-                }
+
+                Logger.Log("LIBAV_ENCODER_HW_FRAMES mode=d3d11va_nvenc_managed frames_ctx_from_codec=true");
             }
             else if (_useHardwareFrames &&
                      _videoCodecCtx->hw_frames_ctx == null)
             {
-                Logger.Log("LIBAV_ENCODER_HW_FRAMES_WARN stage=post_open2 msg='NVENC did not create hw_frames_ctx' fallback=software");
-                _useHardwareFrames = false;
-                _videoCodecCtx->pix_fmt = options.IsP010 ? AVPixelFormat.AV_PIX_FMT_P010LE : AVPixelFormat.AV_PIX_FMT_NV12;
+                throw CreateLibAvException(
+                    "LIBAV_ENCODER_ERROR operation=post_open2 msg=Codec opened in D3D11 hardware mode without hw_frames_ctx.");
             }
 
             _videoStream->time_base = _videoCodecCtx->time_base;

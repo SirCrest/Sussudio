@@ -1112,10 +1112,12 @@ internal sealed partial class D3D11PreviewRenderer
     }
 
     private bool ViewportCoversSwapChain(Viewport viewport)
-        => viewport.X <= 0.0f &&
+        => _configuredOutputWidth > 0 &&
+           _configuredOutputHeight > 0 &&
+           viewport.X <= 0.0f &&
            viewport.Y <= 0.0f &&
-           viewport.Width >= _configuredOutputWidth &&
-           viewport.Height >= _configuredOutputHeight;
+           (viewport.X + viewport.Width) >= _configuredOutputWidth &&
+           (viewport.Y + viewport.Height) >= _configuredOutputHeight;
 
     private void UpdateViewportConstantBuffer(Viewport viewport)
     {

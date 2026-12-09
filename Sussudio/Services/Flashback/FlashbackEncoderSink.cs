@@ -1570,6 +1570,11 @@ internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEn
             return lifecycleReason;
         }
 
+        if (Volatile.Read(ref _gpuEncodingEnabled))
+        {
+            return "gpu_encoding_active";
+        }
+
         if (queue == null)
         {
             return "queue_null";

@@ -292,7 +292,8 @@ internal sealed unsafe partial class LibAvEncoder
             appliedCorrectionSamples += correctionSamples;
         }
 
-        if (correctionSamples == 0 || appliedCorrectionSamples == correctionSamples)
+        if (correctionVideoFrame > 0 &&
+            (correctionSamples == 0 || appliedCorrectionSamples == correctionSamples))
         {
             s.LastDriftCorrectionVideoFrame = correctionVideoFrame;
         }

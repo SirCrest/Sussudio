@@ -341,6 +341,13 @@ internal sealed unsafe partial class LibAvEncoder
     {
         EnsureOpen();
 
+        if (_useHardwareFrames)
+        {
+            _droppedFrameCount++;
+            throw CreateLibAvException(
+                "LIBAV_ENCODER_ERROR operation=SendVideoFrame msg=CPU video frame rejected while D3D11 hardware frames mode is active.");
+        }
+
         var options = _options ?? throw new InvalidOperationException("Encoder options are not initialized.");
         if (width != options.Width || height != options.Height)
         {

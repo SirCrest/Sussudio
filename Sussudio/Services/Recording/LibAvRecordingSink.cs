@@ -1346,6 +1346,16 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
             return false;
         }
 
+        if (Volatile.Read(ref _gpuEncodingEnabled))
+        {
+            var rejected = Interlocked.Increment(ref _videoDropsQueueSaturated);
+            if (rejected == 1 || rejected % 60 == 0)
+            {
+                Logger.Log($"LIBAV_SINK_CPU_FRAME_REJECTED reason=gpu_encoding_active count={rejected}");
+            }
+            return false;
+        }
+
         if (data.Length < expectedSize)
         {
             Logger.Log($"LIBAV_SINK_VIDEO_FRAME_SHORT actual={data.Length} expected={expectedSize}");
@@ -1382,6 +1392,17 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
         if (_disposed || !_started || queue == null)
         {
             frame.Dispose();
+            return false;
+        }
+
+        if (Volatile.Read(ref _gpuEncodingEnabled))
+        {
+            frame.Dispose();
+            var rejected = Interlocked.Increment(ref _videoDropsQueueSaturated);
+            if (rejected == 1 || rejected % 60 == 0)
+            {
+                Logger.Log($"LIBAV_SINK_CPU_FRAME_REJECTED reason=gpu_encoding_active count={rejected}");
+            }
             return false;
         }
 
