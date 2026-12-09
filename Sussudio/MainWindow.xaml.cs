@@ -1018,7 +1018,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             EnsureQualitySelection = () => _captureSelectionBindingController.EnsureQualitySelection(),
             EnsurePresetSelection = () => _captureSelectionBindingController.EnsurePresetSelection(),
             EnsureSplitEncodeModeSelection = () => _captureSelectionBindingController.EnsureSplitEncodeModeSelection(),
-            SaveSettings = () => ViewModel.TriggerSaveSettings()
+            SaveSettings = () => ViewModel.TriggerSaveSettings(),
+            DispatcherQueue = DispatcherQueue
         });
     }
 
