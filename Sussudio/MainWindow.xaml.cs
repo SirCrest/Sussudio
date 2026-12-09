@@ -238,9 +238,26 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
 
     private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        _ = RunUiEventHandlerAsync(
-            () => HandleViewModelPropertyChangedAsync(e),
-            $"ViewModel_PropertyChanged:{e.PropertyName}");
+        var propertyName = e.PropertyName;
+        if (string.Equals(propertyName, nameof(MainViewModel.IsPreviewing), StringComparison.Ordinal))
+        {
+            _ = RunUiEventHandlerAsync(
+                () => HandleViewModelPropertyChangedAsync(e),
+                "ViewModel_PropertyChanged:IsPreviewing");
+            return;
+        }
+
+        try
+        {
+            _propertyChangedRouter.RouteSync(propertyName);
+        }
+        catch (Exception ex)
+        {
+            var operationName = $"ViewModel_PropertyChanged:{propertyName}";
+            Logger.Log($"UI_EVENT_HANDLER_FAIL op='{operationName}' type={ex.GetType().Name} msg='{ex.Message}'");
+            Logger.LogException(ex);
+            ViewModel.StatusText = StatusMessages.OperationFailed(operationName, ex.Message);
+        }
     }
 
     private Task HandleViewModelPropertyChangedAsync(PropertyChangedEventArgs e)
@@ -792,9 +809,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private void ResetAudioMeterVisuals()
         => _audioMeterController.ResetVisuals();
 
-    private void SetAudioMeterTargetLevel(double targetLevel)
-        => _audioMeterController.SetAudioMeterTargetLevel(targetLevel);
-
     private void EnsureAudioMeterTimerRunning()
         => _audioMeterController.EnsureTimerRunning();
 
@@ -806,9 +820,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
 
     private void AnimateAudioMeterDisabled(bool isDisabled)
         => _audioMeterController.AnimateDisabled(isDisabled);
-
-    private static double TranslateMarker(double trackWidth, double level, double markerWidth)
-        => AudioMeterController.TranslateMarker(trackWidth, level, markerWidth);
 
     private void InitializeMicrophoneControlsController()
     {
@@ -1007,38 +1018,11 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private void EnsureDeviceSelection()
         => _captureSelectionBindingController.EnsureDeviceSelection();
 
-    private void HandleSelectedDevicePropertyChanged()
-        => _captureSelectionBindingController.HandleSelectedDevicePropertyChanged();
-
-    private bool HasPendingDeviceSelection()
-        => _captureSelectionBindingController.HasPendingDeviceSelection();
-
     private void UpdateDeviceApplyButtonState()
         => _captureSelectionBindingController.UpdateDeviceApplyButtonState();
 
-    private void EnsureAudioInputSelection()
-        => _captureSelectionBindingController.EnsureAudioInputSelection();
-
-    private void EnsureMicrophoneSelection()
-        => _captureSelectionBindingController.EnsureMicrophoneSelection();
-
-    private void EnsureDeviceAudioModeSelection()
-        => _captureSelectionBindingController.EnsureDeviceAudioModeSelection();
-
     private void ApplyDeviceAudioControlState()
         => _captureSelectionBindingController.ApplyDeviceAudioControlState();
-
-    private void HandleAvailableResolutionsPropertyChanged()
-        => _captureSelectionBindingController.HandleAvailableResolutionsPropertyChanged();
-
-    private void HandleAvailableFrameRatesPropertyChanged()
-        => _captureSelectionBindingController.HandleAvailableFrameRatesPropertyChanged();
-
-    private void HandleAvailablePresetsPropertyChanged()
-        => _captureSelectionBindingController.HandleAvailablePresetsPropertyChanged();
-
-    private void HandleAvailableSplitEncodeModesPropertyChanged()
-        => _captureSelectionBindingController.HandleAvailableSplitEncodeModesPropertyChanged();
 
     private void InitializeCaptureOptionCollections()
         => _captureOptionBindingController.InitializeCollections();
@@ -1054,15 +1038,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
 
     private void AttachRecordingOptionBindings()
         => _captureOptionBindingController.AttachRecordingOptionBindings();
-
-    private void HandleCustomBitratePropertyChanged()
-        => _captureOptionBindingController.HandleCustomBitratePropertyChanged();
-
-    private void HandleHdrEnabledChanged()
-        => _captureOptionBindingController.HandleHdrEnabledChanged();
-
-    private void HandleTrueHdrPreviewEnabledChanged()
-        => _captureOptionBindingController.HandleTrueHdrPreviewEnabledChanged();
 
     private Task ToggleRecordingFromButtonAsync()
         => _recordingButtonActionController.ToggleRecordingAsync();
@@ -1566,9 +1541,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             IsRecording = () => ViewModel.IsRecording,
         };
 
-    private StatsSnapshot RefreshStatsIfDueAndGetSnapshot()
-        => _statsOverlayCompositionController.RefreshStatsIfDueAndGetSnapshot();
-
     private PreviewFrameTimeHistoryRead CopyPresentFrameTimeSamples(
         PreviewFrameTimeCursor cursor,
         Span<PreviewFrameTimeSample> destination)
@@ -1686,9 +1658,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private void SetFrameTimeOverlayVisible(bool visible)
         => _statsOverlayCompositionController.SetFrameTimeOverlayVisible(visible);
 
-    private bool IsFrameTimeOverlayVisible()
-        => _statsOverlayCompositionController.IsFrameTimeOverlayVisible;
-
     private void InitializeLiveSignalInfoController()
     {
         _liveSignalInfoController = new LiveSignalInfoController(new LiveSignalInfoControllerContext
@@ -1731,10 +1700,11 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         => _liveSignalInfoController.StopTimers();
 
     private bool TryHandleStatusStripPropertyChanged(string? propertyName)
-        => _statusStripPresentationController.TryHandlePropertyChanged(
-            propertyName,
-            BuildStatusStripPresentationSnapshot(),
-            ApplyWindowTitle);
+        => StatusStripPresentationController.HandlesProperty(propertyName) &&
+           _statusStripPresentationController.TryHandlePropertyChanged(
+               propertyName,
+               BuildStatusStripPresentationSnapshot(),
+               ApplyWindowTitle);
 
     private StatusStripPresentationSnapshot BuildStatusStripPresentationSnapshot()
         => new(
@@ -2296,6 +2266,34 @@ internal sealed class MainWindowPropertyChangedRouter
     public MainWindowPropertyChangedRouter(MainWindowPropertyChangedRouterContext context)
     {
         _context = context;
+    }
+
+    public void RouteSync(string? propertyNameValue)
+    {
+        var propertyName = propertyNameValue ?? string.Empty;
+
+        if (_context.TryHandleCaptureSelection(propertyName) ||
+            _context.TryHandleStatusStrip(propertyName))
+        {
+            return;
+        }
+
+        if (string.Equals(propertyName, nameof(MainViewModel.IsPreviewReinitializing), StringComparison.Ordinal))
+        {
+            _ = _context.TryHandlePreviewAsync(propertyName);
+            return;
+        }
+
+        if (_context.TryHandleRecording(propertyName) ||
+            _context.TryHandleOutput(propertyName) ||
+            _context.TryHandleCaptureOption(propertyName) ||
+            _context.TryHandleAudio(propertyName) ||
+            _context.TryHandleShell(propertyName) ||
+            _context.TryHandleLiveSignal(propertyName) ||
+            _context.TryHandleFlashback(propertyName))
+        {
+            return;
+        }
     }
 
     public async Task RouteAsync(string? propertyNameValue)

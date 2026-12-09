@@ -300,7 +300,6 @@ public sealed partial class AutomationDiagnosticsHub
         var lastOutputFragment = CaptureSnapshotFragment(
             collectionEpoch,
             () => ProbeLastOutput(captureRuntime.LastOutputPath, viewModelSnapshot.IsRecording),
-            () => ProbeLastOutput(captureRuntime.LastOutputPath, viewModelSnapshot.IsRecording),
             snapshot => snapshot.OutputEpoch);
         var processResourcesFragment = CaptureSnapshotFragment(
             collectionEpoch,

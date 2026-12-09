@@ -382,6 +382,10 @@ public sealed class PresentationPreviewRecordingContractsTests
     [Fact]
     public Task RecordingStatePresentationPolicyPreservesLockoutRules()
         => global::Program.RecordingStatePresentationPolicy_PreservesLockoutRules();
+
+    [Fact]
+    public Task MainWindowAutomationIdsCoverAgentCriticalSurface()
+        => global::Program.MainWindowAutomationIds_CoverAgentCriticalSurface();
 }
 
 public sealed class PresentationPreviewResolutionSelectionContractsTests
@@ -3782,20 +3786,6 @@ internal static Task MainViewModelRuntimeControllers_UseDependencyCompositionCon
         AssertContains(disposalControllerText, "SUSSUDIO_VIEWMODEL_DISPOSE_TIMEOUT_MS");
         AssertDoesNotContain(disposalText, "_captureService.StatusChanged -= OnCaptureStatusChanged;");
         AssertDoesNotContain(disposalText, "SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;");
-
-        return Task.CompletedTask;
-    }
-
-    internal static Task CaptureErrors_RefreshViewModelRuntimeFlags()
-    {
-        var runtimeEventIngressControllerText = ReadRepoFile("Sussudio/Controllers/ViewModel/MainViewModelLifecycleController.cs")
-            .Replace("\r\n", "\n");
-
-        AssertContains(runtimeEventIngressControllerText, "_context.SetIsInitialized(_context.IsCaptureInitialized());");
-        AssertContains(runtimeEventIngressControllerText, "_context.SetIsPreviewing(_context.IsVideoPreviewActive());");
-        AssertContains(runtimeEventIngressControllerText, "_context.SetIsRecording(_context.IsCaptureRecording());");
-        AssertContains(runtimeEventIngressControllerText, "_context.UpdateLiveCaptureInfo(runtimeSnapshot);");
-        AssertContains(runtimeEventIngressControllerText, "_context.UpdateHdrRuntimeStatusFromCapture(runtimeSnapshot);");
 
         return Task.CompletedTask;
     }

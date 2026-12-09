@@ -323,8 +323,14 @@ internal sealed class AudioMeterController
             _micMeterDisplayLevel == 0 &&
             _micMeterTargetLevel == 0)
         {
-            _audioMeterAnimationTimer?.Stop();
+            // Clear the activation gate (full Interlocked fence) before re-checking targets so an
+            // audio callback arriving concurrently cannot observe the old flag and leave the timer stopped.
             _context.ViewModel.ResetAudioMeterTimerFlag();
+            if (_context.ViewModel.AudioMeterTarget <= 0 &&
+                _context.ViewModel.MicrophoneMeterTarget <= 0)
+            {
+                _audioMeterAnimationTimer?.Stop();
+            }
         }
     }
 

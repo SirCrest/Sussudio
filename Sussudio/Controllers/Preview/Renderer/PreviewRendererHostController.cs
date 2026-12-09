@@ -260,6 +260,7 @@ internal sealed class PreviewRendererHostController
     {
         // Fallback CPU preview path: SoftwareBitmapSource -> Image (unchanged)
         _context.SetupVideoFrameShadow();
+        _context.PreviewContentGrid.SizeChanged -= _context.PreviewContentGridSizeChangedHandler;
         _context.PreviewContentGrid.SizeChanged += _context.PreviewContentGridSizeChangedHandler;
         _context.ViewModel.SetPreviewFrameSink(null);
         _context.ConfigurePreviewStartupSignals(PreviewStartupStrategy.CpuSoftwareBitmap, PreviewStartupSignalFlags.FirstVisual);
@@ -298,10 +299,12 @@ internal sealed class PreviewRendererHostController
             // Wire SizeChanged and make panel visible BEFORE starting the render
             // thread so the renderer has the panel's pixel dimensions from the start.
             _context.SetupVideoFrameShadow();
+            _context.PreviewContentGrid.SizeChanged -= _context.PreviewContentGridSizeChangedHandler;
             _context.PreviewContentGrid.SizeChanged += _context.PreviewContentGridSizeChangedHandler;
         }
 
         var previewSwapChainPanel = _context.GetPreviewSwapChainPanel();
+        previewSwapChainPanel.SizeChanged -= _context.PreviewSwapChainPanelSizeChangedHandler;
         previewSwapChainPanel.SizeChanged += _context.PreviewSwapChainPanelSizeChangedHandler;
         _context.SetGpuPreviewVisibility(Visibility.Visible);
         _context.PreviewImage.Visibility = Visibility.Collapsed;

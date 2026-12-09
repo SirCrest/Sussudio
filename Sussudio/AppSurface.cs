@@ -7,6 +7,9 @@ namespace Sussudio
     // UI display helpers for compact source-signal labels and number formatting.
     internal static class DisplayFormatters
     {
+        private static readonly string[] ByteUnits = { "B", "KB", "MB", "GB", "TB" };
+        private static readonly string[] BitrateUnits = { "bps", "Kbps", "Mbps", "Gbps" };
+
         public static string FormatSourceHdr(bool? isHdr, string? colorimetry)
         {
             return isHdr switch
@@ -29,15 +32,14 @@ namespace Sussudio
 
             const double scale = 1024;
             double value = bytes;
-            string[] units = { "B", "KB", "MB", "GB", "TB" };
             var unit = 0;
-            while (value >= scale && unit < units.Length - 1)
+            while (value >= scale && unit < ByteUnits.Length - 1)
             {
                 value /= scale;
                 unit++;
             }
 
-            return $"{value.ToString(numericFormat, System.Globalization.CultureInfo.InvariantCulture)} {units[unit]}";
+            return $"{value.ToString(numericFormat, System.Globalization.CultureInfo.InvariantCulture)} {ByteUnits[unit]}";
         }
 
         public static string FormatBitrate(double bitsPerSecond)
@@ -47,15 +49,14 @@ namespace Sussudio
                 return "0 bps";
             }
 
-            string[] units = { "bps", "Kbps", "Mbps", "Gbps" };
             var unit = 0;
-            while (bitsPerSecond >= 1000 && unit < units.Length - 1)
+            while (bitsPerSecond >= 1000 && unit < BitrateUnits.Length - 1)
             {
                 bitsPerSecond /= 1000;
                 unit++;
             }
 
-            return $"{Math.Round(bitsPerSecond):0} {units[unit]}";
+            return $"{Math.Round(bitsPerSecond):0} {BitrateUnits[unit]}";
         }
     }
 }

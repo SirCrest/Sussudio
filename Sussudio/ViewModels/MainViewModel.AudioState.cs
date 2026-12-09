@@ -77,13 +77,21 @@ public partial class MainViewModel
     [ObservableProperty]
     public partial bool AudioClipping { get; set; }
 
+    partial void OnAudioClippingChanged(bool value)
+    {
+        if (!value)
+        {
+            Interlocked.Exchange(ref _audioClippingQueued, 0);
+        }
+    }
+
     /// <summary>
     /// Written by WASAPI callback thread via Volatile.Write, read by UI timer.
     /// Bypasses PropertyChanged to avoid per-frame dispatch + 53-case switch overhead.
     /// </summary>
     public double AudioMeterTarget;
     public double MicrophoneMeterTarget;
-    public bool MicrophoneClipping { get; set; }
+    private int _audioClippingQueued;
     private int _audioMeterTimerNeeded;
     private int _microphoneMeterTimerNeeded;
 
@@ -586,7 +594,7 @@ public partial class MainViewModel
             _dispatcherQueue.TryEnqueue(() => AudioMeterActivated?.Invoke());
         }
 
-        if (e.Clipped)
+        if (e.Clipped && Interlocked.Exchange(ref _audioClippingQueued, 1) == 0)
         {
             _dispatcherQueue.TryEnqueue(() => AudioClipping = true);
         }
@@ -596,7 +604,6 @@ public partial class MainViewModel
     {
         var level = UpdateMeterLevel(e.Peak, ref _micMeterDb, ref _micMeterLastTick);
         Volatile.Write(ref MicrophoneMeterTarget, level);
-        MicrophoneClipping = e.Clipped;
 
         if (level > 0 && Interlocked.CompareExchange(ref _microphoneMeterTimerNeeded, 1, 0) == 0)
         {
@@ -615,8 +622,8 @@ public partial class MainViewModel
         Volatile.Write(ref MicrophoneMeterTarget, 0.0);
         Interlocked.Exchange(ref _audioMeterTimerNeeded, 0);
         Interlocked.Exchange(ref _microphoneMeterTimerNeeded, 0);
+        Interlocked.Exchange(ref _audioClippingQueued, 0);
         AudioClipping = false;
-        MicrophoneClipping = false;
     }
 
     public void ResetAudioMeterTimerFlag()
@@ -912,56 +919,45 @@ public partial class MainViewModel
 
         var state = await _deviceAudioControlService.ReadStateAsync(device, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        if (!IsCurrentSelectedDevice(device))
-        {
-            Logger.Log("Device audio controls refresh ignored because selected device changed");
-            return;
-        }
 
-        WithAudioControlRefreshSuppressed(() =>
+        await InvokeOnUiThreadAsync(() =>
         {
-            IsDeviceAudioControlSupported = state.IsSupported;
-            if (state.IsSupported)
+            if (!IsCurrentSelectedDevice(device))
             {
-                SelectedDeviceAudioMode = NormalizeDeviceAudioMode(state.Mode ?? _pendingSavedDeviceAudioMode ?? SelectedDeviceAudioMode);
-                AnalogAudioGainPercent = Math.Clamp(
-                    state.AnalogGainPercent ?? _pendingSavedAnalogAudioGainPercent ?? AnalogAudioGainPercent,
-                    0.0,
-                    100.0);
+                Logger.Log("Device audio controls refresh ignored because selected device changed");
+                return Task.CompletedTask;
             }
-            else
+
+            var desiredMode = NormalizeDeviceAudioMode(_pendingSavedDeviceAudioMode ?? SelectedDeviceAudioMode);
+            var desiredGain = Math.Clamp(_pendingSavedAnalogAudioGainPercent ?? AnalogAudioGainPercent, 0.0, 100.0);
+
+            WithAudioControlRefreshSuppressed(() =>
             {
-                SelectedDeviceAudioMode = NormalizeDeviceAudioMode(_pendingSavedDeviceAudioMode ?? SelectedDeviceAudioMode);
-                AnalogAudioGainPercent = Math.Clamp(_pendingSavedAnalogAudioGainPercent ?? AnalogAudioGainPercent, 0.0, 100.0);
+                IsDeviceAudioControlSupported = state.IsSupported;
+                if (state.IsSupported)
+                {
+                    SelectedDeviceAudioMode = NormalizeDeviceAudioMode(state.Mode ?? desiredMode);
+                    AnalogAudioGainPercent = Math.Clamp(
+                        state.AnalogGainPercent ?? desiredGain,
+                        0.0,
+                        100.0);
+                }
+                else
+                {
+                    SelectedDeviceAudioMode = desiredMode;
+                    AnalogAudioGainPercent = desiredGain;
+                }
+            });
+
+            if (applySavedState && state.IsSupported)
+            {
+                Logger.Log($"NATIVEXU_AUDIO_RESTORE_READ_ONLY desired='{desiredMode}' device='{state.Mode}'");
+                _pendingSavedDeviceAudioMode = null;
+                _pendingSavedAnalogAudioGainPercent = null;
             }
-        });
 
-        if (!applySavedState || !state.IsSupported)
-        {
-            return;
-        }
-
-        var desiredMode = NormalizeDeviceAudioMode(_pendingSavedDeviceAudioMode ?? SelectedDeviceAudioMode);
-        var desiredGain = Math.Clamp(_pendingSavedAnalogAudioGainPercent ?? AnalogAudioGainPercent, 0.0, 100.0);
-
-        Logger.Log($"NATIVEXU_AUDIO_RESTORE_READ_ONLY desired='{desiredMode}' device='{state.Mode}'");
-
-        var refreshedState = await _deviceAudioControlService.ReadStateAsync(device, cancellationToken).ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!IsCurrentSelectedDevice(device))
-        {
-            Logger.Log("Device audio controls restore ignored because selected device changed");
-            return;
-        }
-
-        _pendingSavedDeviceAudioMode = null;
-        _pendingSavedAnalogAudioGainPercent = null;
-        WithAudioControlRefreshSuppressed(() =>
-        {
-            IsDeviceAudioControlSupported = refreshedState.IsSupported;
-            SelectedDeviceAudioMode = NormalizeDeviceAudioMode(refreshedState.Mode ?? desiredMode);
-            AnalogAudioGainPercent = Math.Clamp(refreshedState.AnalogGainPercent ?? desiredGain, 0.0, 100.0);
-        });
+            return Task.CompletedTask;
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     // Device-native audio mode switching and failure readback.
@@ -1007,39 +1003,54 @@ public partial class MainViewModel
 
             var failureState = await _deviceAudioControlService.ReadStateAsync(device, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            if (!IsCurrentSelectedDevice(device))
-            {
-                Logger.Log($"Device audio mode failure readback ignored because selected device changed ({reason})");
-                return false;
-            }
 
-            WithAudioControlRefreshSuppressed(() =>
+            await InvokeOnUiThreadAsync(() =>
             {
-                IsDeviceAudioControlSupported = failureState.IsSupported;
-                SelectedDeviceAudioMode = NormalizeDeviceAudioMode(failureState.Mode ?? SelectedDeviceAudioMode);
-                if (failureState.AnalogGainPercent.HasValue)
+                if (!IsCurrentSelectedDevice(device))
                 {
-                    AnalogAudioGainPercent = Math.Clamp(failureState.AnalogGainPercent.Value, 0.0, 100.0);
+                    Logger.Log($"Device audio mode failure readback ignored because selected device changed ({reason})");
+                    return Task.CompletedTask;
                 }
-            });
 
-            StatusText = StatusMessages.DeviceAudioModeChangeFailed(mode);
+                WithAudioControlRefreshSuppressed(() =>
+                {
+                    IsDeviceAudioControlSupported = failureState.IsSupported;
+                    SelectedDeviceAudioMode = NormalizeDeviceAudioMode(failureState.Mode ?? SelectedDeviceAudioMode);
+                    if (failureState.AnalogGainPercent.HasValue)
+                    {
+                        AnalogAudioGainPercent = Math.Clamp(failureState.AnalogGainPercent.Value, 0.0, 100.0);
+                    }
+                });
+
+                StatusText = StatusMessages.DeviceAudioModeChangeFailed(mode);
+                return Task.CompletedTask;
+            }, cancellationToken).ConfigureAwait(false);
             return false;
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        if (!IsCurrentSelectedDevice(device))
+        var (stillSelected, currentGainPercent) = await InvokeOnUiThreadAsync(() =>
         {
-            Logger.Log($"Device audio mode result ignored because selected device changed ({reason})");
+            if (!IsCurrentSelectedDevice(device))
+            {
+                Logger.Log($"Device audio mode result ignored because selected device changed ({reason})");
+                return (false, 0.0);
+            }
+
+            StatusText = StatusMessages.DeviceAudioModeSet(mode);
+            return (true, AnalogAudioGainPercent);
+        }, cancellationToken).ConfigureAwait(false);
+
+        if (!stillSelected)
+        {
             return false;
         }
 
-        StatusText = StatusMessages.DeviceAudioModeSet(mode);
         if (reapplyAnalogGain && string.Equals(mode, DeviceAudioMode.Analog, StringComparison.OrdinalIgnoreCase))
         {
             var gainApplied = await ApplyAnalogAudioGainAsync(
                 "analog gain after mode switch",
-                AnalogAudioGainPercent,
+                currentGainPercent,
                 persistSettings: false,
                 targetDevice: device,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -1049,12 +1060,17 @@ public partial class MainViewModel
             }
         }
 
-        WithAudioControlRefreshSuppressed(() => SelectedDeviceAudioMode = mode);
-
-        if (persistSettings)
+        await InvokeOnUiThreadAsync(() =>
         {
-            SaveSettings();
-        }
+            WithAudioControlRefreshSuppressed(() => SelectedDeviceAudioMode = mode);
+
+            if (persistSettings)
+            {
+                SaveSettings();
+            }
+
+            return Task.CompletedTask;
+        }, cancellationToken).ConfigureAwait(false);
 
         return true;
     }
@@ -1087,26 +1103,35 @@ public partial class MainViewModel
 
         if (!applied)
         {
-            StatusText = StatusMessages.AnalogGainChangeFailed(gainPercent);
+            await InvokeOnUiThreadAsync(() =>
+            {
+                StatusText = StatusMessages.AnalogGainChangeFailed(gainPercent);
+                return Task.CompletedTask;
+            }, cancellationToken).ConfigureAwait(false);
             return false;
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        if (!IsCurrentSelectedDevice(device))
+        var updated = await InvokeOnUiThreadAsync(() =>
         {
-            Logger.Log($"Analog audio gain result ignored because selected device changed ({reason})");
-            return false;
-        }
+            if (!IsCurrentSelectedDevice(device))
+            {
+                Logger.Log($"Analog audio gain result ignored because selected device changed ({reason})");
+                return false;
+            }
 
-        StatusText = StatusMessages.AnalogGainSet(gainPercent);
-        WithAudioControlRefreshSuppressed(() => AnalogAudioGainPercent = gainPercent);
-        RequestAnalogGainFlashPersist(device, gainByte);
+            StatusText = StatusMessages.AnalogGainSet(gainPercent);
+            WithAudioControlRefreshSuppressed(() => AnalogAudioGainPercent = gainPercent);
+            RequestAnalogGainFlashPersist(device, gainByte);
 
-        if (persistSettings)
-        {
-            SaveSettings();
-        }
+            if (persistSettings)
+            {
+                SaveSettings();
+            }
 
-        return true;
+            return true;
+        }, cancellationToken).ConfigureAwait(false);
+
+        return updated;
     }
 }
