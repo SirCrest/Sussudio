@@ -652,9 +652,6 @@ internal sealed unsafe class FlashbackExporter : IDisposable
     [ThreadStatic]
     private static Func<int>? s_adaptiveThrottleDelayMsProvider;
 
-    private readonly object _adaptiveThrottleSync = new();
-    private Func<int>? _nextAdaptiveThrottleDelayMsProvider;
-
     /// <summary>
     /// Exports a flashback range to .mp4 based on the request parameters.
     /// Uses multi-segment export when <see cref="FlashbackExportRequest.Segments"/> is set,
@@ -683,14 +680,12 @@ internal sealed unsafe class FlashbackExporter : IDisposable
 
         if (request.Segments is { Count: > 0 })
         {
-            SetNextAdaptiveThrottleDelayProvider(request.AdaptiveThrottleDelayMsProvider);
-            return ExportSegmentsAsync(request.Segments, request.InPoint, request.OutPoint,
-                request.OutputPath, request.FastStart, progress, ct);
+            return ExportSegmentsWithThrottleAsync(request.Segments, request.InPoint, request.OutPoint,
+                request.OutputPath, request.FastStart, progress, request.AdaptiveThrottleDelayMsProvider, ct);
         }
 
-        SetNextAdaptiveThrottleDelayProvider(request.AdaptiveThrottleDelayMsProvider);
         return ExportSingleAsync(request.InputPath!, request.InPoint, request.OutPoint,
-            request.OutputPath, request.FastStart, progress, ct);
+            request.OutputPath, request.FastStart, progress, request.AdaptiveThrottleDelayMsProvider, ct);
     }
 
     /// <summary>
@@ -705,6 +700,7 @@ internal sealed unsafe class FlashbackExporter : IDisposable
         string outputPath,
         bool fastStart,
         IProgress<ExportProgress>? progress,
+        Func<int>? adaptiveThrottleDelayMsProvider,
         CancellationToken ct)
     {
         CancellationTokenSource linkedCts;
@@ -717,7 +713,6 @@ internal sealed unsafe class FlashbackExporter : IDisposable
             return Task.FromResult(CreateDisposedExportResult(outputPath));
         }
 
-        var adaptiveThrottleDelayMsProvider = ConsumeNextAdaptiveThrottleDelayProvider();
         return Task.Run(() =>
         {
             return RunWithBackgroundPriority(
@@ -1214,7 +1209,7 @@ internal sealed unsafe class FlashbackExporter : IDisposable
 
     /// <summary>
     /// Exports a time range spanning multiple segment files to a single .mp4 file.
-    /// Opens segments sequentially, remapping PTS for continuous output.
+    /// Retained with its 7-parameter signature for direct reflection tests.
     /// </summary>
     private Task<FinalizeResult> ExportSegmentsAsync(
         IReadOnlyList<FlashbackExportSegment> segments,
@@ -1223,6 +1218,17 @@ internal sealed unsafe class FlashbackExporter : IDisposable
         string outputPath,
         bool fastStart,
         IProgress<ExportProgress>? progress,
+        CancellationToken ct)
+        => ExportSegmentsWithThrottleAsync(segments, inPoint, outPoint, outputPath, fastStart, progress, adaptiveThrottleDelayMsProvider: null, ct);
+
+    private Task<FinalizeResult> ExportSegmentsWithThrottleAsync(
+        IReadOnlyList<FlashbackExportSegment> segments,
+        TimeSpan inPoint,
+        TimeSpan outPoint,
+        string outputPath,
+        bool fastStart,
+        IProgress<ExportProgress>? progress,
+        Func<int>? adaptiveThrottleDelayMsProvider,
         CancellationToken ct)
     {
         var segmentSnapshot = SnapshotSegments(segments);
@@ -1236,7 +1242,6 @@ internal sealed unsafe class FlashbackExporter : IDisposable
             return Task.FromResult(CreateDisposedExportResult(outputPath));
         }
 
-        var adaptiveThrottleDelayMsProvider = ConsumeNextAdaptiveThrottleDelayProvider();
         return Task.Run(() =>
         {
             return RunWithBackgroundPriority(
@@ -1346,24 +1351,6 @@ internal sealed unsafe class FlashbackExporter : IDisposable
 
         lastHeartbeatTick = now;
         return true;
-    }
-
-    private void SetNextAdaptiveThrottleDelayProvider(Func<int>? adaptiveThrottleDelayMsProvider)
-    {
-        lock (_adaptiveThrottleSync)
-        {
-            _nextAdaptiveThrottleDelayMsProvider = adaptiveThrottleDelayMsProvider;
-        }
-    }
-
-    private Func<int>? ConsumeNextAdaptiveThrottleDelayProvider()
-    {
-        lock (_adaptiveThrottleSync)
-        {
-            var provider = _nextAdaptiveThrottleDelayMsProvider;
-            _nextAdaptiveThrottleDelayMsProvider = null;
-            return provider;
-        }
     }
 
     private static FinalizeResult RunWithAdaptiveThrottle(
@@ -1877,6 +1864,23 @@ internal sealed unsafe class FlashbackExporter : IDisposable
 
                 var candidateMappedStreamCount = CountUsableTemplateStreams(_activeInputContext, candidateStreamCount);
                 Logger.Log($"FLASHBACK_EXPORT_TEMPLATE_CANDIDATE seg={templateSegIdx} path='{Path.GetFileName(templatePath)}' mapped_streams={candidateMappedStreamCount} video_idx={candidateVideoStreamIndex}");
+                if (candidateMappedStreamCount == candidateStreamCount)
+                {
+                    // Every declared stream in this segment already has complete parameters;
+                    // initialize the output directly from the open input instead of probing
+                    // every remaining segment and reopening the file a second time.
+                    CreateOutputContext(tmpPath, fastStart);
+                    selectedStreamMap = CopyTemplateStreams(_activeInputContext, _activeOutputContext, candidateStreamCount);
+                    Logger.Log($"FLASHBACK_EXPORT_STREAM_MAP video_idx={candidateVideoStreamIndex} map=[{string.Join(",", selectedStreamMap)}]");
+                    OpenOutputIoAndWriteHeader(_activeOutputContext, tmpPath, fastStart);
+                    selectedStreamCount = candidateStreamCount;
+                    selectedVideoStreamIndex = candidateVideoStreamIndex;
+                    Logger.Log($"FLASHBACK_EXPORT_TEMPLATE_SELECTED seg={templateSegIdx} path='{Path.GetFileName(templatePath)}' mapped_streams={candidateMappedStreamCount}");
+                    failureMessage = string.Empty;
+                    failureCode = string.Empty;
+                    return true;
+                }
+
                 if (candidateMappedStreamCount > bestMappedStreamCount)
                 {
                     bestTemplateSegIdx = templateSegIdx;

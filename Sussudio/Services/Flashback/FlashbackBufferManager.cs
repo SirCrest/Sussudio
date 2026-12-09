@@ -170,6 +170,7 @@ internal sealed class FlashbackBufferManager : IDisposable
     private const int FreeDiskProbeIntervalMs = 5_000;
     private long _lastFreeDiskProbeMs;
     private long _lastFreeDiskBytes = -1;
+    private int _freeDiskProbeInFlight;
 
     /// <summary>
     /// True when free disk space on the flashback temp drive has dropped below
@@ -194,16 +195,44 @@ internal sealed class FlashbackBufferManager : IDisposable
     private long ProbeFreeDiskBytes()
     {
         var now = Environment.TickCount64;
+        var cached = Interlocked.Read(ref _lastFreeDiskBytes);
         if (now - Interlocked.Read(ref _lastFreeDiskProbeMs) < FreeDiskProbeIntervalMs)
         {
-            return Interlocked.Read(ref _lastFreeDiskBytes);
+            return cached;
         }
 
-        Interlocked.Exchange(ref _lastFreeDiskProbeMs, now);
-        var free = _options.FreeDiskBytesProvider?.Invoke()
-            ?? FlashbackStartupCacheCleanup.TryGetTempDriveAvailableFreeBytes(_options.TempDirectory);
-        Interlocked.Exchange(ref _lastFreeDiskBytes, free);
-        return free;
+        // Injected providers (tests) run synchronously so assertions observe fresh values immediately.
+        if (_options.FreeDiskBytesProvider != null || cached < 0)
+        {
+            Interlocked.Exchange(ref _lastFreeDiskProbeMs, now);
+            var free = _options.FreeDiskBytesProvider?.Invoke()
+                ?? FlashbackStartupCacheCleanup.TryGetTempDriveAvailableFreeBytes(_options.TempDirectory);
+            Interlocked.Exchange(ref _lastFreeDiskBytes, free);
+            return free;
+        }
+
+        // Real filesystem probes run off the MMCSS encode thread once an initial reading exists.
+        if (Interlocked.CompareExchange(ref _freeDiskProbeInFlight, 1, 0) == 0)
+        {
+            Interlocked.Exchange(ref _lastFreeDiskProbeMs, now);
+            ThreadPool.UnsafeQueueUserWorkItem(
+                static state =>
+                {
+                    try
+                    {
+                        var free = FlashbackStartupCacheCleanup.TryGetTempDriveAvailableFreeBytes(state._options.TempDirectory);
+                        Interlocked.Exchange(ref state._lastFreeDiskBytes, free);
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref state._freeDiskProbeInFlight, 0);
+                    }
+                },
+                this,
+                preferLocal: false);
+        }
+
+        return cached;
     }
 
     private static long AddNonNegativeSaturated(long left, long right)
@@ -640,24 +669,28 @@ internal sealed class FlashbackBufferManager : IDisposable
             throw new ArgumentException("Session id is required.", nameof(sessionId));
         }
 
+        ThrowIfDisposed();
+
+        // Prepare directories and run startup filesystem housekeeping outside _indexLock
+        // so slow disk deletes never stall concurrent snapshot/UI readers.
+        var tempDirectory = Path.GetFullPath(_options.TempDirectory);
+        Directory.CreateDirectory(tempDirectory);
+        var sessionDirectory = FlashbackSessionRecoveryScanner.BuildSessionDirectory(tempDirectory, sessionId);
+        Directory.CreateDirectory(sessionDirectory);
+
+        // Startup housekeeping: drop orphaned export temp files, stale root
+        // segment files, stale session directories, and enforce the cache budget.
+        FlashbackExportOutputTransaction.CleanupOrphanedTempFiles(tempDirectory);
+        FlashbackStartupCacheCleanup.CleanupStaleRootSegmentFiles(tempDirectory);
+        FlashbackStartupCacheCleanup.CleanupStaleSessionDirectories(tempDirectory, sessionDirectory);
+        var cacheCleanup = FlashbackStartupSessionCacheBudget.CleanupSessionCacheBudget(
+            tempDirectory,
+            sessionDirectory,
+            FlashbackStartupSessionCacheBudget.CalculateStartupTempCacheBudgetBytes(_options.MaxDiskBytes));
+
         lock (_indexLock)
         {
             ThrowIfDisposed();
-
-            var tempDirectory = Path.GetFullPath(_options.TempDirectory);
-            Directory.CreateDirectory(tempDirectory);
-            var sessionDirectory = FlashbackSessionRecoveryScanner.BuildSessionDirectory(tempDirectory, sessionId);
-            Directory.CreateDirectory(sessionDirectory);
-
-            // Startup housekeeping: drop orphaned export temp files, stale root
-            // segment files, stale session directories, and enforce the cache budget.
-            FlashbackExportOutputTransaction.CleanupOrphanedTempFiles(tempDirectory);
-            FlashbackStartupCacheCleanup.CleanupStaleRootSegmentFiles(tempDirectory);
-            FlashbackStartupCacheCleanup.CleanupStaleSessionDirectories(tempDirectory, sessionDirectory);
-            var cacheCleanup = FlashbackStartupSessionCacheBudget.CleanupSessionCacheBudget(
-                tempDirectory,
-                sessionDirectory,
-                FlashbackStartupSessionCacheBudget.CalculateStartupTempCacheBudgetBytes(_options.MaxDiskBytes));
 
             _activeSegmentPath = null;
             Interlocked.Exchange(ref _activeSegmentStartPtsTicks, -1);
@@ -679,7 +712,6 @@ internal sealed class FlashbackBufferManager : IDisposable
             _recordingStartPts = TimeSpan.Zero;
             _recordingEndPts = TimeSpan.Zero;
             _previousActiveSegmentBytes = 0;
-            Interlocked.Exchange(ref _activeSegmentStartPtsTicks, -1);
             Interlocked.Exchange(ref _evictionPauseCount, 0);
             _preserveSessionForRecovery = false;
             _retireSessionForStartupCleanup = false;

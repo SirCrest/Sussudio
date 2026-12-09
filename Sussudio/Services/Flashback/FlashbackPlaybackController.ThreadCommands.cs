@@ -441,7 +441,7 @@ internal sealed partial class FlashbackPlaybackController
                     break;
 
                 case CommandKind.Nudge:
-                    HandleNudgeCommand(worker, cmd, cts);
+                    HandleNudgeCommand(worker, cmd, commandChannel, cts);
                     break;
             }
         }
@@ -838,6 +838,21 @@ internal sealed partial class FlashbackPlaybackController
         PlaybackPosition = endScrubPosition;
         worker.IsScrubbing = false;
         worker.IsPlaying = _wasPlayingBeforeScrub;
+
+        // Release coordinates can cross a segment boundary relative to the last UpdateScrub.
+        worker.Decoder = EnsureWorkerDecoder(worker);
+        EnsureFileOpen(worker.Decoder, ref worker.FileOpen, endScrubTarget);
+        cts.Token.ThrowIfCancellationRequested();
+        if (!IsDecoderFileReady(worker.Decoder, worker.FileOpen))
+        {
+            Logger.Log("FLASHBACK_PLAYBACK_END_SCRUB_NO_FILE — restoring live");
+            worker.IsPlaying = false;
+            worker.PendingExactResumeTarget = null;
+            SetNoFileFailure(CommandKind.EndScrub, endScrubPosition);
+            RestoreLiveAfterNoFile("end_scrub_no_file");
+            return;
+        }
+
         if (worker.IsPlaying)
         {
             worker.PendingExactResumeTarget = null;
@@ -889,6 +904,7 @@ internal sealed partial class FlashbackPlaybackController
     private void HandleNudgeCommand(
         PlaybackWorkerState worker,
         PlaybackCommand cmd,
+        ChannelReader<PlaybackCommand> commandChannel,
         CancellationTokenSource cts)
     {
         // Nudges queued behind this one folded their deltas into it.
@@ -898,7 +914,8 @@ internal sealed partial class FlashbackPlaybackController
         nudgedPos = ClampPosition(nudgedPos, worker.FrozenValidStart);
         worker.Decoder = EnsureWorkerDecoder(worker);
         var previousFile = _currentOpenFilePath;
-        EnsureFileOpen(worker.Decoder, ref worker.FileOpen, SaturatingAdd(nudgedPos, worker.FrozenValidStart));
+        var nudgeTarget = SaturatingAdd(nudgedPos, worker.FrozenValidStart);
+        EnsureFileOpen(worker.Decoder, ref worker.FileOpen, nudgeTarget);
         cts.Token.ThrowIfCancellationRequested();
         if (!IsDecoderFileReady(worker.Decoder, worker.FileOpen))
         {
@@ -919,16 +936,34 @@ internal sealed partial class FlashbackPlaybackController
         }
 
         // A step of up to two frames forward from a frame the decoder itself just produced is
-        // simply the next decode. Anything else (a fresh file, a paused live frame, a backward
-        // or longer step) is an exact seek.
+        // simply the next 1-2 decodes. Anything else (a fresh file, a paused live frame, a
+        // backward or longer step) is an exact seek.
         var frameDuration = ResolveFrameDuration(worker.Decoder);
         var displayedPtsTicks = Interlocked.Read(ref _lastVideoPtsTicks);
         var decoderAtDisplayedFrame = sameFile &&
             (worker.PrebufferedFrames.Count > 0 ||
              (displayedPtsTicks > 0 && worker.Decoder.CurrentPosition.Ticks == displayedPtsTicks));
-        if (cmd.Delta.Ticks > 0 && cmd.Delta <= frameDuration + frameDuration && decoderAtDisplayedFrame)
+        if (cmd.Delta.Ticks > 0 && frameDuration.Ticks > 0 && cmd.Delta <= frameDuration + frameDuration && decoderAtDisplayedFrame)
         {
-            var got = TryReadNextPlaybackFrame(worker.Decoder, worker.PrebufferedFrames, out var nudgeFrame, cts.Token);
+            var steps = Math.Clamp((int)Math.Round(cmd.Delta.Ticks / (double)frameDuration.Ticks), 1, 2);
+            DecodedVideoFrame nudgeFrame = default;
+            var got = false;
+            for (var step = 0; step < steps; step++)
+            {
+                if (!TryReadNextPlaybackFrame(worker.Decoder, worker.PrebufferedFrames, out var nextFrame, cts.Token))
+                {
+                    break;
+                }
+
+                if (got)
+                {
+                    ReleaseHeldFrameBestEffort(nudgeFrame, "nudge_intermediate");
+                }
+
+                nudgeFrame = nextFrame;
+                got = true;
+            }
+
             if (got)
             {
                 if (!TrySubmitAndHoldFrame(nudgeFrame, "nudge"))
@@ -950,6 +985,20 @@ internal sealed partial class FlashbackPlaybackController
             worker.IsPlaying = false;
             worker.IsScrubbing = false;
             RestoreLiveAfterSeekDisplayFailure(worker.Decoder, ref worker.FileOpen, "nudge_display_failed");
+            return;
+        }
+
+        if (worker.IsPlaying)
+        {
+            // SeekAndDisplayFrame clears AudioChunkCallback and flushes WASAPI; restore audio
+            // so nudging during active playback does not permanently mute playback.
+            worker.FrameDuration = ResolveFrameDuration(worker.Decoder);
+            var resumeAudioTarget = SaturatingAdd(PlaybackPosition, worker.FrozenValidStart);
+            RestoreAudioCallback(worker.Decoder, resumeAudioTarget.Ticks);
+            SafeFlushPlayback("nudge_resume");
+            PrimePlaybackAudioBuffer(worker.Decoder, commandChannel, resumeAudioTarget, "nudge_resume", cts.Token);
+            SafeResumePlaybackRendering("nudge_resume");
+            worker.PacingStopwatch.Restart();
         }
     }
 

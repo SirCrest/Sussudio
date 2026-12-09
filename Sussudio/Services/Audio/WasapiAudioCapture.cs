@@ -47,10 +47,15 @@ internal sealed class WasapiAudioCapture : IAsyncDisposable
     private long _audioLevelEventsFired;
     private long _audioLevelEventsLastFireTickMs;
 
-    // Integer remainder carried between callbacks when the endpoint mix format
-    // does not divide evenly into the 48 kHz output rate. This avoids slow
-    // sample-count drift without bringing a full resampler into the hot path.
-    private long _resampleRemainderNumerator;
+    // Exact integer phase accumulator (in units of 1 / OutputSampleRate input
+    // frames) plus previous packet boundary sample for continuous, click-free
+    // linear resampling when the capture endpoint rate differs from 48 kHz.
+    private long _resamplePhaseNumerator;
+    private float _resamplePrevLeft;
+    private float _resamplePrevRight;
+    private bool _resampleHasPrev;
+    private double _expectedCallbackIntervalMs = 10.0;
+    private long _flashbackAudioWriteFailures;
     private long _captureCallbackCount;
     private long _lastCaptureCallbackTickMs;
     private long _captureCallbackSevereGapCount;
@@ -180,7 +185,14 @@ internal sealed class WasapiAudioCapture : IAsyncDisposable
             _fastPathCopy = _captureFormat.SampleRate == OutputSampleRate &&
                             _captureFormat.Channels == OutputChannels &&
                             _captureFormat.SampleType == WasapiSampleType.Float32;
-            _resampleRemainderNumerator = 0;
+            _resamplePhaseNumerator = 0;
+            _resamplePrevLeft = 0f;
+            _resamplePrevRight = 0f;
+            _resampleHasPrev = false;
+            _expectedCallbackIntervalMs = audioClient.GetDevicePeriod(out var defaultPeriod100ns, out _) >= 0 && defaultPeriod100ns > 0
+                ? Math.Clamp(defaultPeriod100ns / 10_000.0, 2.0, 50.0)
+                : 10.0;
+            Interlocked.Exchange(ref _flashbackAudioWriteFailures, 0);
             _deviceEnumerator = enumerator;
             _device = device;
             _audioClient = audioClient;
@@ -501,10 +513,7 @@ internal sealed class WasapiAudioCapture : IAsyncDisposable
         }
 
         var intervalMs = callbackTickMs - previousTickMs;
-        var expectedIntervalMs = _captureFormat.SampleRate > 0
-            ? Math.Max(1.0, (double)OutputSampleRate / _captureFormat.SampleRate)
-            : 1.0;
-        if (intervalMs > Math.Max(WaitTimeoutMs, expectedIntervalMs * SevereCallbackGapMultiplier))
+        if (intervalMs > Math.Max(40.0, _expectedCallbackIntervalMs * SevereCallbackGapMultiplier))
         {
             Interlocked.Increment(ref _captureCallbackSevereGapCount);
         }
@@ -522,35 +531,30 @@ internal sealed class WasapiAudioCapture : IAsyncDisposable
 
     private CallbackIntervalMetrics GetCaptureCallbackIntervalMetrics()
     {
-        double[] intervals;
         lock (_captureCallbackIntervalLock)
         {
-            if (_captureCallbackIntervalCount <= 0)
+            var count = _captureCallbackIntervalCount;
+            if (count <= 0)
             {
                 return new CallbackIntervalMetrics(0, 0, 0);
             }
 
-            intervals = new double[_captureCallbackIntervalCount];
-            for (var i = 0; i < _captureCallbackIntervalCount; i++)
+            var sum = 0.0;
+            var max = 0.0;
+            var length = _captureCallbackIntervalWindowMs.Length;
+            var start = (_captureCallbackIntervalIndex - count + length) % length;
+            for (var i = 0; i < count; i++)
             {
-                var ringIndex = (_captureCallbackIntervalIndex - _captureCallbackIntervalCount + i + _captureCallbackIntervalWindowMs.Length)
-                    % _captureCallbackIntervalWindowMs.Length;
-                intervals[i] = _captureCallbackIntervalWindowMs[ringIndex];
+                var value = _captureCallbackIntervalWindowMs[(start + i) % length];
+                sum += value;
+                if (value > max)
+                {
+                    max = value;
+                }
             }
-        }
 
-        var sum = 0.0;
-        var max = 0.0;
-        for (var i = 0; i < intervals.Length; i++)
-        {
-            sum += intervals[i];
-            if (intervals[i] > max)
-            {
-                max = intervals[i];
-            }
+            return new CallbackIntervalMetrics(count, sum / count, max);
         }
-
-        return new CallbackIntervalMetrics(intervals.Length, sum / intervals.Length, max);
     }
 
     private void TrackCapturePacketFlags(uint flags)
@@ -776,7 +780,7 @@ internal sealed class WasapiAudioCapture : IAsyncDisposable
 
         if (silent)
         {
-            var outputFrames = ComputeResampledFrameCount(inputFrames);
+            var outputFrames = AdvanceResamplePhaseForSilentPacket(inputFrames);
             if (outputFrames <= 0)
             {
                 return default;
@@ -796,41 +800,51 @@ internal sealed class WasapiAudioCapture : IAsyncDisposable
             return new ConvertedAudioPacket(buffer, outputLength, inputFrames, isPooled: true);
         }
 
+        if (_captureFormat.SampleRate == OutputSampleRate)
+        {
+            var outputLength = inputFrames * OutputBlockAlign;
+            var buffer = ArrayPool<byte>.Shared.Rent(outputLength);
+            try
+            {
+                var outputSamples = MemoryMarshal.Cast<byte, float>(buffer.AsSpan(0, outputLength));
+                DecodeToStereo(dataPtr, inputFrames, _captureFormat, outputSamples);
+                return new ConvertedAudioPacket(buffer, outputLength, inputFrames, isPooled: true);
+            }
+            catch
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+                throw;
+            }
+        }
+
         var decodedSampleCount = inputFrames * OutputChannels;
         var decodedStereo = ArrayPool<float>.Shared.Rent(decodedSampleCount);
         try
         {
-            DecodeToStereo(dataPtr, inputFrames, _captureFormat, decodedStereo);
-
-            if (_captureFormat.SampleRate == OutputSampleRate)
-            {
-                var outputLength = decodedSampleCount * BytesPerFloatSample;
-                var buffer = ArrayPool<byte>.Shared.Rent(outputLength);
-                var outputSamples = MemoryMarshal.Cast<byte, float>(buffer.AsSpan(0, outputLength));
-                decodedStereo.AsSpan(0, decodedSampleCount).CopyTo(outputSamples);
-                return new ConvertedAudioPacket(buffer, outputLength, inputFrames, isPooled: true);
-            }
+            DecodeToStereo(dataPtr, inputFrames, _captureFormat, decodedStereo.AsSpan(0, decodedSampleCount));
 
             var outputFrames = ComputeResampledFrameCount(inputFrames);
             if (outputFrames <= 0)
             {
+                _resamplePrevLeft = decodedStereo[(inputFrames - 1) * 2];
+                _resamplePrevRight = decodedStereo[((inputFrames - 1) * 2) + 1];
+                _resampleHasPrev = true;
+                _resamplePhaseNumerator -= (long)inputFrames * OutputSampleRate;
                 return default;
             }
 
-            var outputSampleCount = outputFrames * OutputChannels;
-            var resampledStereo = ArrayPool<float>.Shared.Rent(outputSampleCount);
+            var outputLength = outputFrames * OutputBlockAlign;
+            var buffer = ArrayPool<byte>.Shared.Rent(outputLength);
             try
             {
-                ResampleStereoLinear(decodedStereo, inputFrames, resampledStereo, outputFrames);
-                var outputLength = outputSampleCount * BytesPerFloatSample;
-                var buffer = ArrayPool<byte>.Shared.Rent(outputLength);
                 var outputSamples = MemoryMarshal.Cast<byte, float>(buffer.AsSpan(0, outputLength));
-                resampledStereo.AsSpan(0, outputSampleCount).CopyTo(outputSamples);
+                ResampleStereoContinuous(decodedStereo.AsSpan(0, decodedSampleCount), inputFrames, outputSamples, outputFrames);
                 return new ConvertedAudioPacket(buffer, outputLength, outputFrames, isPooled: true);
             }
-            finally
+            catch
             {
-                ArrayPool<float>.Shared.Return(resampledStereo);
+                ArrayPool<byte>.Shared.Return(buffer);
+                throw;
             }
         }
         finally
@@ -839,7 +853,7 @@ internal sealed class WasapiAudioCapture : IAsyncDisposable
         }
     }
 
-    private int ComputeResampledFrameCount(int inputFrames)
+    private int AdvanceResamplePhaseForSilentPacket(int inputFrames)
     {
         if (inputFrames <= 0)
         {
@@ -851,61 +865,92 @@ internal sealed class WasapiAudioCapture : IAsyncDisposable
             return inputFrames;
         }
 
-        var sampleRate = _captureFormat.SampleRate;
-        var scaledFrames = ((long)inputFrames * OutputSampleRate) + _resampleRemainderNumerator;
-        if (scaledFrames <= 0)
+        var outputFrames = ComputeResampledFrameCount(inputFrames);
+        var inRate = _captureFormat.SampleRate;
+        _resamplePhaseNumerator += ((long)outputFrames * inRate) - ((long)inputFrames * OutputSampleRate);
+        _resamplePrevLeft = 0f;
+        _resamplePrevRight = 0f;
+        _resampleHasPrev = true;
+        return outputFrames;
+    }
+
+    private int ComputeResampledFrameCount(int inputFrames)
+    {
+        if (inputFrames <= 0)
         {
             return 0;
         }
 
-        var outputFrames = (int)(scaledFrames / sampleRate);
-        _resampleRemainderNumerator = scaledFrames % sampleRate;
-        return outputFrames;
+        var inRate = _captureFormat.SampleRate;
+        if (inRate <= 0 || inRate == OutputSampleRate)
+        {
+            return inputFrames;
+        }
+
+        var limit = (long)inputFrames * OutputSampleRate;
+        if (limit <= _resamplePhaseNumerator)
+        {
+            return 0;
+        }
+
+        return (int)((limit - _resamplePhaseNumerator + inRate - 1) / inRate);
     }
 
-    private static void ResampleStereoLinear(
-        float[] sourceStereo,
+    private void ResampleStereoContinuous(
+        ReadOnlySpan<float> sourceStereo,
         int sourceFrames,
-        float[] destinationStereo,
+        Span<float> destinationStereo,
         int outputFrames)
     {
-        if (outputFrames <= 0)
+        var inRate = _captureFormat.SampleRate;
+        if (!_resampleHasPrev)
         {
-            return;
+            _resamplePrevLeft = sourceStereo[0];
+            _resamplePrevRight = sourceStereo[1];
+            _resampleHasPrev = true;
         }
 
-        if (sourceFrames <= 1 || outputFrames == 1)
-        {
-            var sampleL = sourceStereo.Length >= 1 ? sourceStereo[0] : 0f;
-            var sampleR = sourceStereo.Length >= 2 ? sourceStereo[1] : sampleL;
-            for (var i = 0; i < outputFrames; i++)
-            {
-                destinationStereo[i * 2] = sampleL;
-                destinationStereo[i * 2 + 1] = sampleR;
-            }
+        const float invOutRate = 1.0f / OutputSampleRate;
+        var phase = _resamplePhaseNumerator;
+        var prevLeft = _resamplePrevLeft;
+        var prevRight = _resamplePrevRight;
+        var maxSrcIndex = sourceFrames - 1;
 
-            return;
-        }
-
-        var step = (sourceFrames - 1d) / (outputFrames - 1d);
         for (var i = 0; i < outputFrames; i++)
         {
-            var srcPosition = i * step;
-            var srcIndex = (int)srcPosition;
-            var srcNext = Math.Min(srcIndex + 1, sourceFrames - 1);
-            var frac = (float)(srcPosition - srcIndex);
-
-            var leftA = sourceStereo[srcIndex * 2];
-            var rightA = sourceStereo[srcIndex * 2 + 1];
-            var leftB = sourceStereo[srcNext * 2];
-            var rightB = sourceStereo[srcNext * 2 + 1];
+            float leftA, rightA, leftB, rightB;
+            float frac;
+            if (phase < OutputSampleRate)
+            {
+                leftA = prevLeft;
+                rightA = prevRight;
+                leftB = sourceStereo[0];
+                rightB = sourceStereo[1];
+                frac = phase * invOutRate;
+            }
+            else
+            {
+                var whole = (int)(phase / OutputSampleRate);
+                var srcIndex = Math.Min(whole - 1, maxSrcIndex);
+                var srcNext = Math.Min(srcIndex + 1, maxSrcIndex);
+                frac = (phase - ((long)whole * OutputSampleRate)) * invOutRate;
+                leftA = sourceStereo[srcIndex * 2];
+                rightA = sourceStereo[(srcIndex * 2) + 1];
+                leftB = sourceStereo[srcNext * 2];
+                rightB = sourceStereo[(srcNext * 2) + 1];
+            }
 
             destinationStereo[i * 2] = leftA + ((leftB - leftA) * frac);
-            destinationStereo[i * 2 + 1] = rightA + ((rightB - rightA) * frac);
+            destinationStereo[(i * 2) + 1] = rightA + ((rightB - rightA) * frac);
+            phase += inRate;
         }
+
+        _resamplePhaseNumerator = phase - ((long)sourceFrames * OutputSampleRate);
+        _resamplePrevLeft = sourceStereo[maxSrcIndex * 2];
+        _resamplePrevRight = sourceStereo[(maxSrcIndex * 2) + 1];
     }
 
-    private static unsafe void DecodeToStereo(IntPtr dataPtr, int frameCount, WasapiAudioFormat format, float[] destinationStereo)
+    private static unsafe void DecodeToStereo(IntPtr dataPtr, int frameCount, WasapiAudioFormat format, Span<float> destinationStereo)
     {
         var frameStride = format.BlockAlign > 0
             ? format.BlockAlign
@@ -1126,7 +1171,11 @@ internal sealed class WasapiAudioCapture : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                Logger.Log($"WASAPI_FLASHBACK_AUDIO_FAIL type={ex.GetType().Name} msg={ex.Message}");
+                var failures = Interlocked.Increment(ref _flashbackAudioWriteFailures);
+                if (failures <= 5 || failures % 200 == 0)
+                {
+                    Logger.Log($"WASAPI_FLASHBACK_AUDIO_FAIL count={failures} type={ex.GetType().Name} msg={ex.Message}");
+                }
             }
         }
 

@@ -907,22 +907,25 @@ internal sealed partial class FlashbackPlaybackController
             return false;
         }
 
+        // If the encoder has already rotated to a successor segment, switch
+        // immediately regardless of distance from the live edge instead of
+        // spinning in write-head waits until gapFromLive exceeds 2 s.
+        if (TrySwitchToNextSegment(
+                decoder,
+                pacingStopwatch,
+                currentOpenFilePath,
+                lastFrameAbsPts,
+                pos,
+                frozenValidStart,
+                ref fileOpen,
+                cancellationToken,
+                out var segmentSwitchResult))
+        {
+            return segmentSwitchResult;
+        }
+
         if (gapFromLive > 2000)
         {
-            if (TrySwitchToNextSegment(
-                    decoder,
-                    pacingStopwatch,
-                    currentOpenFilePath,
-                    lastFrameAbsPts,
-                    pos,
-                    frozenValidStart,
-                    ref fileOpen,
-                    cancellationToken,
-                    out var segmentSwitchResult))
-            {
-                return segmentSwitchResult;
-            }
-
             // Active fMP4 segment: the demuxer cached the file structure at open
             // time and won't see new fragments without re-opening. Close and re-open
             // the same file, then seek to where playback left off.

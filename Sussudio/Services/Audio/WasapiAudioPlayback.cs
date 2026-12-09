@@ -548,6 +548,7 @@ internal sealed class WasapiAudioPlayback : IDisposable
         {
             ReturnAllChunksLocked();
             _activeChunkOffset = 0;
+            _pendingConvertedRenderingPtsTicks = 0;
             Volatile.Write(ref _activeChunkRemainingFrames, 0);
             Volatile.Write(ref _endpointQueuedFrames, 0);
             ResetRenderConverterState();
@@ -1029,6 +1030,10 @@ internal sealed class WasapiAudioPlayback : IDisposable
         }
     }
 
+    // Render-thread-only accumulator for FillConvertedRenderBuffer so PTS is published
+    // once per callback instead of 48k+ Interlocked.Exchanges per second.
+    private long _pendingConvertedRenderingPtsTicks;
+
     private void FillConvertedRenderBuffer(Span<byte> destination, int frameCount)
     {
         destination.Clear();
@@ -1036,6 +1041,7 @@ internal sealed class WasapiAudioPlayback : IDisposable
         var sumSquares = 0.0;
         var sampleCount = 0;
         var wroteSilence = false;
+        _pendingConvertedRenderingPtsTicks = 0;
 
         for (var frameIndex = 0; frameIndex < frameCount; frameIndex++)
         {
@@ -1069,8 +1075,17 @@ internal sealed class WasapiAudioPlayback : IDisposable
             WriteOutputSample(outputFrame, _rightOutputChannel, right);
             peak = MathF.Max(peak, MathF.Max(MathF.Abs(left), MathF.Abs(right)));
             sumSquares += (left * left) + (right * right);
-            sampleCount += _renderFormat.Channels;
+            // Only the stereo L/R pair is populated; multichannel devices leave surround channels silent.
+            sampleCount += 2;
         }
+
+        if (_pendingConvertedRenderingPtsTicks != 0)
+        {
+            Interlocked.Exchange(ref _renderingPtsTicks, _pendingConvertedRenderingPtsTicks);
+        }
+
+        UpdateActiveChunkRemainingFrames();
+        UpdateHeldSourceFrameCount();
 
         if (wroteSilence)
         {
@@ -1093,7 +1108,6 @@ internal sealed class WasapiAudioPlayback : IDisposable
             if (!_renderHasNext &&
                 !TryReadCanonicalStereoFrame(out _renderNextLeft, out _renderNextRight, out _renderNextPtsTicks))
             {
-                UpdateHeldSourceFrameCount();
                 return false;
             }
 
@@ -1112,7 +1126,6 @@ internal sealed class WasapiAudioPlayback : IDisposable
                     out _renderCurrentRight,
                     out _renderCurrentPtsTicks))
             {
-                UpdateHeldSourceFrameCount();
                 return false;
             }
 
@@ -1123,7 +1136,6 @@ internal sealed class WasapiAudioPlayback : IDisposable
         {
             if (!TryReadCanonicalStereoFrame(out _renderNextLeft, out _renderNextRight, out _renderNextPtsTicks))
             {
-                UpdateHeldSourceFrameCount();
                 return false;
             }
 
@@ -1146,13 +1158,12 @@ internal sealed class WasapiAudioPlayback : IDisposable
         {
             var fractionalTicks = _renderResamplePhase * TimeSpan.TicksPerSecond /
                                   ((long)_renderFormat.SampleRate * OutputSampleRate);
-            Interlocked.Exchange(ref _renderingPtsTicks, _renderCurrentPtsTicks + fractionalTicks);
+            _pendingConvertedRenderingPtsTicks = _renderCurrentPtsTicks + fractionalTicks;
         }
 
         _renderResamplePhase += OutputSampleRate;
         _renderPendingSourceAdvances += checked((int)(_renderResamplePhase / _renderFormat.SampleRate));
         _renderResamplePhase %= _renderFormat.SampleRate;
-        UpdateHeldSourceFrameCount();
         return true;
     }
 
@@ -1167,7 +1178,6 @@ internal sealed class WasapiAudioPlayback : IDisposable
             ReturnActiveChunk();
             if (!TryDequeueChunk(out _activeChunk))
             {
-                Volatile.Write(ref _activeChunkRemainingFrames, 0);
                 return false;
             }
 
@@ -1179,7 +1189,6 @@ internal sealed class WasapiAudioPlayback : IDisposable
         if (activeBuffer == null)
         {
             ReturnActiveChunk();
-            Volatile.Write(ref _activeChunkRemainingFrames, 0);
             return false;
         }
 
@@ -1194,7 +1203,6 @@ internal sealed class WasapiAudioPlayback : IDisposable
         }
 
         _activeChunkOffset += OutputBlockAlign;
-        UpdateActiveChunkRemainingFrames();
         return true;
     }
 

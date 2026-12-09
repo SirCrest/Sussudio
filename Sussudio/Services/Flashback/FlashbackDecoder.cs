@@ -2587,10 +2587,7 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
         {
             var yRow = (ushort*)(frame->data[0] + row * yStride);
             var destRow = yDest + row * w;
-            for (var col = 0; col < w; col++)
-            {
-                destRow[col] = (ushort)(yRow[col] << 6);
-            }
+            ShiftLeft6RowUInt16(yRow, destRow, w);
         }
 
         var uvDest = (ushort*)(dest + w * h * 2);
@@ -2603,12 +2600,66 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
             var uRow = (ushort*)(frame->data[1] + row * uStride);
             var vRow = (ushort*)(frame->data[2] + row * vStride);
             var destRow = uvDest + row * w;
+            InterleaveUvRowP010(uRow, vRow, destRow, halfW);
+        }
+    }
 
-            for (var col = 0; col < halfW; col++)
+    private static void ShiftLeft6RowUInt16(ushort* src, ushort* dest, int count)
+    {
+        var col = 0;
+        if (Avx2.IsSupported)
+        {
+            for (; col + 16 <= count; col += 16)
             {
-                destRow[col * 2] = (ushort)(uRow[col] << 6);
-                destRow[col * 2 + 1] = (ushort)(vRow[col] << 6);
+                var v = Avx.LoadVector256(src + col);
+                Avx.Store(dest + col, Avx2.ShiftLeftLogical(v, 6));
             }
+        }
+        else if (Sse2.IsSupported)
+        {
+            for (; col + 8 <= count; col += 8)
+            {
+                var v = Sse2.LoadVector128(src + col);
+                Sse2.Store(dest + col, Sse2.ShiftLeftLogical(v, 6));
+            }
+        }
+
+        for (; col < count; col++)
+        {
+            dest[col] = (ushort)(src[col] << 6);
+        }
+    }
+
+    private static void InterleaveUvRowP010(ushort* uRow, ushort* vRow, ushort* dest, int halfW)
+    {
+        var col = 0;
+        if (Avx2.IsSupported)
+        {
+            for (; col + 16 <= halfW; col += 16)
+            {
+                var u = Avx2.ShiftLeftLogical(Avx.LoadVector256(uRow + col), 6);
+                var v = Avx2.ShiftLeftLogical(Avx.LoadVector256(vRow + col), 6);
+                var lo = Avx2.UnpackLow(u, v);
+                var hi = Avx2.UnpackHigh(u, v);
+                Avx.Store(dest + (col * 2), Avx2.Permute2x128(lo, hi, 0x20));
+                Avx.Store(dest + (col * 2) + 16, Avx2.Permute2x128(lo, hi, 0x31));
+            }
+        }
+        else if (Sse2.IsSupported)
+        {
+            for (; col + 8 <= halfW; col += 8)
+            {
+                var u = Sse2.ShiftLeftLogical(Sse2.LoadVector128(uRow + col), 6);
+                var v = Sse2.ShiftLeftLogical(Sse2.LoadVector128(vRow + col), 6);
+                Sse2.Store(dest + (col * 2), Sse2.UnpackLow(u, v));
+                Sse2.Store(dest + (col * 2) + 8, Sse2.UnpackHigh(u, v));
+            }
+        }
+
+        for (; col < halfW; col++)
+        {
+            dest[col * 2] = (ushort)(uRow[col] << 6);
+            dest[(col * 2) + 1] = (ushort)(vRow[col] << 6);
         }
     }
 
