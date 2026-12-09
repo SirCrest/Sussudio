@@ -585,7 +585,9 @@ internal sealed partial class D3D11PreviewRenderer
             // frame until the render thread finished the reset.
             if (_sharedDevice != null &&
                 _sharedDevice.NativePointer == sharedDevice.NativePointer &&
-                Volatile.Read(ref _sharedDeviceActive) != 0)
+                (Volatile.Read(ref _sharedDeviceActive) != 0 ||
+                 _device == null ||
+                 _device.NativePointer == sharedDevice.NativePointer))
             {
                 return;
             }
@@ -619,25 +621,6 @@ internal sealed partial class D3D11PreviewRenderer
         {
             SignalFrameReady("shared_device_reset");
         }
-    }
-
-    public void RetireSharedDeviceReferenceForReinit()
-    {
-        // Mode reinit retires this renderer after Stop() has already released
-        // the render-thread resources. The remaining shared-device wrapper is a
-        // duplicate COM reference obtained from the capture backend's
-        // SharedD3DDeviceManager. Disposing that wrapper while the old capture
-        // pipeline is also disposing its manager has produced corrupted-state
-        // AccessViolationException crashes in SharpGen/Vortice. Abandon the
-        // duplicate reference for this rare mode-switch path; the active
-        // renderer gets a fresh shared device from the new capture pipeline.
-        lock (_lifecycleLock)
-        {
-            _sharedDevice = null;
-        }
-
-        Interlocked.Exchange(ref _sharedDeviceActive, 0);
-        Interlocked.Exchange(ref _sharedDeviceResetPending, 0);
     }
 
     private void InitializeD3D()

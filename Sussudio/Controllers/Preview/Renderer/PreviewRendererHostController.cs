@@ -235,17 +235,14 @@ internal sealed class PreviewRendererHostController
             return;
         }
 
-        renderer.RetireSharedDeviceReferenceForReinit();
-        _context.ViewModel.SetPreviewFrameSink(null);
         renderer.FirstFrameRendered -= OnD3DRendererFirstFrameRendered;
         renderer.RenderThreadFailed -= OnD3DRendererRenderThreadFailed;
-        // Do not call Dispose() on the retired renderer in the reinit path.
-        // Stop() has already unbound the panel and released the render-thread
-        // D3D11 resources. Disposing the remaining shared-device COM wrapper while
-        // WinUI/capture are also crossing native teardown can raise a corrupted
-        // AccessViolationException. The old managed wrapper is intentionally
-        // abandoned during mode switches; shutdown still disposes the active
-        // renderer normally.
+        _context.GetPreviewSwapChainPanel().SizeChanged -= _context.PreviewSwapChainPanelSizeChangedHandler;
+        _context.ViewModel.SetPreviewFrameSink(null);
+        // Safe because CaptureService keeps its SharedD3DDeviceManager alive across reinits:
+        // Dispose() decrements the duplicate COM reference and releases _frameReadyEvent
+        // without destroying the native ID3D11Device during mode teardown.
+        renderer.Dispose();
         _d3d11Renderer = null;
     }
 
@@ -323,6 +320,7 @@ internal sealed class PreviewRendererHostController
             renderer.OnPanelSizeChanged(panelW, panelH, scale);
         }
 
+        _context.ViewModel.ApplySharedPreviewDevice(renderer);
         renderer.Start(rendererWidth, rendererHeight, rendererFps, isHdr);
         if (isHdr && _context.ViewModel.IsTrueHdrPreviewEnabled)
         {
@@ -399,6 +397,9 @@ internal sealed class PreviewRendererHostController
         _panelHeldByAbandonedRenderer = panel;
         _d3d11Renderer = null;
         _abandonedRendererCount++;
+        // Drop CaptureService's persistent shared D3D11 device without disposing it so the
+        // next session gets a fresh device and cannot stall on the stuck thread's device lock.
+        _context.ViewModel.AbandonSharedPreviewDevice("preview_renderer_abandoned");
         _context.Log($"PREVIEW_RENDERER_ABANDONED abandoned_total={_abandonedRendererCount} reason='{stopFailure.Message}'; its swap chain stays on the current panel and the next start uses a fresh one.");
     }
 

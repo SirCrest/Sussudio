@@ -2660,14 +2660,35 @@ internal sealed unsafe class FlashbackExporter : IDisposable
         AVStream* outputStream,
         long[] lastDtsPerOutputStream)
     {
+        long pendingVideoRepairUs = 0;
         // Check outPoint against absolute PTS before remapping. At this point
         // packet->pts is in the output time base but still absolute encoder PTS.
         if (packet->pts != ffmpeg.AV_NOPTS_VALUE)
         {
             var absolutePtsUs = ffmpeg.av_rescale_q(packet->pts, outputStream->time_base, SegmentPacketUsTimeBase);
-            var comparePtsUs = state.UseSegmentTimeline
+            var rawComparePtsUs = state.UseSegmentTimeline
                 ? absolutePtsUs - state.TimestampOriginUs
                 : absolutePtsUs;
+
+            // Rotated fMP4 segments can exhibit a packet-0 -> packet-1 timestamp jump
+            // equal to the A/V skew at rotation time. Evaluate the repair once BEFORE
+            // checking SegmentOutOffsetUs so short rotated segments do not prematurely
+            // trigger StopAtVideoOutPoint on packet 1.
+            if (state.UseSegmentTimeline && sourceStreamIndex == state.VideoStreamIndex)
+            {
+                var unrepairedOutputPtsUs = rawComparePtsUs - Math.Max(0, state.SegmentInOffsetUs) + state.OutputPtsOffsetUs;
+                pendingVideoRepairUs = ResolveSegmentBoundaryTimestampRepairUs(
+                    unrepairedOutputPtsUs,
+                    state.OutputPtsOffsetUs,
+                    state.VideoFrameDurationUs,
+                    state.VideoPacketsSeen,
+                    state.VideoTimestampRepairUs);
+            }
+
+            var effectiveVideoRepairUs = state.UseSegmentTimeline && sourceStreamIndex == state.VideoStreamIndex
+                ? state.VideoTimestampRepairUs + pendingVideoRepairUs
+                : 0L;
+            var comparePtsUs = rawComparePtsUs - effectiveVideoRepairUs;
             var sessionAbsolutePtsUs = state.UseSegmentTimeline
                 ? state.SegmentTimelineStartUs + comparePtsUs
                 : absolutePtsUs;
@@ -2700,16 +2721,10 @@ internal sealed unsafe class FlashbackExporter : IDisposable
             var ptsUs = ffmpeg.av_rescale_q(packet->pts, outputStream->time_base, SegmentPacketUsTimeBase);
             if (state.UseSegmentTimeline && sourceStreamIndex == state.VideoStreamIndex)
             {
-                var repairUs = ResolveSegmentBoundaryTimestampRepairUs(
-                    ptsUs,
-                    state.OutputPtsOffsetUs,
-                    state.VideoFrameDurationUs,
-                    state.VideoPacketsSeen,
-                    state.VideoTimestampRepairUs);
-                if (repairUs > 0)
+                if (pendingVideoRepairUs > 0)
                 {
-                    state.VideoTimestampRepairUs += repairUs;
-                    Logger.Log($"FLASHBACK_EXPORT_SEGMENT_PTS_REPAIR seg={state.SegmentIndex} stream={sourceStreamIndex} repair_us={repairUs} total_repair_us={state.VideoTimestampRepairUs}");
+                    state.VideoTimestampRepairUs += pendingVideoRepairUs;
+                    Logger.Log($"FLASHBACK_EXPORT_SEGMENT_PTS_REPAIR seg={state.SegmentIndex} stream={sourceStreamIndex} repair_us={pendingVideoRepairUs} total_repair_us={state.VideoTimestampRepairUs}");
                 }
 
                 if (state.VideoTimestampRepairUs > 0)

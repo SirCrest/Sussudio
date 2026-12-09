@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -388,6 +389,166 @@ public sealed class CleanupRegressionContractsTests
         Assert.Equal(TimeSpan.Zero, (TimeSpan)resolveOffset.Invoke(null, new object?[] { false, startPts, startPts })!);
         // First segment (StartPts == 0) requires no offset.
         Assert.Equal(TimeSpan.Zero, (TimeSpan)resolveOffset.Invoke(null, new object?[] { false, TimeSpan.Zero, TimeSpan.Zero })!);
+    }
+
+    [Fact]
+    public void FlashbackExporter_ResolveSegmentBoundaryTimestampRepairUs_RepairsRotatedFmp4PacketOneJump()
+    {
+        var exporterType = RequireType("Sussudio.Services.Flashback.FlashbackExporter");
+        var resolveRepair = exporterType.GetMethod("ResolveSegmentBoundaryTimestampRepairUs", AnyStatic)!;
+
+        // Rotated segment (outputPtsOffsetUs=733ms) where packet 1 lands +366.667ms after packet 0 at 120fps (8.333ms/frame).
+        var repairUs = (long)resolveRepair.Invoke(null, new object?[] { 733_000L + 366_667L, 733_000L, 8_333L, 1, 0L })!;
+        Assert.Equal(358_334L, repairUs);
+
+        // Segment 0 (outputPtsOffsetUs == 0) must never be repaired so EndPts trimming remains intact.
+        Assert.Equal(0L, (long)resolveRepair.Invoke(null, new object?[] { 366_667L, 0L, 8_333L, 1, 0L })!);
+
+        // Packet 0 of any segment is not repaired.
+        Assert.Equal(0L, (long)resolveRepair.Invoke(null, new object?[] { 733_000L, 733_000L, 8_333L, 0, 0L })!);
+    }
+
+    [Fact]
+    public void FlashbackDecoder_TryResolveReasonableFrameRate_RejectsMpegTsClockBase()
+    {
+        var decoderType = RequireType("Sussudio.Services.Flashback.FlashbackDecoder");
+        var tryResolve = decoderType.GetMethod("TryResolveReasonableFrameRate", AnyStatic)!;
+        var rationalType = tryResolve.GetParameters()[0].ParameterType;
+
+        object MakeRational(int num, int den)
+        {
+            var r = Activator.CreateInstance(rationalType)!;
+            rationalType.GetField("num")!.SetValue(r, num);
+            rationalType.GetField("den")!.SetValue(r, den);
+            return r;
+        }
+
+        // MPEG-TS 90 kHz clock base (90000/1) must be rejected so hinted frame rate is used.
+        var bogusArgs = new object?[] { MakeRational(90_000, 1), 0.0 };
+        Assert.False((bool)tryResolve.Invoke(null, bogusArgs)!);
+
+        // Zero / invalid rationals are rejected.
+        var zeroArgs = new object?[] { MakeRational(0, 0), 0.0 };
+        Assert.False((bool)tryResolve.Invoke(null, zeroArgs)!);
+
+        // Valid 120 fps and 119.88 fps rationals are accepted.
+        var fps120Args = new object?[] { MakeRational(120, 1), 0.0 };
+        Assert.True((bool)tryResolve.Invoke(null, fps120Args)!);
+        Assert.Equal(120.0, (double)fps120Args[1]!, 6);
+
+        var fps11988Args = new object?[] { MakeRational(120_000, 1001), 0.0 };
+        Assert.True((bool)tryResolve.Invoke(null, fps11988Args)!);
+        Assert.InRange((double)fps11988Args[1]!, 119.87, 119.89);
+    }
+
+    [Fact]
+    public void LibAvEncoder_ApplyAudioClockLock_RespectsWarmupPendingQueueAndSkipCap()
+    {
+        var encoderType = RequireType("Sussudio.Services.Recording.LibAvEncoder");
+        var optionsType = RequireType("Sussudio.Services.Recording.LibAvEncoderOptions");
+        var audioStateType = encoderType.GetNestedType("AudioStreamState", BindingFlags.NonPublic)!;
+        var rationalType = encoderType.GetField("_cachedVideoTimeBase", AnyInstance)!.FieldType;
+
+        object MakeRational(int num, int den)
+        {
+            var r = Activator.CreateInstance(rationalType)!;
+            rationalType.GetField("num")!.SetValue(r, num);
+            rationalType.GetField("den")!.SetValue(r, den);
+            return r;
+        }
+
+        var pendingFrames = 40;
+        var encoder = Activator.CreateInstance(encoderType)!;
+        var options = Activator.CreateInstance(optionsType)!;
+        optionsType.GetProperty("AudioEnabled")!.SetValue(options, true);
+        optionsType.GetProperty("LockVideoPtsToAudioClock")!.SetValue(options, true);
+        optionsType.GetProperty("PendingVideoFrameCount")!.SetValue(options, (Func<int>)(() => pendingFrames));
+        encoderType.GetField("_options", AnyInstance)!.SetValue(encoder, options);
+        encoderType.GetField("_cachedVideoTimeBase", AnyInstance)!.SetValue(encoder, MakeRational(1, 120));
+        encoderType.GetField("_lastAudioInputTimestamp", AnyInstance)!.SetValue(encoder, Stopwatch.GetTimestamp());
+
+        var audioState = Activator.CreateInstance(audioStateType)!;
+        audioStateType.GetField("CachedTimeBase")!.SetValue(audioState, MakeRational(1, 48_000));
+        var audioField = encoderType.GetField("_audio", AnyInstance)!;
+        var setInitialPts = encoderType.GetMethod("SetInitialPts", AnyInstance)!;
+        var allocateVideoPts = encoderType.GetMethod("AllocateVideoPts", AnyInstance)!;
+
+        // 1. Continuation start (large PTS after SetInitialPts) must still wait out the 2s (240-frame) warmup.
+        setInitialPts.Invoke(encoder, new object[] { 5_000L, (5_000L + 100L) * 400L }); // audio leads by 100 frames
+        audioState = audioField.GetValue(encoder)!;
+        audioStateType.GetField("CachedTimeBase")!.SetValue(audioState, MakeRational(1, 48_000));
+        audioField.SetValue(encoder, audioState);
+        pendingFrames = 0;
+
+        for (var i = 0; i < 240; i++)
+        {
+            allocateVideoPts.Invoke(encoder, null);
+        }
+
+        Assert.Equal(0L, (long)encoderType.GetProperty("VideoPtsSkippedByAudioLock", AnyInstance)!.GetValue(encoder)!);
+
+        // 2. After warmup, a 40-frame audio lead fully accounted for by 40 pending queued video frames must NOT skip.
+        pendingFrames = 40;
+        var currentVideoPts = (long)encoderType.GetProperty("NextVideoPts", AnyInstance)!.GetValue(encoder)!;
+        audioState = audioField.GetValue(encoder)!;
+        audioStateType.GetField("NextPts")!.SetValue(audioState, (currentVideoPts + 40L) * 400L);
+        audioField.SetValue(encoder, audioState);
+        encoderType.GetField("_lastAudioInputTimestamp", AnyInstance)!.SetValue(encoder, Stopwatch.GetTimestamp());
+
+        for (var i = 0; i < 240; i++)
+        {
+            // Keep audio advancing 1:1 with video while 40 frames remain queued.
+            audioState = audioField.GetValue(encoder)!;
+            var curAudio = (long)audioStateType.GetField("NextPts")!.GetValue(audioState)!;
+            audioStateType.GetField("NextPts")!.SetValue(audioState, curAudio + 400L);
+            audioField.SetValue(encoder, audioState);
+            allocateVideoPts.Invoke(encoder, null);
+        }
+
+        Assert.Equal(0L, (long)encoderType.GetProperty("VideoPtsSkippedByAudioLock", AnyInstance)!.GetValue(encoder)!);
+
+        // 3. With 0 pending frames and a genuine 100-frame (833ms) audio lead, skip is capped at 30 frames (250ms at 120fps).
+        pendingFrames = 0;
+        currentVideoPts = (long)encoderType.GetProperty("NextVideoPts", AnyInstance)!.GetValue(encoder)!;
+        audioState = audioField.GetValue(encoder)!;
+        audioStateType.GetField("NextPts")!.SetValue(audioState, (currentVideoPts + 100L) * 400L);
+        audioField.SetValue(encoder, audioState);
+        encoderType.GetField("_lastAudioInputTimestamp", AnyInstance)!.SetValue(encoder, Stopwatch.GetTimestamp());
+
+        for (var i = 0; i < 240; i++)
+        {
+            audioState = audioField.GetValue(encoder)!;
+            var curAudio = (long)audioStateType.GetField("NextPts")!.GetValue(audioState)!;
+            audioStateType.GetField("NextPts")!.SetValue(audioState, curAudio + 400L);
+            audioField.SetValue(encoder, audioState);
+            allocateVideoPts.Invoke(encoder, null);
+        }
+
+        Assert.Equal(30L, (long)encoderType.GetProperty("VideoPtsSkippedByAudioLock", AnyInstance)!.GetValue(encoder)!);
+    }
+
+    [Fact]
+    public async Task UnifiedVideoCapture_BorrowedD3DManager_IsNotDisposedOnDisposeAsync()
+    {
+        var captureType = RequireType("Sussudio.Services.Capture.UnifiedVideoCapture");
+        var managerType = RequireType("Sussudio.Services.Gpu.SharedD3DDeviceManager");
+
+        // Default ownership for reflection-constructed instances must stay true.
+        var defaultCapture = Activator.CreateInstance(captureType, nonPublic: true)!;
+        Assert.True((bool)captureType.GetField("_ownsD3DManager", AnyInstance)!.GetValue(defaultCapture)!);
+        await ((IAsyncDisposable)defaultCapture).DisposeAsync();
+
+        // Borrowed SharedD3DDeviceManager (_ownsD3DManager = false) must stay undisposed after DisposeAsync.
+        var borrowedCapture = Activator.CreateInstance(captureType, nonPublic: true)!;
+        var stubManager = RuntimeHelpers.GetUninitializedObject(managerType);
+        managerType.GetField("_sync", AnyInstance)!.SetValue(stubManager, new object());
+        captureType.GetField("_d3dManager", AnyInstance)!.SetValue(borrowedCapture, stubManager);
+        captureType.GetField("_ownsD3DManager", AnyInstance)!.SetValue(borrowedCapture, false);
+
+        await ((IAsyncDisposable)borrowedCapture).DisposeAsync();
+
+        Assert.Null(captureType.GetField("_d3dManager", AnyInstance)!.GetValue(borrowedCapture));
+        Assert.Equal(0, (int)managerType.GetField("_disposed", AnyInstance)!.GetValue(stubManager)!);
     }
 
     private Type RequireType(string fullName)

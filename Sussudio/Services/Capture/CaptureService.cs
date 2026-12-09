@@ -100,6 +100,8 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
     private readonly int _previewFlashbackFaultFailures = EnvironmentHelpers.GetIntFromEnv("SUSSUDIO_CAPTURE_FAULT_PREVIEW_FLASHBACK_FAILURES", 0, 0, 100);
     private int _previewFlashbackFaultCount;
     private readonly object _disposalLock = new();
+    private readonly object _sharedD3DManagerLock = new();
+    private SharedD3DDeviceManager? _sharedD3DManager;
     private Task? _disposalTask;
     private bool _isInitialized;
     // Writes are serialized by _sessionTransitionLock; unsynchronized reads from
@@ -488,9 +490,102 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
             ReleaseSemaphoreBestEffort(_sessionTransitionLock, "dispose_cleanup");
         }
 
+        DisposeOrDeferSharedD3DManager();
         Volatile.Write(ref _isDisposed, 1);
         DisposeCoordinationLocksBestEffort();
         EnterDisposedState();
+    }
+
+    // Reuses one hardware D3D11 device + IMFDXGIDeviceManager across preview reinits
+    // and recording sessions so mode switches do not allocate and abandon a fresh
+    // driver context (~350-550 MB + ~16 threads) on every format transition.
+    private SharedD3DDeviceManager GetOrCreateSharedD3DManager()
+    {
+        lock (_sharedD3DManagerLock)
+        {
+            if (_sharedD3DManager != null)
+            {
+                if (!_sharedD3DManager.IsDeviceRemoved)
+                {
+                    return _sharedD3DManager;
+                }
+
+                // A removed device cannot be reset while MF readers may still hold handles;
+                // drop the dead wrapper and allocate a fresh device for the next session.
+                Logger.Log("SHARED_D3D_DEVICE_REPLACE reason=device_removed");
+                _sharedD3DManager = null;
+            }
+
+            _sharedD3DManager = new SharedD3DDeviceManager();
+            return _sharedD3DManager;
+        }
+    }
+
+    internal void AbandonSharedD3DManager(string reason)
+    {
+        SharedD3DDeviceManager? abandoned;
+        lock (_sharedD3DManagerLock)
+        {
+            abandoned = _sharedD3DManager;
+            _sharedD3DManager = null;
+        }
+
+        if (abandoned != null)
+        {
+            // Deliberately do not dispose: a wedged native thread on this multithread-protected
+            // device could hold the device lock and stall or crash concurrent disposal.
+            Logger.Log($"SHARED_D3D_DEVICE_ABANDONED reason='{reason}'");
+        }
+    }
+
+    private void DisposeOrDeferSharedD3DManager()
+    {
+        SharedD3DDeviceManager? manager;
+        lock (_sharedD3DManagerLock)
+        {
+            manager = _sharedD3DManager;
+            _sharedD3DManager = null;
+        }
+
+        if (manager == null)
+        {
+            return;
+        }
+
+        var pendingCapture = _videoPipeline.PendingDeferredCaptureCleanupTask;
+        var pendingLibAv = _recordingBackend.PendingLibAvDrainTask;
+        if (pendingCapture is { IsCompleted: false } || pendingLibAv is { IsCompleted: false })
+        {
+            var waits = new List<Task>(2);
+            if (pendingCapture is { IsCompleted: false }) waits.Add(pendingCapture);
+            if (pendingLibAv is { IsCompleted: false }) waits.Add(pendingLibAv);
+            _ = Task.WhenAll(waits).ContinueWith(
+                static (_, state) =>
+                {
+                    try
+                    {
+                        ((SharedD3DDeviceManager)state!).Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"SHARED_D3D_DEVICE_DEFERRED_DISPOSE_WARN type={ex.GetType().Name} msg='{ex.Message}'");
+                    }
+                },
+                manager,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return;
+        }
+
+        try
+        {
+            manager.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"SHARED_D3D_DEVICE_DISPOSE_WARN type={ex.GetType().Name} msg='{ex.Message}'");
+        }
     }
 
     public void Dispose()

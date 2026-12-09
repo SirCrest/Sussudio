@@ -481,7 +481,8 @@ public partial class CaptureService
                     Mode: useMjpegHighFrameRateMode
                         ? SourceNegotiationMode.HighFrameRateMjpegRequested
                         : SourceNegotiationMode.Standard),
-                mjpegDecoderCount: settings.MjpegDecoderCount).ConfigureAwait(false);
+                mjpegDecoderCount: settings.MjpegDecoderCount,
+                sharedD3DManager: GetOrCreateSharedD3DManager()).ConfigureAwait(false);
             rollback.OwnedUnifiedVideoCapture.SetPreviewSink(_isVideoPreviewActive ? _videoPipeline.PreviewFrameSink : null);
             TryApplySharedPreviewDevice(rollback.OwnedUnifiedVideoCapture, _isVideoPreviewActive ? _videoPipeline.PreviewFrameSink : null);
             unifiedVideoCapture = rollback.OwnedUnifiedVideoCapture;

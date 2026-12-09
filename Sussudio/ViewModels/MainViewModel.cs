@@ -529,6 +529,16 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
         _captureService.SetPreviewFrameSink(sink);
     }
 
+    internal void ApplySharedPreviewDevice(IPreviewFrameSink? sink)
+    {
+        _captureService.ApplySharedPreviewDevice(sink);
+    }
+
+    internal void AbandonSharedPreviewDevice(string reason)
+    {
+        _captureService.AbandonSharedD3DManager(reason);
+    }
+
     internal void CancelPendingPreviewRestart()
         => _previewLifecycleController.CancelPendingPreviewRestart();
 

@@ -290,7 +290,8 @@ public partial class CaptureService
                     Mode: useMjpegHighFrameRateMode
                         ? SourceNegotiationMode.HighFrameRateMjpegRequested
                         : SourceNegotiationMode.Standard),
-                mjpegDecoderCount: settings.MjpegDecoderCount).ConfigureAwait(false);
+                mjpegDecoderCount: settings.MjpegDecoderCount,
+                sharedD3DManager: GetOrCreateSharedD3DManager()).ConfigureAwait(false);
             Logger.LogFatalBreadcrumb($"PREVIEW_START phase=init_done");
             unifiedVideoCapture.SetPreviewSink(_videoPipeline.PreviewFrameSink);
             TryApplySharedPreviewDevice(unifiedVideoCapture, _videoPipeline.PreviewFrameSink);
@@ -521,6 +522,32 @@ public partial class CaptureService
         unifiedVideoCapture.FatalErrorOccurred -= OnUnifiedVideoCaptureFatalError;
     }
 
+    internal void ApplySharedPreviewDevice(IPreviewFrameSink? sink)
+    {
+        if (sink is not D3D11PreviewRenderer renderer)
+        {
+            return;
+        }
+
+        var unifiedVideoCapture = _videoPipeline.Capture;
+        if (unifiedVideoCapture != null)
+        {
+            TryApplySharedPreviewDevice(unifiedVideoCapture, renderer);
+            return;
+        }
+
+        SharedD3DDeviceManager? manager;
+        lock (_sharedD3DManagerLock)
+        {
+            manager = _sharedD3DManager;
+        }
+
+        if (manager != null)
+        {
+            TryApplySharedPreviewDeviceManager(manager, renderer);
+        }
+    }
+
     private void TryApplySharedPreviewDevice(UnifiedVideoCapture? capture, IPreviewFrameSink? sink)
     {
         if (capture == null || sink is not D3D11PreviewRenderer renderer)
@@ -535,6 +562,11 @@ public partial class CaptureService
             return;
         }
 
+        TryApplySharedPreviewDeviceManager(d3dManager, renderer);
+    }
+
+    private static void TryApplySharedPreviewDeviceManager(SharedD3DDeviceManager d3dManager, D3D11PreviewRenderer renderer)
+    {
         if (!d3dManager.TryCreateDeviceReference(out var sharedDevice, out var reason))
         {
             Logger.Log($"UNIFIED_VIDEO_SHARED_DEVICE_APPLY_SKIP reason={reason}");

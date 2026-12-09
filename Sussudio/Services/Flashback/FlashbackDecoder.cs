@@ -894,9 +894,7 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
         _isHdr = false;
         _frameRate = 0;
         _metadataFrameRate = 0;
-        _ptsCalibrationCount = 0;
-        _firstCalibrationPtsTicks = 0;
-        _lastCalibrationPtsTicks = 0;
+        ResetPtsCalibration();
         _currentPosition = TimeSpan.Zero;
         _currentFilePath = null;
         _ptsOffset = TimeSpan.Zero;
@@ -1230,10 +1228,15 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
 
         ReleaseStashedVideoPackets();
         ClearPendingVideoFrame("seek_pending");
+        ResetPtsCalibration();
+        _suppressRecoverableSeekLogsForNextVideoFrame = true;
+    }
+
+    private void ResetPtsCalibration()
+    {
         _ptsCalibrationCount = 0;
         _firstCalibrationPtsTicks = 0;
         _lastCalibrationPtsTicks = 0;
-        _suppressRecoverableSeekLogsForNextVideoFrame = true;
     }
 
     private void ClearPendingVideoFrame(string operation)
@@ -1249,6 +1252,10 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
     private void StashPendingVideoFrame(DecodedVideoFrame frame)
     {
         ClearPendingVideoFrame("pending_replaced");
+        // Seek paths (SeekToKeyframe / SeekTo) convert one or more non-contiguous frames
+        // before stashing the landed frame; reset PTS calibration here so the intra-GOP
+        // jump never contaminates the consecutive playback calibration window.
+        ResetPtsCalibration();
         _pendingVideoFrame = frame;
         _hasPendingVideoFrame = true;
         _currentPosition = frame.Pts;
@@ -2198,17 +2205,18 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
                  (_decodedPixelFormat == AVPixelFormat.AV_PIX_FMT_YUV420P10LE ||
                   _decodedPixelFormat == AVPixelFormat.AV_PIX_FMT_P010LE);
 
-        if (videoStream->avg_frame_rate.den > 0 && videoStream->avg_frame_rate.num > 0)
+        if (TryResolveReasonableFrameRate(videoStream->avg_frame_rate, out var avgFps))
         {
-            _frameRate = (double)videoStream->avg_frame_rate.num / videoStream->avg_frame_rate.den;
+            _frameRate = avgFps;
         }
-        else if (videoStream->r_frame_rate.den > 0 && videoStream->r_frame_rate.num > 0)
+        else if (TryResolveReasonableFrameRate(videoStream->r_frame_rate, out var realFps))
         {
-            _frameRate = (double)videoStream->r_frame_rate.num / videoStream->r_frame_rate.den;
+            _frameRate = realFps;
         }
-        else if (_openHints is { FrameRate: > 1.0 } hintedRate)
+        else if (_openHints is { FrameRate: > 1.0 and <= 1000.0 } hintedRate)
         {
-            // A header-only (hinted) probe does not sample frame timing; the writer's rate is authoritative.
+            // A header-only (hinted) probe can leave MPEG-TS r_frame_rate at the 90 kHz
+            // clock base (90000/1); fall through to the writer's authoritative rate.
             _frameRate = hintedRate.FrameRate;
         }
         else
@@ -2224,9 +2232,7 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
                    $"computed_fps={_frameRate:F4}");
 
         _metadataFrameRate = _frameRate;
-        _ptsCalibrationCount = 0;
-        _firstCalibrationPtsTicks = 0;
-        _lastCalibrationPtsTicks = 0;
+        ResetPtsCalibration();
 
         if (TryInitializeD3D11VADecoder(codecPar))
         {
@@ -2372,6 +2378,22 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
         return ResolveSegmentPtsOffset(IsMpegTsPath(filePath), segmentStartPts, streamStartPts);
     }
 
+    internal static bool TryResolveReasonableFrameRate(AVRational rate, out double fps)
+    {
+        if (rate.den > 0 && rate.num > 0)
+        {
+            var candidate = (double)rate.num / rate.den;
+            if (double.IsFinite(candidate) && candidate > 1.0 && candidate <= 1000.0)
+            {
+                fps = candidate;
+                return true;
+            }
+        }
+
+        fps = 0;
+        return false;
+    }
+
     internal static TimeSpan ResolveSegmentPtsOffset(
         bool isMpegTs,
         TimeSpan? segmentStartPts,
@@ -2425,6 +2447,13 @@ internal sealed unsafe class FlashbackDecoder : IDisposable
                     {
                         Logger.Log($"FLASHBACK_DECODER_FPS_OVERRIDE metadata={_metadataFrameRate:F2} measured={measuredFps:F2}");
                         _frameRate = measuredFps;
+                    }
+                    else if (_metadataFrameRate > 0 &&
+                             Math.Abs(_frameRate - _metadataFrameRate) > 0.5 &&
+                             Math.Abs(measuredFps - _metadataFrameRate) <= _metadataFrameRate * 0.10)
+                    {
+                        Logger.Log($"FLASHBACK_DECODER_FPS_RESTORE metadata={_metadataFrameRate:F2} measured={measuredFps:F2} prev={_frameRate:F2}");
+                        _frameRate = _metadataFrameRate;
                     }
                 }
             }

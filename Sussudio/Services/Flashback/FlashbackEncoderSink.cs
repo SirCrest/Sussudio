@@ -221,7 +221,11 @@ internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEn
             _tsFilePath = tsPath;
             _recordingOutputPath = string.Empty;
 
-            _encoder.Initialize(CreateOptions(sessionContext, tsPath));
+            var encoderOptions = CreateOptions(sessionContext, tsPath) with
+            {
+                PendingVideoFrameCount = () => Volatile.Read(ref _videoQueueDepth) + Volatile.Read(ref _gpuQueueDepth)
+            };
+            _encoder.Initialize(encoderOptions);
             InitializeStartupQueues(sessionContext);
 
             _cts = new CancellationTokenSource();

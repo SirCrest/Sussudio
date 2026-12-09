@@ -41,6 +41,7 @@ internal sealed unsafe partial class LibAvEncoder : IDisposable
     private AVBSFContext* _bsfCtx;
     private LibAvEncoderOptions? _options;
     private long _nextVideoPts;
+    private long _sessionEncodedVideoFrames;
     // Audio-clock lock state (LibAvEncoderOptions.LockVideoPtsToAudioClock); see
     // LibAvEncoder.Audio.cs AllocateVideoPts.
     private long _lastAudioInputTimestamp;
@@ -604,6 +605,7 @@ internal sealed unsafe partial class LibAvEncoder : IDisposable
             }
 
             _nextVideoPts = 0;
+            _sessionEncodedVideoFrames = 0;
             _audio.NextPts = 0;
             _mic.NextPts = 0;
             _encodedFrameCount = 0;
@@ -1355,6 +1357,7 @@ internal sealed unsafe partial class LibAvEncoder : IDisposable
         _mic.AccumulatorBytes = 0;
         _mic.BufferedSamples = 0;
         _nextVideoPts = 0;
+        _sessionEncodedVideoFrames = 0;
         _audio.NextPts = 0;
         _mic.NextPts = 0;
         _lastAudioInputTimestamp = 0;
@@ -1434,6 +1437,14 @@ internal sealed record LibAvEncoderOptions
     /// this on; recordings keep their existing timestamps.
     /// </summary>
     public bool LockVideoPtsToAudioClock { get; init; }
+
+    /// <summary>
+    /// Optional live count of video frames accepted by the owning sink and still queued ahead
+    /// of this encoder. Added to the encoded video position when evaluating
+    /// <see cref="LockVideoPtsToAudioClock"/> so transient encoder backlogs do not trigger
+    /// false video PTS skips.
+    /// </summary>
+    public Func<int>? PendingVideoFrameCount { get; init; }
 }
 
 internal readonly record struct RotateOutputResult(string PreviousPath, long PreviousEncodedFrames, long PreviousTotalBytes);
