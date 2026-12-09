@@ -396,10 +396,17 @@ internal sealed class PreviewStartupSessionController
         LogPlaybackSnapshot("watchdog-tick");
     }
 
-    private async void WatchdogTimer_Tick(object? sender, object e)
+    private void WatchdogTimer_Tick(object? sender, object e)
     {
         StopWatchdog();
-        await HandleTimeoutAsync().ConfigureAwait(true);
+        try
+        {
+            HandleTimeoutAsync().GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogException(ex);
+        }
     }
 
     private Task HandleTimeoutAsync()

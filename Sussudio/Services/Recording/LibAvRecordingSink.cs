@@ -827,14 +827,18 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
                     verificationCompleted: true);
             }
 
-            var hdrValidationTask = HdrValidationRunner.RunAsync(
-                context,
-                outputPath,
-                CancellationToken.None);
-            var hdrValidationCompleted = await Task.WhenAny(
-                hdrValidationTask,
-                Task.Delay((int)Math.Min(int.MaxValue, remainingValidationMs))).ConfigureAwait(false);
-            if (!ReferenceEquals(hdrValidationCompleted, hdrValidationTask))
+            using var hdrValidationCts = new CancellationTokenSource(
+                TimeSpan.FromMilliseconds(Math.Min(int.MaxValue, remainingValidationMs)));
+            bool validationSucceeded;
+            string validationDetail;
+            try
+            {
+                (validationSucceeded, validationDetail) = await HdrValidationRunner.RunAsync(
+                    context,
+                    outputPath,
+                    hdrValidationCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (hdrValidationCts.IsCancellationRequested)
             {
                 return CreateFinalizationFailure(
                     context,
@@ -843,8 +847,6 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
                     RecordingFailureCodes.FinalizationTimeout,
                     verificationCompleted: true);
             }
-
-            var (validationSucceeded, validationDetail) = await hdrValidationTask.ConfigureAwait(false);
 
             if (!validationSucceeded)
             {

@@ -566,8 +566,18 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
 
     private async void MainWindow_Closed(object sender, WindowEventArgs args)
     {
-        await _windowShutdownCleanupController.RunAsync();
-        WasapiWorkerQuarantine.EmergencyCloseRequested -= WasapiWorkerQuarantine_EmergencyCloseRequested;
+        try
+        {
+            await _windowShutdownCleanupController.RunAsync();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogException(ex);
+        }
+        finally
+        {
+            WasapiWorkerQuarantine.EmergencyCloseRequested -= WasapiWorkerQuarantine_EmergencyCloseRequested;
+        }
     }
 
     private void WasapiWorkerQuarantine_EmergencyCloseRequested(
@@ -658,6 +668,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         StopLiveSignalInfoTimers();
         StopFullScreenAutoHideTimer();
         StopFlashbackStatusPolling();
+        _splashLoadingPhraseController?.Stop();
+        _flashbackScrubInteractionController?.ClearForLockout();
     }
 
     private void StopStatsOverlayForShutdown()
@@ -1270,7 +1282,16 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private async void MainWindow_Closing(
         AppWindow sender,
         AppWindowClosingEventArgs args)
-        => await _windowAppClosingController.HandleClosingAsync(args);
+    {
+        try
+        {
+            await _windowAppClosingController.HandleClosingAsync(args);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogException(ex);
+        }
+    }
 
     private Task InvokeOnUiThreadAsync(Action action, CancellationToken cancellationToken = default)
         => WindowUiDispatchController.InvokeAsync(action, cancellationToken);
@@ -1557,7 +1578,9 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         var appWindow = AppWindow;
         var minimized = appWindow.Presenter is OverlappedPresenter presenter &&
             presenter.State == OverlappedPresenterState.Minimized;
-        _statsOverlayCompositionController.SetWindowVisible(appWindow.IsVisible && !minimized && !_isWindowClosing);
+        var visible = appWindow.IsVisible && !minimized && !_isWindowClosing;
+        _statsOverlayCompositionController.SetWindowVisible(visible);
+        _audioMeterController.SetWindowVisible(visible);
     }
 
     private StatsOverlayDockTargetsContext CreateStatsOverlayDockTargetsContext()

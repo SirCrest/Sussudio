@@ -158,7 +158,10 @@ internal sealed class AudioControlBindingController
     {
         _context.AnalogAudioGainSlider.ValueChanged += (s, e) =>
         {
-            _context.ViewModel.AnalogAudioGainPercent = e.NewValue;
+            if (Math.Abs(_context.ViewModel.AnalogAudioGainPercent - e.NewValue) > 0.01)
+            {
+                _context.ViewModel.AnalogAudioGainPercent = e.NewValue;
+            }
             _context.AnalogAudioGainValueTextBlock.Text = $"{(int)Math.Round(e.NewValue)}%";
         };
         _context.AudioMeterTrack.SizeChanged += (s, e) => _context.AnimateAudioMeterTick();
@@ -210,6 +213,9 @@ internal sealed class AudioMeterController
     private LinearGradientBrush? _audioMeterColorBrush;
     private DispatcherQueueTimer? _audioMeterAnimationTimer;
     private Storyboard? _audioMeterMonitoringStoryboard;
+    private Storyboard? _audioMeterDisabledStoryboard;
+    private int _audioMeterDisabledAnimationGeneration;
+    private bool _windowVisible = true;
 
     public AudioMeterController(AudioMeterControllerContext context)
     {
@@ -363,9 +369,33 @@ internal sealed class AudioMeterController
         _audioMeterTargetLevel = Math.Clamp(targetLevel, 0.0, 1.0);
     }
 
+    public void SetWindowVisible(bool visible)
+    {
+        if (_windowVisible == visible)
+        {
+            return;
+        }
+
+        _windowVisible = visible;
+        if (!visible)
+        {
+            _audioMeterAnimationTimer?.Stop();
+            return;
+        }
+
+        if (_context.ViewModel.AudioMeterTarget > 0 ||
+            _context.ViewModel.MicrophoneMeterTarget > 0 ||
+            _audioMeterDisplayLevel > 0 ||
+            _audioPeakHoldLevel > 0 ||
+            _micMeterDisplayLevel > 0)
+        {
+            EnsureTimerRunning();
+        }
+    }
+
     public void EnsureTimerRunning()
     {
-        if (_audioMeterAnimationTimer is { IsRunning: false })
+        if (_windowVisible && _audioMeterAnimationTimer is { IsRunning: false })
         {
             _audioMeterAnimationTimer.Start();
         }
@@ -406,6 +436,9 @@ internal sealed class AudioMeterController
     {
         _audioMeterMonitoringStoryboard?.Stop();
         _audioMeterMonitoringStoryboard = null;
+        _audioMeterDisabledStoryboard?.Stop();
+        _audioMeterDisabledStoryboard = null;
+        var generation = ++_audioMeterDisabledAnimationGeneration;
         var targetOpacity = isDisabled ? 0.0 : 1.0;
         var duration = TimeSpan.FromMilliseconds(300);
         var easing = new CubicEase { EasingMode = isDisabled ? EasingMode.EaseIn : EasingMode.EaseOut };
@@ -433,13 +466,20 @@ internal sealed class AudioMeterController
             storyboard.Children.Add(anim);
         }
 
-        if (!isDisabled)
+        _audioMeterDisabledStoryboard = storyboard;
+        storyboard.Completed += (_, _) =>
         {
-            storyboard.Completed += (_, _) =>
+            if (generation != _audioMeterDisabledAnimationGeneration)
+            {
+                return;
+            }
+
+            _audioMeterDisabledStoryboard = null;
+            if (!isDisabled)
             {
                 SetMonitoringState(_context.ViewModel.IsAudioPreviewActive);
-            };
-        }
+            }
+        };
 
         storyboard.Begin();
     }

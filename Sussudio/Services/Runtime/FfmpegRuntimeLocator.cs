@@ -97,7 +97,11 @@ internal static class FfmpegRuntimeLocator
     {
         lock (EncoderProbeLock)
         {
-            _encoderProbeTask ??= Task.Run(ReadNativeEncoderSupport);
+            if (_encoderProbeTask == null || _encoderProbeTask.IsFaulted || _encoderProbeTask.IsCanceled)
+            {
+                _encoderProbeTask = Task.Run(ReadNativeEncoderSupport);
+            }
+
             return _encoderProbeTask;
         }
     }
@@ -106,7 +110,11 @@ internal static class FfmpegRuntimeLocator
     {
         lock (SplitEncodeSupportLock)
         {
-            _splitEncodeSupportTask ??= ProbeSplitEncodeSupportAsync();
+            if (_splitEncodeSupportTask == null || _splitEncodeSupportTask.IsFaulted || _splitEncodeSupportTask.IsCanceled)
+            {
+                _splitEncodeSupportTask = ProbeSplitEncodeSupportAsync();
+            }
+
             return _splitEncodeSupportTask;
         }
     }
@@ -237,17 +245,19 @@ internal static class FfmpegRuntimeLocator
             var psi = new ProcessStartInfo
             {
                 FileName = "where",
-                Arguments = toolFileName,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 CreateNoWindow = true
             };
+            psi.ArgumentList.Add(toolFileName);
             using var proc = Process.Start(psi);
             if (proc == null)
             {
                 return false;
             }
 
+            // Drain stdout concurrently so a large PATH listing cannot fill the pipe buffer before exit.
+            var outputTask = proc.StandardOutput.ReadToEndAsync();
             if (!proc.WaitForExit(5000))
             {
                 Logger.Log($"FFMPEG_PATH_PROBE_TIMEOUT tool='{toolFileName}' timeoutMs=5000 pid={proc.Id}");
@@ -270,7 +280,7 @@ internal static class FfmpegRuntimeLocator
                 return false;
             }
 
-            var output = proc.StandardOutput.ReadToEnd();
+            var output = outputTask.GetAwaiter().GetResult();
             if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(output))
             {
                 return false;
