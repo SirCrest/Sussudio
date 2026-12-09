@@ -54,6 +54,20 @@ internal static class PreviewScreenshotCapture
         string rendererMode,
         Format backBufferFormat = Format.B8G8R8A8_UNorm)
     {
+        var rowBytes = checked(width * 4);
+        var frameBuffer = CopyMappedFrameToBuffer(mapped, height, rowBytes);
+        return CaptureFrameBufferToBmp(frameBuffer, rowBytes, width, height, outputPath, rendererMode, backBufferFormat);
+    }
+
+    internal static PreviewFrameCaptureResult CaptureFrameBufferToBmp(
+        byte[] sourceBuffer,
+        int sourceRowBytes,
+        int width,
+        int height,
+        string outputPath,
+        string rendererMode,
+        Format backBufferFormat = Format.B8G8R8A8_UNorm)
+    {
         const int bitmapFileHeaderSize = 14;
         const int bitmapInfoHeaderSize = 40;
         const int bitmapColorMaskSize = 12;
@@ -80,8 +94,7 @@ internal static class PreviewScreenshotCapture
 
             for (var y = 0; y < height; y++)
             {
-                var sourceRow = IntPtr.Add(mapped.DataPointer, checked(y * (int)mapped.RowPitch));
-                Marshal.Copy(sourceRow, rowBuffer, 0, rowBytes);
+                Buffer.BlockCopy(sourceBuffer, checked(y * sourceRowBytes), rowBuffer, 0, rowBytes);
 
                 if (backBufferFormat == Format.R10G10B10A2_UNorm)
                 {

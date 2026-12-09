@@ -293,12 +293,14 @@ internal sealed class MjpegPreviewJitterBuffer : IDisposable
     private void RunEmitLoop()
     {
         var primed = false;
+        var waitingForSequence = false;
         var nextDueTick = 0L;
 
         while (Volatile.Read(ref _disposed) == 0)
         {
             if (!primed)
             {
+                waitingForSequence = false;
                 var targetDepth = Volatile.Read(ref _targetDepth);
                 if (GetDepth() < targetDepth)
                 {
@@ -320,20 +322,23 @@ internal sealed class MjpegPreviewJitterBuffer : IDisposable
             var now = Stopwatch.GetTimestamp();
             var clockSink = _displayClockPacingEnabled ? _getPreviewSink() : null;
             nextDueTick = AlignDueTickToDisplayClock(clockSink, nextDueTick, now);
-            var remainingTicks = nextDueTick - now;
-            if (remainingTicks > 0)
+            if (nextDueTick > now)
             {
-                WaitForTicks(remainingTicks);
+                WaitUntilTick(nextDueTick);
                 continue;
             }
 
             var scheduleLateTicks = Math.Max(0, now - nextDueTick);
-            RecordScheduleLate(scheduleLateTicks);
+            if (!waitingForSequence)
+            {
+                RecordScheduleLate(scheduleLateTicks);
+            }
             var sink = clockSink ?? _getPreviewSink();
             if (sink == null)
             {
                 ClearQueue();
                 primed = false;
+                waitingForSequence = false;
                 continue;
             }
 
@@ -341,6 +346,7 @@ internal sealed class MjpegPreviewJitterBuffer : IDisposable
             {
                 ResetForPreviewSuppression();
                 primed = false;
+                waitingForSequence = false;
                 continue;
             }
 
@@ -353,10 +359,12 @@ internal sealed class MjpegPreviewJitterBuffer : IDisposable
             {
                 if (dequeueMissReason == DequeueMissReason.WaitingForSequence)
                 {
+                    waitingForSequence = true;
                     _signal.WaitOne(1);
                     continue;
                 }
 
+                waitingForSequence = false;
                 if (dequeueMissReason == DequeueMissReason.EmptyQueue &&
                     TryRecordResumeReprimeMiss(now))
                 {
@@ -371,6 +379,7 @@ internal sealed class MjpegPreviewJitterBuffer : IDisposable
                 continue;
             }
 
+            waitingForSequence = false;
             using (frame)
             {
                 SubmitFrame(sink, frame);
@@ -401,7 +410,8 @@ internal sealed class MjpegPreviewJitterBuffer : IDisposable
         }
 
         _signal.Set();
-        if (!_thread.Join(TimeSpan.FromSeconds(2)))
+        var threadExited = _thread.Join(TimeSpan.FromSeconds(2));
+        if (!threadExited)
         {
             Logger.Log("MJPEG_PREVIEW_JITTER_STOP_TIMEOUT");
         }
@@ -421,7 +431,10 @@ internal sealed class MjpegPreviewJitterBuffer : IDisposable
             timeEndPeriod(1);
         }
 
-        _signal.Dispose();
+        if (threadExited)
+        {
+            _signal.Dispose();
+        }
         Logger.Log(
             $"MJPEG_PREVIEW_JITTER_DISPOSED queued={_totalQueued} submitted={_totalSubmitted} " +
             $"dropped={_totalDropped} underflows={_underflowCount} resumeReprimes={_resumeReprimeCount}");
@@ -773,62 +786,88 @@ internal sealed class MjpegPreviewJitterBuffer : IDisposable
 
     public Metrics GetMetrics()
     {
-        int depth;
-        double[] input;
-        double[] output;
-        double[] latency;
-        lock (_sync)
+        var inputScratch = ArrayPool<double>.Shared.Rent(_inputIntervalsMs.Length);
+        var outputScratch = ArrayPool<double>.Shared.Rent(_outputIntervalsMs.Length);
+        var latencyScratch = ArrayPool<double>.Shared.Rent(_queueLatencyMs.Length);
+        try
         {
-            depth = _frames.Count;
-            input = RingBufferHelpers.Copy(_inputIntervalsMs, _inputIntervalCount, _inputIntervalIndex);
-            output = RingBufferHelpers.Copy(_outputIntervalsMs, _outputIntervalCount, _outputIntervalIndex);
-            latency = RingBufferHelpers.Copy(_queueLatencyMs, _queueLatencyCount, _queueLatencyIndex);
-        }
+            int depth;
+            int inputCount;
+            int outputCount;
+            int latencyCount;
+            lock (_sync)
+            {
+                depth = _frames.Count;
+                inputCount = _inputIntervalCount;
+                if (inputCount > 0)
+                {
+                    RingBufferHelpers.CopyNewest(_inputIntervalsMs, inputCount, _inputIntervalIndex, inputScratch.AsSpan(0, inputCount));
+                }
 
-        var inputMetrics = ParallelMjpegDecodePipeline.ComputeTimingMetrics(input);
-        var outputMetrics = ParallelMjpegDecodePipeline.ComputeTimingMetrics(output);
-        var latencyMetrics = ParallelMjpegDecodePipeline.ComputeTimingMetrics(latency);
-        return new Metrics(
-            Enabled: true,
-            TargetDepth: Volatile.Read(ref _targetDepth),
-            MaxDepth: _maxDepth,
-            QueueDepth: depth,
-            TotalQueued: Interlocked.Read(ref _totalQueued),
-            TotalSubmitted: Interlocked.Read(ref _totalSubmitted),
-            TotalDropped: Interlocked.Read(ref _totalDropped),
-            UnderflowCount: Interlocked.Read(ref _underflowCount),
-            ResumeReprimeCount: Interlocked.Read(ref _resumeReprimeCount),
-            InputIntervalSampleCount: inputMetrics.SampleCount,
-            InputIntervalAvgMs: inputMetrics.AverageMs,
-            InputIntervalP95Ms: inputMetrics.P95Ms,
-            InputIntervalMaxMs: inputMetrics.MaxMs,
-            OutputIntervalSampleCount: outputMetrics.SampleCount,
-            OutputIntervalAvgMs: outputMetrics.AverageMs,
-            OutputIntervalP95Ms: outputMetrics.P95Ms,
-            OutputIntervalMaxMs: outputMetrics.MaxMs,
-            QueueLatencySampleCount: latencyMetrics.SampleCount,
-            QueueLatencyAvgMs: latencyMetrics.AverageMs,
-            QueueLatencyP95Ms: latencyMetrics.P95Ms,
-            QueueLatencyMaxMs: latencyMetrics.MaxMs,
-            DeadlineDropCount: Interlocked.Read(ref _deadlineDropCount),
-            ClearedDropCount: Interlocked.Read(ref _clearedDropCount),
-            TargetIncreaseCount: Interlocked.Read(ref _targetIncreaseCount),
-            TargetDecreaseCount: Interlocked.Read(ref _targetDecreaseCount),
-            LastSelectedPreviewPresentId: Interlocked.Read(ref _lastSelectedPreviewPresentId),
-            LastSelectedSourceSequenceNumber: Interlocked.Read(ref _lastSelectedSourceSequenceNumber),
-            LastSelectedQpc: Interlocked.Read(ref _lastSelectedQpc),
-            LastSelectedSourceLatencyMs: TicksToMs(Interlocked.Read(ref _lastSelectedSourceLatencyTicks)),
-            LastDroppedSourceSequenceNumber: Interlocked.Read(ref _lastDroppedSourceSequenceNumber),
-            LastDropQpc: Interlocked.Read(ref _lastDropQpc),
-            LastDropReason: Volatile.Read(ref _lastDropReason),
-            LastUnderflowQpc: Interlocked.Read(ref _lastUnderflowQpc),
-            LastUnderflowReason: Volatile.Read(ref _lastUnderflowReason),
-            LastUnderflowQueueDepth: Volatile.Read(ref _lastUnderflowQueueDepth),
-            LastUnderflowInputAgeMs: TicksToMs(Interlocked.Read(ref _lastUnderflowInputAgeTicks)),
-            LastUnderflowOutputAgeMs: TicksToMs(Interlocked.Read(ref _lastUnderflowOutputAgeTicks)),
-            LastScheduleLateMs: TicksToMs(Interlocked.Read(ref _lastScheduleLateTicks)),
-            MaxScheduleLateMs: TicksToMs(Interlocked.Read(ref _maxScheduleLateTicks)),
-            ScheduleLateCount: Interlocked.Read(ref _scheduleLateCount));
+                outputCount = _outputIntervalCount;
+                if (outputCount > 0)
+                {
+                    RingBufferHelpers.CopyNewest(_outputIntervalsMs, outputCount, _outputIntervalIndex, outputScratch.AsSpan(0, outputCount));
+                }
+
+                latencyCount = _queueLatencyCount;
+                if (latencyCount > 0)
+                {
+                    RingBufferHelpers.CopyNewest(_queueLatencyMs, latencyCount, _queueLatencyIndex, latencyScratch.AsSpan(0, latencyCount));
+                }
+            }
+
+            var inputMetrics = ParallelMjpegDecodePipeline.SummarizeTimingSpan(inputScratch.AsSpan(0, inputCount));
+            var outputMetrics = ParallelMjpegDecodePipeline.SummarizeTimingSpan(outputScratch.AsSpan(0, outputCount));
+            var latencyMetrics = ParallelMjpegDecodePipeline.SummarizeTimingSpan(latencyScratch.AsSpan(0, latencyCount));
+            return new Metrics(
+                Enabled: true,
+                TargetDepth: Volatile.Read(ref _targetDepth),
+                MaxDepth: _maxDepth,
+                QueueDepth: depth,
+                TotalQueued: Interlocked.Read(ref _totalQueued),
+                TotalSubmitted: Interlocked.Read(ref _totalSubmitted),
+                TotalDropped: Interlocked.Read(ref _totalDropped),
+                UnderflowCount: Interlocked.Read(ref _underflowCount),
+                ResumeReprimeCount: Interlocked.Read(ref _resumeReprimeCount),
+                InputIntervalSampleCount: inputMetrics.SampleCount,
+                InputIntervalAvgMs: inputMetrics.AverageMs,
+                InputIntervalP95Ms: inputMetrics.P95Ms,
+                InputIntervalMaxMs: inputMetrics.MaxMs,
+                OutputIntervalSampleCount: outputMetrics.SampleCount,
+                OutputIntervalAvgMs: outputMetrics.AverageMs,
+                OutputIntervalP95Ms: outputMetrics.P95Ms,
+                OutputIntervalMaxMs: outputMetrics.MaxMs,
+                QueueLatencySampleCount: latencyMetrics.SampleCount,
+                QueueLatencyAvgMs: latencyMetrics.AverageMs,
+                QueueLatencyP95Ms: latencyMetrics.P95Ms,
+                QueueLatencyMaxMs: latencyMetrics.MaxMs,
+                DeadlineDropCount: Interlocked.Read(ref _deadlineDropCount),
+                ClearedDropCount: Interlocked.Read(ref _clearedDropCount),
+                TargetIncreaseCount: Interlocked.Read(ref _targetIncreaseCount),
+                TargetDecreaseCount: Interlocked.Read(ref _targetDecreaseCount),
+                LastSelectedPreviewPresentId: Interlocked.Read(ref _lastSelectedPreviewPresentId),
+                LastSelectedSourceSequenceNumber: Interlocked.Read(ref _lastSelectedSourceSequenceNumber),
+                LastSelectedQpc: Interlocked.Read(ref _lastSelectedQpc),
+                LastSelectedSourceLatencyMs: TicksToMs(Interlocked.Read(ref _lastSelectedSourceLatencyTicks)),
+                LastDroppedSourceSequenceNumber: Interlocked.Read(ref _lastDroppedSourceSequenceNumber),
+                LastDropQpc: Interlocked.Read(ref _lastDropQpc),
+                LastDropReason: Volatile.Read(ref _lastDropReason),
+                LastUnderflowQpc: Interlocked.Read(ref _lastUnderflowQpc),
+                LastUnderflowReason: Volatile.Read(ref _lastUnderflowReason),
+                LastUnderflowQueueDepth: Volatile.Read(ref _lastUnderflowQueueDepth),
+                LastUnderflowInputAgeMs: TicksToMs(Interlocked.Read(ref _lastUnderflowInputAgeTicks)),
+                LastUnderflowOutputAgeMs: TicksToMs(Interlocked.Read(ref _lastUnderflowOutputAgeTicks)),
+                LastScheduleLateMs: TicksToMs(Interlocked.Read(ref _lastScheduleLateTicks)),
+                MaxScheduleLateMs: TicksToMs(Interlocked.Read(ref _maxScheduleLateTicks)),
+                ScheduleLateCount: Interlocked.Read(ref _scheduleLateCount));
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(latencyScratch);
+            ArrayPool<double>.Shared.Return(outputScratch);
+            ArrayPool<double>.Shared.Return(inputScratch);
+        }
     }
 
     private void RecordInputInterval(long nowTick)
@@ -1096,10 +1135,8 @@ internal sealed class MjpegPreviewJitterBuffer : IDisposable
         }
     }
 
-    private void WaitForTicks(long ticks)
+    private void WaitUntilTick(long deadline)
     {
-        var deadline = Stopwatch.GetTimestamp() + ticks;
-
         while (Volatile.Read(ref _disposed) == 0)
         {
             var remainingTicks = deadline - Stopwatch.GetTimestamp();

@@ -251,6 +251,8 @@ internal sealed partial class D3D11PreviewRenderer
     private ID3D11PixelShader? _hdrPassthroughPS;
     private ID3D11SamplerState? _linearSampler;
     private ID3D11Buffer? _viewportCB;
+    private Viewport _lastUploadedViewport;
+    private bool _viewportConstantBufferValid;
 
     // Pre-allocated arrays to avoid per-frame GC pressure (720+ allocs/s at 120fps)
     private readonly VideoProcessorStream[] _vpStreamArray = new VideoProcessorStream[1];
@@ -337,6 +339,7 @@ internal sealed partial class D3D11PreviewRenderer
         _linearSampler = null;
         _viewportCB?.Dispose();
         _viewportCB = null;
+        _viewportConstantBufferValid = false;
         _nv12PS?.Dispose();
         _nv12PS = null;
         _hdrTonemapPS?.Dispose();
@@ -361,6 +364,7 @@ internal sealed partial class D3D11PreviewRenderer
         _linearSampler = null;
         _viewportCB?.Dispose();
         _viewportCB = null;
+        _viewportConstantBufferValid = false;
 
         if (_device == null)
         {
@@ -627,7 +631,11 @@ internal sealed partial class D3D11PreviewRenderer
         // AccessViolationException crashes in SharpGen/Vortice. Abandon the
         // duplicate reference for this rare mode-switch path; the active
         // renderer gets a fresh shared device from the new capture pipeline.
-        _sharedDevice = null;
+        lock (_lifecycleLock)
+        {
+            _sharedDevice = null;
+        }
+
         Interlocked.Exchange(ref _sharedDeviceActive, 0);
         Interlocked.Exchange(ref _sharedDeviceResetPending, 0);
     }
@@ -1062,7 +1070,6 @@ internal sealed partial class D3D11PreviewRenderer
         if (_inputTextures.Length == _inputTextureRingSize &&
             _inputViews.Length == _inputTextureRingSize &&
             _inputTextures[0] != null &&
-            _stagingTextures[0] != null &&
             _inputViews[0] != null &&
             _configuredInputWidth == width &&
             _configuredInputHeight == height &&
@@ -1087,19 +1094,6 @@ internal sealed partial class D3D11PreviewRenderer
             0,
             ResourceOptionFlags.None);
 
-        var stagingDescription = new Texture2DDescription(
-            targetFormat,
-            (uint)width,
-            (uint)height,
-            1,
-            1,
-            BindFlags.None,
-            ResourceUsage.Staging,
-            CpuAccessFlags.Write,
-            1,
-            0,
-            ResourceOptionFlags.None);
-
         var inputViewDescription = new VideoProcessorInputViewDescription
         {
             ViewDimension = VideoProcessorInputViewDimension.Texture2D,
@@ -1107,12 +1101,12 @@ internal sealed partial class D3D11PreviewRenderer
         };
 
         _inputTextures = new ID3D11Texture2D?[_inputTextureRingSize];
+        // Staging textures are only used if UpdateSubresource throws; allocate lazily on first fallback.
         _stagingTextures = new ID3D11Texture2D?[_inputTextureRingSize];
         _inputViews = new ID3D11VideoProcessorInputView?[_inputTextureRingSize];
         for (var i = 0; i < _inputTextureRingSize; i++)
         {
             _inputTextures[i] = _device.CreateTexture2D(inputDescription);
-            _stagingTextures[i] = _device.CreateTexture2D(stagingDescription);
             _inputViews[i] = _videoDevice.CreateVideoProcessorInputView(_inputTextures[i]!, _videoProcessorEnumerator, inputViewDescription);
         }
 
@@ -1155,20 +1149,8 @@ internal sealed partial class D3D11PreviewRenderer
             0,
             ResourceOptionFlags.None);
 
-        var stagingDescription = new Texture2DDescription(
-            Format.P010,
-            (uint)width,
-            (uint)height,
-            1,
-            1,
-            BindFlags.None,
-            ResourceUsage.Staging,
-            CpuAccessFlags.Write,
-            1,
-            0,
-            ResourceOptionFlags.None);
-
         _hdrInputTextures = new ID3D11Texture2D?[_inputTextureRingSize];
+        // Staging textures are only needed if CPU fallback upload fails UpdateSubresource; allocate lazily.
         _hdrStagingTextures = new ID3D11Texture2D?[_inputTextureRingSize];
         _hdrYPlaneSRVs = new ID3D11ShaderResourceView?[_inputTextureRingSize];
         _hdrUVPlaneSRVs = new ID3D11ShaderResourceView?[_inputTextureRingSize];
@@ -1177,7 +1159,6 @@ internal sealed partial class D3D11PreviewRenderer
         {
             var inputTexture = _device.CreateTexture2D(inputDescription);
             _hdrInputTextures[slot] = inputTexture;
-            _hdrStagingTextures[slot] = _device.CreateTexture2D(stagingDescription);
 
             var yPlaneSRV = CreateHdrPlaneView(inputTexture, Format.R16_UNorm, planeSlice: 0);
             var uvPlaneSRV = CreateHdrPlaneView(inputTexture, Format.R16G16_UNorm, planeSlice: 1);
@@ -1197,6 +1178,41 @@ internal sealed partial class D3D11PreviewRenderer
         _hdrInputRingIndex = 0;
         _hdrInputConfiguredWidth = width;
         _hdrInputConfiguredHeight = height;
+    }
+
+    private ID3D11Texture2D? EnsureStagingTextureSlot(
+        ID3D11Texture2D?[] stagingRing,
+        int slot,
+        int width,
+        int height,
+        bool isHdr)
+    {
+        if (_device == null || (uint)slot >= (uint)stagingRing.Length)
+        {
+            return null;
+        }
+
+        var existing = stagingRing[slot];
+        if (existing != null)
+        {
+            return existing;
+        }
+
+        var stagingDescription = new Texture2DDescription(
+            isHdr ? Format.P010 : Format.NV12,
+            (uint)width,
+            (uint)height,
+            1,
+            1,
+            BindFlags.None,
+            ResourceUsage.Staging,
+            CpuAccessFlags.Write,
+            1,
+            0,
+            ResourceOptionFlags.None);
+        var created = _device.CreateTexture2D(stagingDescription);
+        stagingRing[slot] = created;
+        return created;
     }
 
     private ID3D11ShaderResourceView? CreateHdrPlaneView(ID3D11Texture2D inputTexture, Format format, uint planeSlice)
@@ -1436,7 +1452,9 @@ internal sealed partial class D3D11PreviewRenderer
             : fullRange
                 ? ColorSpaceType.YcbcrFullG22LeftP709
                 : ColorSpaceType.YcbcrStudioG22LeftP709;
-        var outputColorSpace = ColorSpaceType.RgbFullG22NoneP709;
+        var outputColorSpace = isHdr && _hdrCapableSwapChain && Volatile.Read(ref _hdrPassthroughEnabled) != 0
+            ? ColorSpaceType.RgbFullG2084NoneP2020
+            : ColorSpaceType.RgbFullG22NoneP709;
 
         _videoContext1.VideoProcessorSetStreamColorSpace1(_videoProcessor, 0, inputColorSpace);
         _videoContext1.VideoProcessorSetOutputColorSpace1(_videoProcessor, outputColorSpace);
