@@ -1403,6 +1403,8 @@ static partial class Program
                 GetPropertyValue(snapshot, "InputSource"), "Native XU resolved snapshot input source");
             AssertEqual(flashAudioOverride ? (int?)200 : null,
                 GetPropertyValue(snapshot, "AnalogGainByte"), "Native XU FlashAudio gain byte");
+            AssertEqual("test-fw",
+                GetPropertyValue(snapshot, "Firmware"), "Native XU resolved snapshot firmware");
             return Task.CompletedTask;
         }
         finally

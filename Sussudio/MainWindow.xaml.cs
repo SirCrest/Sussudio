@@ -239,11 +239,12 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         var propertyName = e.PropertyName;
-        if (string.Equals(propertyName, nameof(MainViewModel.IsPreviewing), StringComparison.Ordinal))
+        if (string.Equals(propertyName, nameof(MainViewModel.IsPreviewing), StringComparison.Ordinal) ||
+            string.Equals(propertyName, nameof(MainViewModel.IsPreviewReinitializing), StringComparison.Ordinal))
         {
             _ = RunUiEventHandlerAsync(
                 () => HandleViewModelPropertyChangedAsync(e),
-                "ViewModel_PropertyChanged:IsPreviewing");
+                $"ViewModel_PropertyChanged:{propertyName}");
             return;
         }
 
@@ -1173,6 +1174,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         SetupResponsiveShellLayoutBindings();
         AttachOutputPathDisplay();
         ApplyStatsVisibility(ViewModel.IsStatsVisible, immediate: true);
+        UpdateStatsWindowVisibility();
     }
     private readonly NativeWindowBootstrapController _nativeWindowBootstrapController = new();
     private IntPtr _hwnd;
@@ -1579,8 +1581,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         var minimized = appWindow.Presenter is OverlappedPresenter presenter &&
             presenter.State == OverlappedPresenterState.Minimized;
         var visible = appWindow.IsVisible && !minimized && !_isWindowClosing;
-        _statsOverlayCompositionController.SetWindowVisible(visible);
-        _audioMeterController.SetWindowVisible(visible);
+        _statsOverlayCompositionController?.SetWindowVisible(visible);
+        _audioMeterController?.SetWindowVisible(visible);
     }
 
     private StatsOverlayDockTargetsContext CreateStatsOverlayDockTargetsContext()
@@ -2298,12 +2300,6 @@ internal sealed class MainWindowPropertyChangedRouter
         if (_context.TryHandleCaptureSelection(propertyName) ||
             _context.TryHandleStatusStrip(propertyName))
         {
-            return;
-        }
-
-        if (string.Equals(propertyName, nameof(MainViewModel.IsPreviewReinitializing), StringComparison.Ordinal))
-        {
-            _ = _context.TryHandlePreviewAsync(propertyName);
             return;
         }
 

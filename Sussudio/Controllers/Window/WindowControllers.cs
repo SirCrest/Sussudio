@@ -855,7 +855,7 @@ internal sealed class WindowCloseRecordingFinalizationController
             await stopTask.WaitAsync(TimeSpan.FromMilliseconds(StopBudgetMs));
             return RecordingStopWaitResult.Completed;
         }
-        catch (TimeoutException)
+        catch (TimeoutException) when (!stopTask.IsCompleted)
         {
             return RecordingStopWaitResult.TimedOut;
         }
