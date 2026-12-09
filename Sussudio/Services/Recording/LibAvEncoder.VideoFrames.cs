@@ -272,11 +272,23 @@ internal sealed unsafe partial class LibAvEncoder
         _hwFrame->width = options.Width;
         _hwFrame->height = options.Height;
         _hwFrame->hw_frames_ctx = ffmpeg.av_buffer_ref(_hwFramesCtx);
+        if (_hwFrame->hw_frames_ctx == null)
+        {
+            _droppedFrameCount++;
+            throw CreateLibAvException("LIBAV_ENCODER_ERROR operation=av_buffer_ref(hw_frames_ctx) msg=Hardware frames reference allocation returned null.");
+        }
+
         _hwFrame->data[0] = (byte*)poolTexture;
         _hwFrame->data[1] = (byte*)(nint)0; // subresource index = 0
         // Attach a buffer ref with a no-op free callback so av_frame_unref preserves our pool texture.
         _hwFrame->buf[0] = ffmpeg.av_buffer_create(
             (byte*)poolTexture, 0, HwPoolTextureFree, null, 0);
+        if (_hwFrame->buf[0] == null)
+        {
+            ffmpeg.av_frame_unref(_hwFrame);
+            _droppedFrameCount++;
+            throw CreateLibAvException("LIBAV_ENCODER_ERROR operation=av_buffer_create(hw_pool) msg=Hardware frame buffer wrapper allocation returned null.");
+        }
 
         if (_forceNextKeyframe)
         {
@@ -343,6 +355,11 @@ internal sealed unsafe partial class LibAvEncoder
             _droppedFrameCount++;
             throw CreateLibAvException(
                 $"LIBAV_ENCODER_ERROR operation=SendVideoFrame msg=Frame payload too small actual={frameData.Length} expected={expectedSize}");
+        }
+
+        if (_videoFrame->buf[0] == null)
+        {
+            ThrowIfError(ffmpeg.av_frame_get_buffer(_videoFrame, 32), "av_frame_get_buffer(sw)");
         }
 
         ThrowIfError(ffmpeg.av_frame_make_writable(_videoFrame), "av_frame_make_writable");

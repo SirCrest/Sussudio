@@ -224,6 +224,10 @@ internal sealed class WasapiAudioCapture : IAsyncDisposable
             Logger.Log($"Cleaning up and rethrowing from WasapiAudioCapture.InitializeAsync: {ex.Message}");
             captureEvent?.Dispose();
             WasapiComInterop.ReleaseComObject(ref audioCaptureClient);
+            if (ReferenceEquals(audioClient3, audioClient))
+            {
+                audioClient3 = null;
+            }
             WasapiComInterop.ReleaseComObject(ref audioClient3);
             WasapiComInterop.ReleaseComObject(ref audioClient);
             WasapiComInterop.ReleaseComObject(ref device);
@@ -988,6 +992,10 @@ internal sealed class WasapiAudioCapture : IAsyncDisposable
         _captureEvent = null;
 
         WasapiComInterop.ReleaseComObject(ref _audioCaptureClient);
+        if (ReferenceEquals(_audioClient3, _audioClient))
+        {
+            _audioClient3 = null;
+        }
         WasapiComInterop.ReleaseComObject(ref _audioClient3);
         WasapiComInterop.ReleaseComObject(ref _audioClient);
         WasapiComInterop.ReleaseComObject(ref _device);

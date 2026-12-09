@@ -338,17 +338,27 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
                 options.Width,
                 options.Height,
                 options.Fps);
+
+            if (mjpegPipeline != null)
+            {
+                InstallMjpegPreviewJitterBuffer(capture.Fps > 0 ? capture.Fps : options.Fps);
+            }
         }
         catch
         {
+            Interlocked.Exchange(ref _mjpegPreviewJitterBuffer, null)?.Dispose();
             mjpegPipeline?.Dispose();
+            try
+            {
+                await capture.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception disposeEx)
+            {
+                Logger.Log($"UNIFIED_VIDEO_INIT_CAPTURE_DISPOSE_WARN type={disposeEx.GetType().Name} msg='{disposeEx.Message}'");
+            }
+
             d3dManager.Dispose();
             throw;
-        }
-
-        if (mjpegPipeline != null)
-        {
-            InstallMjpegPreviewJitterBuffer(capture.Fps > 0 ? capture.Fps : options.Fps);
         }
 
         if (!capture.IsD3DOutputEnabled)
@@ -1015,7 +1025,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         }
 
         var gpuEncoder = Volatile.Read(ref _gpuRecordingEncoder);
-        if (gpuEncoder != null && gpuTexture != IntPtr.Zero)
+        if (Volatile.Read(ref _recordingActive) && gpuEncoder != null && gpuTexture != IntPtr.Zero)
         {
             EnqueueGpuRecordingFrame(gpuEncoder, gpuTexture, gpuSubresource, sourceSequence, arrivalTick);
         }

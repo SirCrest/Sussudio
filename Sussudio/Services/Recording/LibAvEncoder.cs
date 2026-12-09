@@ -584,7 +584,8 @@ internal sealed unsafe partial class LibAvEncoder : IDisposable
                 _videoFrame->format = (int)swFormat;
                 _videoFrame->width = options.Width;
                 _videoFrame->height = options.Height;
-                ThrowIfError(ffmpeg.av_frame_get_buffer(_videoFrame, 32), "av_frame_get_buffer(sw)");
+                // Skip av_frame_get_buffer on the GPU path (~25 MB at 4K P010); SendVideoFrame
+                // allocates the CPU backing buffer lazily if a software frame is ever submitted.
             }
             else
             {
@@ -616,7 +617,8 @@ internal sealed unsafe partial class LibAvEncoder : IDisposable
             _micSamplesReceived = 0;
             _lastSyncLogVideoFrame = 0;
             _driftCorrectionAppliedSamples = 0;
-            _lastDriftCorrectionVideoFrame = 0;
+            _audio.LastDriftCorrectionVideoFrame = 0;
+            _mic.LastDriftCorrectionVideoFrame = 0;
             _lastAudioInputTimestamp = 0;
             _videoPtsSkippedByAudioLock = 0;
             _videoPtsSkipEvents = 0;
@@ -977,7 +979,8 @@ internal sealed unsafe partial class LibAvEncoder : IDisposable
         _micSamplesReceived = 0;
         _lastSyncLogVideoFrame = 0;
         _driftCorrectionAppliedSamples = 0;
-        _lastDriftCorrectionVideoFrame = 0;
+        _audio.LastDriftCorrectionVideoFrame = 0;
+        _mic.LastDriftCorrectionVideoFrame = 0;
         _totalBytesWritten = 0;
         _flushSent = false;
     }
@@ -1229,6 +1232,29 @@ internal sealed unsafe partial class LibAvEncoder : IDisposable
             _packet = null;
         }
 
+        if (_audio.CodecCtx != null)
+        {
+            var audioCodecCtx = _audio.CodecCtx;
+            ffmpeg.avcodec_free_context(&audioCodecCtx);
+            _audio.CodecCtx = null;
+        }
+
+        if (_mic.CodecCtx != null)
+        {
+            var micCodecCtx = _mic.CodecCtx;
+            ffmpeg.avcodec_free_context(&micCodecCtx);
+            _mic.CodecCtx = null;
+        }
+
+        // Close NVENC before releasing _hwPoolTextures and hardware contexts: NVENC caches
+        // registered D3D11 surfaces and unregisters them inside avcodec_free_context.
+        if (_videoCodecCtx != null)
+        {
+            var videoCodecCtx = _videoCodecCtx;
+            ffmpeg.avcodec_free_context(&videoCodecCtx);
+            _videoCodecCtx = null;
+        }
+
         if (_hwFrame != null)
         {
             var hwFrame = _hwFrame;
@@ -1287,27 +1313,6 @@ internal sealed unsafe partial class LibAvEncoder : IDisposable
             var micSwrCtx = _mic.SwrCtx;
             ffmpeg.swr_free(&micSwrCtx);
             _mic.SwrCtx = null;
-        }
-
-        if (_audio.CodecCtx != null)
-        {
-            var audioCodecCtx = _audio.CodecCtx;
-            ffmpeg.avcodec_free_context(&audioCodecCtx);
-            _audio.CodecCtx = null;
-        }
-
-        if (_mic.CodecCtx != null)
-        {
-            var micCodecCtx = _mic.CodecCtx;
-            ffmpeg.avcodec_free_context(&micCodecCtx);
-            _mic.CodecCtx = null;
-        }
-
-        if (_videoCodecCtx != null)
-        {
-            var videoCodecCtx = _videoCodecCtx;
-            ffmpeg.avcodec_free_context(&videoCodecCtx);
-            _videoCodecCtx = null;
         }
 
         if (_audio.InputAccumulatorBuffer != null)

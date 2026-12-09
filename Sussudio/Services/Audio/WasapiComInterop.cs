@@ -797,6 +797,8 @@ internal static class WasapiComInterop
             return client3;
         }
 
+        ReleaseComObjectSafe(client3Object);
+
         var iidAudioClient = typeof(IAudioClient).GUID;
         ThrowIfFailed(
             device.Activate(ref iidAudioClient, CLSCTX_ALL, IntPtr.Zero, out var clientObject),

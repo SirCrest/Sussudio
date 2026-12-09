@@ -172,7 +172,7 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
             InitializeVideoSessionQueues();
             _audioQueue = Channel.CreateBounded<AudioSamplePacket>(new BoundedChannelOptions(AudioQueueCapacity)
             {
-                SingleReader = true,
+                SingleReader = false,
                 SingleWriter = false,
                 FullMode = BoundedChannelFullMode.Wait
             });
@@ -180,7 +180,7 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
             {
                 _microphoneQueue = Channel.CreateBounded<AudioSamplePacket>(new BoundedChannelOptions(AudioQueueCapacity)
                 {
-                    SingleReader = true,
+                    SingleReader = false,
                     SingleWriter = false,
                     FullMode = BoundedChannelFullMode.Wait
                 });
@@ -481,6 +481,32 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
                 Interlocked.Exchange(ref _workSignalPending, 0);
             }
 
+            // If an overload/enqueue failure already failed the sink, skip flush/verify so we
+            // preserve the original failure cause and avoid double-notifying OnEncodingFailed.
+            Exception? existingFailure;
+            lock (_sync)
+            {
+                existingFailure = _encodingFailure;
+            }
+
+            if (existingFailure != null)
+            {
+                ReturnRemainingVideoBuffers(_videoQueue);
+                ReturnRemainingBuffers(_audioQueue, ref _audioQueueDepth);
+                ReturnRemainingBuffers(_microphoneQueue, ref _microphoneQueueDepth);
+                ReturnRemainingGpuBuffers(_gpuQueue, ref _gpuQueueDepth);
+                try
+                {
+                    _encoder.Dispose();
+                }
+                catch (Exception disposeEx)
+                {
+                    Logger.Log($"LIBAV_SINK_ENCODER_DISPOSE_FAIL_DURING_FAILURE type={disposeEx.GetType().Name} msg={disposeEx.Message}");
+                }
+
+                return;
+            }
+
             MarkFinalizationProgress("Flushing");
             _encoder.FlushAndClose();
             MarkFinalizationProgress("Reopening");
@@ -512,8 +538,17 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
         }
         catch (Exception ex)
         {
-            _encodingFailure = ex;
-            lock (_sync) { _started = false; }
+            var shouldNotify = false;
+            lock (_sync)
+            {
+                if (_encodingFailure == null)
+                {
+                    _encodingFailure = ex;
+                    _started = false;
+                    shouldNotify = true;
+                }
+            }
+
             Logger.Log($"LIBAV_SINK_ENCODING_LOOP_FAIL type={ex.GetType().Name} msg={ex.Message}");
             ReturnRemainingVideoBuffers(_videoQueue);
             ReturnRemainingBuffers(_audioQueue, ref _audioQueueDepth);
@@ -529,16 +564,19 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
                 Logger.Log($"LIBAV_SINK_ENCODER_DISPOSE_FAIL_DURING_FAILURE type={disposeEx.GetType().Name} msg={disposeEx.Message}");
             }
 
-            try
+            if (shouldNotify)
             {
-                OnEncodingFailed?.Invoke(ex);
-            }
-            catch (Exception callbackEx)
-            {
-                // The callback boundary stays nonthrowing so the original encoder
-                // failure survives, but a faulting subscriber leaves evidence.
-                Logger.Log(
-                    $"LIBAV_SINK_FATAL_CALLBACK_FAIL type={callbackEx.GetType().Name} msg='{callbackEx.Message}'");
+                try
+                {
+                    OnEncodingFailed?.Invoke(ex);
+                }
+                catch (Exception callbackEx)
+                {
+                    // The callback boundary stays nonthrowing so the original encoder
+                    // failure survives, but a faulting subscriber leaves evidence.
+                    Logger.Log(
+                        $"LIBAV_SINK_FATAL_CALLBACK_FAIL type={callbackEx.GetType().Name} msg='{callbackEx.Message}'");
+                }
             }
         }
     }

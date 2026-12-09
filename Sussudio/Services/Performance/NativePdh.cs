@@ -203,6 +203,8 @@ internal sealed class NativePdhGpuCounterReader : IGpuCounterReader
         if (_buffer != IntPtr.Zero)
         {
             Marshal.FreeHGlobal(_buffer);
+            _buffer = IntPtr.Zero;
+            _bufferBytes = 0;
         }
 
         _buffer = Marshal.AllocHGlobal(bytes);
