@@ -300,7 +300,6 @@ public sealed partial class AutomationDiagnosticsHub
         var lastOutputFragment = CaptureSnapshotFragment(
             collectionEpoch,
             () => ProbeLastOutput(captureRuntime.LastOutputPath, viewModelSnapshot.IsRecording),
-            () => ProbeLastOutput(captureRuntime.LastOutputPath, viewModelSnapshot.IsRecording),
             snapshot => snapshot.OutputEpoch);
         var processResourcesFragment = CaptureSnapshotFragment(
             collectionEpoch,
@@ -916,7 +915,13 @@ public sealed partial class AutomationDiagnosticsHub
 
         try
         {
-            var size = new FileInfo(lastOutputPath).Length;
+            var info = new FileInfo(lastOutputPath);
+            if (!info.Exists)
+            {
+                return BuildLastOutputProbe(lastOutputPath, exists: false, sizeBytes: null, isRecording: isRecording);
+            }
+
+            var size = info.Length;
             if (!isRecording)
             {
                 _cachedFinalOutputSize = size;

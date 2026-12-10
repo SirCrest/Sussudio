@@ -1204,10 +1204,10 @@
                             <StackPanel x:Name="CustomBitratePanel"
                                         Grid.Row="0"
                                         Grid.Column="5"
-                                        Orientation="Horizontal"
-                                        Spacing="4"
-                                        Visibility="Collapsed"
-                                        VerticalAlignment="Bottom">
+                                        Spacing="2"
+                                        Visibility="Collapsed">
+                                <TextBlock Text="Mbps"
+                                           Style="{StaticResource SettingsShelfCaptionStyle}"/>
                                 <NumberBox x:Name="CustomBitrateNumberBox"
                                            AutomationProperties.AutomationId="CustomBitrateNumberBox"
                                            Value="50"
@@ -1216,10 +1216,7 @@
                                            SpinButtonPlacementMode="Compact"
                                            SmallChange="5"
                                            LargeChange="10"
-                                           MinWidth="90"/>
-                                <TextBlock Text="Mbps"
-                                           VerticalAlignment="Center"
-                                           Style="{StaticResource SettingsShelfCaptionStyle}"/>
+                                           HorizontalAlignment="Stretch"/>
                             </StackPanel>
 
                             <StackPanel x:Name="SplitPanel" Grid.Row="0" Grid.Column="6" Spacing="2">

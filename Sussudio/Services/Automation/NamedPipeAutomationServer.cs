@@ -598,7 +598,7 @@ public sealed class NamedPipeAutomationServer : IDisposable, IAsyncDisposable
 
         try
         {
-            var currentIdentity = WindowsIdentity.GetCurrent();
+            using var currentIdentity = WindowsIdentity.GetCurrent();
             var currentUserSid = currentIdentity.User;
             if (currentUserSid == null)
             {

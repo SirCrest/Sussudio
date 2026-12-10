@@ -82,12 +82,12 @@ internal static class KsExtensionUnitNative
                     if (!SetupDiEnumDeviceInterfaces(deviceInfoSet, IntPtr.Zero, ref categoryGuid, index, ref interfaceData))
                     {
                         var error = Marshal.GetLastWin32Error();
-                        if (error == ErrorNoMoreItems)
+                        if (error != ErrorNoMoreItems)
                         {
-                            break;
+                            Logger.Log($"KS_ENUM_INTERFACES_FAIL index={index} win32={error}");
                         }
 
-                        continue;
+                        break;
                     }
 
                     var detail = new SP_DEVICE_INTERFACE_DETAIL_DATA

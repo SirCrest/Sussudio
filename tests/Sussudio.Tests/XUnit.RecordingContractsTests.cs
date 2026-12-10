@@ -850,7 +850,7 @@ static partial class Program
                         _ffprobeVersionSucceeds ? 0 : 1,
                         "ffprobe version N/A");
                 }
-                else if (arguments.Contains("-show_frames"))
+                else if (arguments.Contains("-show_packets") || arguments.Contains("-show_frames"))
                 {
                     stdout = _cadenceOutput;
                 }

@@ -1014,7 +1014,7 @@ internal static class DiagnosticSessionRecordingChecks
             outputDirectory,
             out var flashbackExportVerificationPath);
         var shouldRunVerification =
-            startedRecording ||
+            (startedRecording && (options.VerifyRecording || !options.LeaveRunning)) ||
             (options.VerifyRecording && hasFlashbackExportVerificationPath);
         if (!shouldRunVerification)
         {

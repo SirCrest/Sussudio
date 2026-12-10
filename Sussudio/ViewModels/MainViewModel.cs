@@ -529,6 +529,16 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
         _captureService.SetPreviewFrameSink(sink);
     }
 
+    internal void ApplySharedPreviewDevice(IPreviewFrameSink? sink)
+    {
+        _captureService.ApplySharedPreviewDevice(sink);
+    }
+
+    internal void AbandonSharedPreviewDevice(string reason)
+    {
+        _captureService.AbandonSharedD3DManager(reason);
+    }
+
     internal void CancelPendingPreviewRestart()
         => _previewLifecycleController.CancelPendingPreviewRestart();
 
@@ -991,25 +1001,6 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
 
     private static string GetResolutionKey(uint width, uint height)
         => $"{width}x{height}";
-
-    private bool ResolutionSupportsFrameRate(string resolutionKey, double frameRate, bool hdrOnly)
-        => CaptureResolutionSelectionPolicy.ResolutionSupportsFrameRate(
-            _resolutionToFormats,
-            resolutionKey,
-            frameRate,
-            hdrOnly);
-
-    private bool ResolutionSupportsFriendlyFrameRate(
-        string resolutionKey,
-        int friendlyBucket,
-        bool hdrOnly,
-        bool sdrOnly)
-        => CaptureResolutionSelectionPolicy.ResolutionSupportsFriendlyFrameRate(
-            _resolutionToFormats,
-            resolutionKey,
-            friendlyBucket,
-            hdrOnly,
-            sdrOnly);
 
     private string BuildHdrSupportHintForResolution(string? resolutionKey)
         => CaptureResolutionSelectionPolicy.BuildHdrSupportHint(new HdrSupportHintRequest(
@@ -2383,13 +2374,14 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
 
     private static async Task AwaitWithTimeoutAsync(Task task, int timeoutMs, string operationName)
     {
-        var completed = await Task.WhenAny(task, Task.Delay(timeoutMs)).ConfigureAwait(false);
-        if (completed != task)
+        try
+        {
+            await task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs)).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
         {
             throw new TimeoutException($"{operationName} timed out after {timeoutMs} ms.");
         }
-
-        await task.ConfigureAwait(false);
     }
 
     private void CancelActiveFlashbackExportForDispose()
@@ -3082,10 +3074,10 @@ internal sealed class BitrateSampleWindow
             _samples.Dequeue();
         }
 
-        return ComputeAverageBitrate(_samples);
+        return ComputeAverageBitrate(_samples, tick, bytes);
     }
 
-    private static double? ComputeAverageBitrate(Queue<(long Tick, long Bytes)> samples)
+    private static double? ComputeAverageBitrate(Queue<(long Tick, long Bytes)> samples, long latestTick, long latestBytes)
     {
         if (samples.Count < 2)
         {
@@ -3093,14 +3085,13 @@ internal sealed class BitrateSampleWindow
         }
 
         var first = samples.Peek();
-        var last = samples.Last();
-        var deltaMs = last.Tick - first.Tick;
+        var deltaMs = latestTick - first.Tick;
         if (deltaMs <= 0)
         {
             return null;
         }
 
-        var deltaBytes = Math.Max(0, last.Bytes - first.Bytes);
+        var deltaBytes = Math.Max(0, latestBytes - first.Bytes);
         return (deltaBytes * 8.0) / (deltaMs / 1000.0);
     }
 }

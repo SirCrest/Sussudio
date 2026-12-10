@@ -229,6 +229,7 @@ public partial class CaptureService
         bool isMjpegMode)
     {
         var d3dManager = unifiedVideoCapture.D3DManager;
+        var useGpuEncoding = !isMjpegMode && unifiedVideoCapture.IsD3DOutputEnabled;
         var recordingWidth = (uint)Math.Max(1, unifiedVideoCapture.Width);
         var recordingHeight = (uint)Math.Max(1, unifiedVideoCapture.Height);
         return await _artifactManager.CreateContextAsync(
@@ -245,8 +246,8 @@ public partial class CaptureService
                 VideoInputPixelFormat = videoInputPixelFormat,
                 IsFullRangeInput = isMjpegMode,
                 GpuHandles = new GpuPipelineHandles(
-                    isMjpegMode ? IntPtr.Zero : (d3dManager?.Device.NativePointer ?? IntPtr.Zero),
-                    isMjpegMode ? IntPtr.Zero : (d3dManager?.ImmediateContext.NativePointer ?? IntPtr.Zero))
+                    useGpuEncoding ? (d3dManager?.Device.NativePointer ?? IntPtr.Zero) : IntPtr.Zero,
+                    useGpuEncoding ? (d3dManager?.ImmediateContext.NativePointer ?? IntPtr.Zero) : IntPtr.Zero)
             }).ConfigureAwait(false);
     }
 
@@ -480,7 +481,8 @@ public partial class CaptureService
                     Mode: useMjpegHighFrameRateMode
                         ? SourceNegotiationMode.HighFrameRateMjpegRequested
                         : SourceNegotiationMode.Standard),
-                mjpegDecoderCount: settings.MjpegDecoderCount).ConfigureAwait(false);
+                mjpegDecoderCount: settings.MjpegDecoderCount,
+                sharedD3DManager: GetOrCreateSharedD3DManager()).ConfigureAwait(false);
             rollback.OwnedUnifiedVideoCapture.SetPreviewSink(_isVideoPreviewActive ? _videoPipeline.PreviewFrameSink : null);
             TryApplySharedPreviewDevice(rollback.OwnedUnifiedVideoCapture, _isVideoPreviewActive ? _videoPipeline.PreviewFrameSink : null);
             unifiedVideoCapture = rollback.OwnedUnifiedVideoCapture;

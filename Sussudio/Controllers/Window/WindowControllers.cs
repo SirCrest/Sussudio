@@ -144,7 +144,13 @@ internal sealed class WindowAutomationController
                 throw new DirectoryNotFoundException($"Output path does not exist: {path}");
             }
 
-            Process.Start("explorer.exe", path);
+            var psi = new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add(path);
+            Process.Start(psi);
         }, cancellationToken);
     }
 
@@ -844,14 +850,15 @@ internal sealed class WindowCloseRecordingFinalizationController
     private static async Task<RecordingStopWaitResult> WaitForRecordingStopAsync(MainViewModel viewModel)
     {
         var stopTask = viewModel.StopRecordingAndWaitAsync();
-        var completed = await Task.WhenAny(stopTask, Task.Delay(StopBudgetMs));
-        if (completed == stopTask)
+        try
         {
-            await stopTask;
+            await stopTask.WaitAsync(TimeSpan.FromMilliseconds(StopBudgetMs));
             return RecordingStopWaitResult.Completed;
         }
-
-        return RecordingStopWaitResult.TimedOut;
+        catch (TimeoutException) when (!stopTask.IsCompleted)
+        {
+            return RecordingStopWaitResult.TimedOut;
+        }
     }
 }
 

@@ -493,8 +493,20 @@ internal sealed class FlashbackPlaybackPresentationController
         _context.GoLiveButton.IsEnabled = IsGoLiveEnabled(state);
     }
 
+    private long _lastBufferFillSeconds = long.MinValue;
+    private FlashbackPlaybackState? _lastPositionState;
+    private long _lastPositionBufferSeconds = long.MinValue;
+    private long _lastPositionGapSeconds = long.MinValue;
+
     public void UpdateBufferFill(TimeSpan duration)
     {
+        var wholeSeconds = (long)Math.Max(0, duration.TotalSeconds);
+        if (wholeSeconds == _lastBufferFillSeconds)
+        {
+            return;
+        }
+
+        _lastBufferFillSeconds = wholeSeconds;
         _context.BufferDurationText.Text = FlashbackMarkerPresentationController.FormatDuration(duration);
     }
 
@@ -503,6 +515,18 @@ internal sealed class FlashbackPlaybackPresentationController
         TimeSpan bufferDuration,
         TimeSpan gapFromLive)
     {
+        var bufferSeconds = (long)Math.Max(0, bufferDuration.TotalSeconds);
+        var gapSeconds = (long)Math.Max(0, gapFromLive.TotalSeconds);
+        if (_lastPositionState == state &&
+            (state == FlashbackPlaybackState.Live ||
+             (_lastPositionBufferSeconds == bufferSeconds && _lastPositionGapSeconds == gapSeconds)))
+        {
+            return;
+        }
+
+        _lastPositionState = state;
+        _lastPositionBufferSeconds = bufferSeconds;
+        _lastPositionGapSeconds = gapSeconds;
         _context.PlayheadTimeText.Text = FormatPositionLabel(state, bufferDuration, gapFromLive);
     }
 }

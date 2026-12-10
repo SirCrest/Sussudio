@@ -76,6 +76,7 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
     private long _videoFramesSubmittedToEncoder;
     private long _videoDropsQueueSaturated;
     private long _videoDropsBacklogEviction;
+    private long _videoDropsGpuModeMismatch;
     private long _audioDropsQueueSaturated;
     private long _audioDropsBacklogEviction;
     private long _microphoneDropsQueueSaturated;
@@ -172,7 +173,7 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
             InitializeVideoSessionQueues();
             _audioQueue = Channel.CreateBounded<AudioSamplePacket>(new BoundedChannelOptions(AudioQueueCapacity)
             {
-                SingleReader = true,
+                SingleReader = false,
                 SingleWriter = false,
                 FullMode = BoundedChannelFullMode.Wait
             });
@@ -180,7 +181,7 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
             {
                 _microphoneQueue = Channel.CreateBounded<AudioSamplePacket>(new BoundedChannelOptions(AudioQueueCapacity)
                 {
-                    SingleReader = true,
+                    SingleReader = false,
                     SingleWriter = false,
                     FullMode = BoundedChannelFullMode.Wait
                 });
@@ -292,6 +293,7 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
         Interlocked.Exchange(ref _videoFramesSubmittedToEncoder, 0);
         Interlocked.Exchange(ref _videoDropsQueueSaturated, 0);
         Interlocked.Exchange(ref _videoDropsBacklogEviction, 0);
+        Interlocked.Exchange(ref _videoDropsGpuModeMismatch, 0);
         Interlocked.Exchange(ref _gpuFramesEnqueued, 0);
         Interlocked.Exchange(ref _gpuFramesDropped, 0);
         Interlocked.Exchange(ref _videoQueueMaxDepth, 0);
@@ -365,6 +367,7 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
     public long DroppedVideoFrames =>
         Interlocked.Read(ref _droppedVideoFrames) +
         Interlocked.Read(ref _gpuFramesDropped) +
+        Interlocked.Read(ref _videoDropsGpuModeMismatch) +
         _encoder.DroppedFrameCount;
     public long EncodedVideoFrames => Interlocked.Read(ref _encodedVideoFrames);
     public long AudioSamplesReceived => _encoder.AudioSamplesReceived;
@@ -481,6 +484,42 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
                 Interlocked.Exchange(ref _workSignalPending, 0);
             }
 
+            // If an overload/enqueue failure already failed the sink, skip flush/verify so we
+            // preserve the original failure cause and avoid double-notifying OnEncodingFailed.
+            Exception? existingFailure;
+            lock (_sync)
+            {
+                existingFailure = _encodingFailure;
+            }
+
+            if (existingFailure != null)
+            {
+                ReturnRemainingVideoBuffers(_videoQueue);
+                ReturnRemainingBuffers(_audioQueue, ref _audioQueueDepth);
+                ReturnRemainingBuffers(_microphoneQueue, ref _microphoneQueueDepth);
+                ReturnRemainingGpuBuffers(_gpuQueue, ref _gpuQueueDepth);
+                try
+                {
+                    // Best-effort trailer write so partial recordings kept for recovery remain playable.
+                    _encoder.FlushAndClose();
+                }
+                catch (Exception flushEx)
+                {
+                    Logger.Log($"LIBAV_SINK_ENCODER_FLUSH_FAIL_DURING_FAILURE type={flushEx.GetType().Name} msg={flushEx.Message}");
+                }
+
+                try
+                {
+                    _encoder.Dispose();
+                }
+                catch (Exception disposeEx)
+                {
+                    Logger.Log($"LIBAV_SINK_ENCODER_DISPOSE_FAIL_DURING_FAILURE type={disposeEx.GetType().Name} msg={disposeEx.Message}");
+                }
+
+                return;
+            }
+
             MarkFinalizationProgress("Flushing");
             _encoder.FlushAndClose();
             MarkFinalizationProgress("Reopening");
@@ -512,8 +551,17 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
         }
         catch (Exception ex)
         {
-            _encodingFailure = ex;
-            lock (_sync) { _started = false; }
+            var shouldNotify = false;
+            lock (_sync)
+            {
+                if (_encodingFailure == null)
+                {
+                    _encodingFailure = ex;
+                    _started = false;
+                    shouldNotify = true;
+                }
+            }
+
             Logger.Log($"LIBAV_SINK_ENCODING_LOOP_FAIL type={ex.GetType().Name} msg={ex.Message}");
             ReturnRemainingVideoBuffers(_videoQueue);
             ReturnRemainingBuffers(_audioQueue, ref _audioQueueDepth);
@@ -529,16 +577,19 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
                 Logger.Log($"LIBAV_SINK_ENCODER_DISPOSE_FAIL_DURING_FAILURE type={disposeEx.GetType().Name} msg={disposeEx.Message}");
             }
 
-            try
+            if (shouldNotify)
             {
-                OnEncodingFailed?.Invoke(ex);
-            }
-            catch (Exception callbackEx)
-            {
-                // The callback boundary stays nonthrowing so the original encoder
-                // failure survives, but a faulting subscriber leaves evidence.
-                Logger.Log(
-                    $"LIBAV_SINK_FATAL_CALLBACK_FAIL type={callbackEx.GetType().Name} msg='{callbackEx.Message}'");
+                try
+                {
+                    OnEncodingFailed?.Invoke(ex);
+                }
+                catch (Exception callbackEx)
+                {
+                    // The callback boundary stays nonthrowing so the original encoder
+                    // failure survives, but a faulting subscriber leaves evidence.
+                    Logger.Log(
+                        $"LIBAV_SINK_FATAL_CALLBACK_FAIL type={callbackEx.GetType().Name} msg='{callbackEx.Message}'");
+                }
             }
         }
     }
@@ -789,14 +840,18 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
                     verificationCompleted: true);
             }
 
-            var hdrValidationTask = HdrValidationRunner.RunAsync(
-                context,
-                outputPath,
-                CancellationToken.None);
-            var hdrValidationCompleted = await Task.WhenAny(
-                hdrValidationTask,
-                Task.Delay((int)Math.Min(int.MaxValue, remainingValidationMs))).ConfigureAwait(false);
-            if (!ReferenceEquals(hdrValidationCompleted, hdrValidationTask))
+            using var hdrValidationCts = new CancellationTokenSource(
+                TimeSpan.FromMilliseconds(Math.Min(int.MaxValue, remainingValidationMs)));
+            bool validationSucceeded;
+            string validationDetail;
+            try
+            {
+                (validationSucceeded, validationDetail) = await HdrValidationRunner.RunAsync(
+                    context,
+                    outputPath,
+                    hdrValidationCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (hdrValidationCts.IsCancellationRequested)
             {
                 return CreateFinalizationFailure(
                     context,
@@ -805,8 +860,6 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
                     RecordingFailureCodes.FinalizationTimeout,
                     verificationCompleted: true);
             }
-
-            var (validationSucceeded, validationDetail) = await hdrValidationTask.ConfigureAwait(false);
 
             if (!validationSucceeded)
             {
@@ -1306,6 +1359,16 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
             return false;
         }
 
+        if (Volatile.Read(ref _gpuEncodingEnabled))
+        {
+            var rejected = Interlocked.Increment(ref _videoDropsGpuModeMismatch);
+            if (rejected == 1 || rejected % 60 == 0)
+            {
+                Logger.Log($"LIBAV_SINK_CPU_FRAME_REJECTED reason=gpu_encoding_active count={rejected}");
+            }
+            return false;
+        }
+
         if (data.Length < expectedSize)
         {
             Logger.Log($"LIBAV_SINK_VIDEO_FRAME_SHORT actual={data.Length} expected={expectedSize}");
@@ -1342,6 +1405,17 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
         if (_disposed || !_started || queue == null)
         {
             frame.Dispose();
+            return false;
+        }
+
+        if (Volatile.Read(ref _gpuEncodingEnabled))
+        {
+            frame.Dispose();
+            var rejected = Interlocked.Increment(ref _videoDropsGpuModeMismatch);
+            if (rejected == 1 || rejected % 60 == 0)
+            {
+                Logger.Log($"LIBAV_SINK_CPU_FRAME_REJECTED reason=gpu_encoding_active count={rejected}");
+            }
             return false;
         }
 

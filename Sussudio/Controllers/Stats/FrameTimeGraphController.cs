@@ -83,7 +83,7 @@ internal sealed class FrameTimeGraphController : IDisposable
         if (_disposed) return;
         if (_active == active)
         {
-            if (!active) EnsureSurfaces();
+            if (!active && EnsureSurfaces(out var created) && created) Rebuild(Stopwatch.GetTimestamp());
             return;
         }
         _active = active;
@@ -99,7 +99,7 @@ internal sealed class FrameTimeGraphController : IDisposable
 
         _pausedQpc = 0;
         _animationsEnabled = _uiSettings.AnimationsEnabled;
-        if (EnsureSurfaces())
+        if (EnsureSurfaces(out _))
         {
             Rebuild(Stopwatch.GetTimestamp());
             Drain();
@@ -113,11 +113,12 @@ internal sealed class FrameTimeGraphController : IDisposable
         if (Math.Abs(scale.ExpectedFps - _scale.ExpectedFps) < 0.001) return;
         _scale = scale;
         PublishScaleLabels();
-        if (EnsureSurfaces()) Rebuild(Stopwatch.GetTimestamp());
+        if (EnsureSurfaces(out _)) Rebuild(Stopwatch.GetTimestamp());
     }
 
-    private bool EnsureSurfaces()
+    private bool EnsureSurfaces(out bool created)
     {
+        created = false;
         if (_disposed || !_context.FpsHost.IsLoaded || !_context.FrameTimeHost.IsLoaded ||
             _context.FpsHost.ActualWidth <= 1 || _context.FrameTimeHost.ActualWidth <= 1)
             return false;
@@ -128,11 +129,12 @@ internal sealed class FrameTimeGraphController : IDisposable
         _clock.InsertScalar("Seconds", 0);
         _scrollAnimation = compositor.CreateScalarKeyFrameAnimation();
         _scrollAnimation.InsertKeyFrame(0, 0);
-        _scrollAnimation.InsertKeyFrame(1, (float)(RebaseSeconds * 2), compositor.CreateLinearEasingFunction());
+        using var initialEasing = compositor.CreateLinearEasingFunction();
+        _scrollAnimation.InsertKeyFrame(1, (float)(RebaseSeconds * 2), initialEasing);
         _scrollAnimation.Duration = TimeSpan.FromSeconds(RebaseSeconds * 2);
         _fps = new GraphSurface(_context.FpsHost, compositor, _clock, FrameTimeGraphPanel.FramesPerSecond);
         _frameTime = new GraphSurface(_context.FrameTimeHost, compositor, _clock, FrameTimeGraphPanel.FrameTime);
-        Rebuild(Stopwatch.GetTimestamp());
+        created = true;
         return true;
     }
 
@@ -141,7 +143,11 @@ internal sealed class FrameTimeGraphController : IDisposable
         if (!_active || _disposed) return;
         try
         {
-            if (EnsureSurfaces()) Drain();
+            if (EnsureSurfaces(out var created))
+            {
+                if (created) Rebuild(Stopwatch.GetTimestamp());
+                Drain();
+            }
         }
         catch (Exception ex)
         {
@@ -173,7 +179,7 @@ internal sealed class FrameTimeGraphController : IDisposable
                 var sample = _history.Append(incoming.TimestampQpc, incoming.IntervalMs, flags);
                 if ((flags & PreviewFrameTimeSampleFlags.GapBefore) != 0)
                     _lastGapQpc = sample.TimestampQpc;
-                AddSample(sample, now);
+                AddSample(sample);
             }
             if (read.Count < _drainBuffer.Length) break;
         }
@@ -189,14 +195,14 @@ internal sealed class FrameTimeGraphController : IDisposable
         UpdateStatus(oldestVisible);
     }
 
-    private void AddSample(PreviewFrameTimeSample sample, long now)
+    private void AddSample(PreviewFrameTimeSample sample)
     {
         if (FrameTimeGraphGeometry.TryProjectSegment(_previous, sample, _originQpc, Stopwatch.Frequency,
             _fps!.Width, _fps.Height, _scale, FrameTimeGraphPanel.FramesPerSecond, out var fpsSegment))
-            _fps.Add(fpsSegment, sample.TimestampQpc, now);
+            _fps.Add(fpsSegment, sample.TimestampQpc);
         if (FrameTimeGraphGeometry.TryProjectSegment(_previous, sample, _originQpc, Stopwatch.Frequency,
             _frameTime!.Width, _frameTime.Height, _scale, FrameTimeGraphPanel.FrameTime, out var timeSegment))
-            _frameTime.Add(timeSegment, sample.TimestampQpc, now);
+            _frameTime.Add(timeSegment, sample.TimestampQpc);
         _previous = sample.IsCadenceSample ? sample : null;
     }
 
@@ -217,7 +223,7 @@ internal sealed class FrameTimeGraphController : IDisposable
         for (var i = 0; i < read.Count; i++)
         {
             if (_rebuildBuffer[i].TimestampQpc < oldestVisible) continue;
-            AddSample(_rebuildBuffer[i], now);
+            AddSample(_rebuildBuffer[i]);
         }
         if (_active && _animationsEnabled)
         {
@@ -253,12 +259,12 @@ internal sealed class FrameTimeGraphController : IDisposable
 
     private void OnSizeChanged(object sender, SizeChangedEventArgs args)
     {
-        if (EnsureSurfaces()) Rebuild(Stopwatch.GetTimestamp());
+        if (EnsureSurfaces(out _)) Rebuild(Stopwatch.GetTimestamp());
     }
 
     private void OnLoaded(object sender, RoutedEventArgs args)
     {
-        if (!EnsureSurfaces()) return;
+        if (!EnsureSurfaces(out _)) return;
         Rebuild(Stopwatch.GetTimestamp());
         if (_active) _timer.Start();
     }
@@ -275,7 +281,7 @@ internal sealed class FrameTimeGraphController : IDisposable
         {
             if (_disposed) return;
             _animationsEnabled = _uiSettings.AnimationsEnabled;
-            if (EnsureSurfaces()) Rebuild(Stopwatch.GetTimestamp());
+            if (EnsureSurfaces(out _)) Rebuild(Stopwatch.GetTimestamp());
         });
     }
 
@@ -385,9 +391,8 @@ internal sealed class FrameTimeGraphController : IDisposable
             }
         }
 
-        public void Add(FrameTimeGraphSegment segment, long timestamp, long now)
+        public void Add(FrameTimeGraphSegment segment, long timestamp)
         {
-            RemoveBefore(now - (long)(Stopwatch.Frequency * PreviewFrameTimeHistory.WindowSeconds));
             if (ActiveCount == _activeSlots.Length) RemoveFirst();
             var slotIndex = _freeCount > 0 ? _freeSlots[--_freeCount] : _createdCount++;
             ref var slot = ref _slots[slotIndex];

@@ -414,18 +414,19 @@ public sealed class MfSourceReaderVideoCapture : IAsyncDisposable
         var fps = selectedMode.Fps;
         var description = selectedMode.Description;
 
-        if (MfInteropHelpers.TryGetGuid(actualMediaType, ref MfGuids.MF_MT_SUBTYPE, out var actualSubtype))
+        var actualAttributes = (IMFAttributes)actualMediaType;
+        if (MfInteropHelpers.TryGetGuid(actualAttributes, ref MfGuids.MF_MT_SUBTYPE, out var actualSubtype))
         {
             subtype = actualSubtype;
         }
 
-        if (TryGetFrameSize(actualMediaType, out var actualWidth, out var actualHeight))
+        if (TryGetFrameSize(actualAttributes, out var actualWidth, out var actualHeight))
         {
             width = actualWidth;
             height = actualHeight;
         }
 
-        if (TryGetFrameRate(actualMediaType, out var actualFpsNumerator, out var actualFpsDenominator) &&
+        if (TryGetFrameRate(actualAttributes, out var actualFpsNumerator, out var actualFpsDenominator) &&
             actualFpsDenominator > 0)
         {
             fps = (double)actualFpsNumerator / actualFpsDenominator;
@@ -472,30 +473,15 @@ public sealed class MfSourceReaderVideoCapture : IAsyncDisposable
         }
     }
 
-    private string ResolveNativeInputFormatName(
+    private static string ResolveNativeInputFormatName(
         SourceReaderNegotiatedMode mode,
         SourceNegotiationMode negotiationMode)
     {
-        var nativeFormatName = SubtypeGuidToName(mode.Subtype);
-        if (negotiationMode == SourceNegotiationMode.Standard)
-        {
-            // Bandwidth heuristic: raw uncompressed NV12/YUY2 at this res+fps may exceed USB 3.0 (~5 Gbps).
-            // If so, the device must be delivering compressed (MJPG) regardless of what MF negotiated.
-            var rawBitsPerSecond = (double)mode.Width * mode.Height * 1.5 * mode.Fps * 8;
-            const double usb30BandwidthBits = 5e9;
-            if (rawBitsPerSecond > usb30BandwidthBits &&
-                !string.Equals(nativeFormatName, "MJPG", StringComparison.OrdinalIgnoreCase))
-            {
-                Logger.Log($"MF_NATIVE_FORMAT_OVERRIDE negotiated={nativeFormatName} raw_bps={rawBitsPerSecond:0} usb_bps={usb30BandwidthBits:0} => MJPG");
-                nativeFormatName = "MJPG";
-            }
-        }
-        else
-        {
-            nativeFormatName = "MJPG";
-        }
-
-        return nativeFormatName;
+        // Standard mode sets MF_READWRITE_DISABLE_CONVERTERS=1, so the negotiated
+        // subtype IS the native camera subtype (including 4K60 P010/NV12 over USB 3.2 Gen 2 / PCIe).
+        return negotiationMode == SourceNegotiationMode.Standard
+            ? SubtypeGuidToName(mode.Subtype)
+            : "MJPG";
     }
 
     private void CommitInitializedRuntimeState(
@@ -635,75 +621,86 @@ public sealed class MfSourceReaderVideoCapture : IAsyncDisposable
                     $"No video capture devices were reported while opening '{targetSymbolicLink}'.");
             }
 
-            for (var i = 0; i < activateCount; i++)
+            var nextUnreleasedIndex = 0;
+            try
             {
-                var activatePtr = Marshal.ReadIntPtr(activateArrayPtr, i * IntPtr.Size);
-                if (activatePtr == IntPtr.Zero)
+                for (var i = 0; i < activateCount; i++)
                 {
-                    continue;
-                }
-
-                IMFActivate? activate = null;
-                var rawReleased = false;
-                try
-                {
-                    activate = (IMFActivate)Marshal.GetObjectForIUnknown(activatePtr);
-                    _ = Marshal.Release(activatePtr);
-                    rawReleased = true;
-
-                    MfInteropHelpers.TryReadAllocatedString(
-                        activate,
-                        ref MfGuids.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
-                        out var link);
-                    if (!string.IsNullOrWhiteSpace(link))
+                    var activatePtr = Marshal.ReadIntPtr(activateArrayPtr, i * IntPtr.Size);
+                    if (activatePtr == IntPtr.Zero)
                     {
-                        candidates.Add(link);
-                    }
-
-                    if (!MfInteropHelpers.MatchesSymbolicLink(targetSymbolicLink, link))
-                    {
+                        nextUnreleasedIndex = i + 1;
                         continue;
                     }
 
-                    var mediaSourceIid = typeof(IMFMediaSource).GUID;
-                    MfInteropHelpers.ThrowIfFailed(
-                        activate.ActivateObject(ref mediaSourceIid, out var activated),
-                        "IMFActivate.ActivateObject(IMFMediaSource)");
-
-                    if (activated is IMFMediaSource source)
+                    IMFActivate? activate = null;
+                    var rawReleased = false;
+                    try
                     {
-                        ReleaseRemainingActivateObjects(activateArrayPtr, activateCount, i + 1);
-                        return source;
-                    }
+                        activate = (IMFActivate)Marshal.GetObjectForIUnknown(activatePtr);
+                        _ = Marshal.Release(activatePtr);
+                        rawReleased = true;
+                        nextUnreleasedIndex = i + 1;
 
-                    if (activated != null && Marshal.IsComObject(activated))
-                    {
-                        _ = Marshal.ReleaseComObject(activated);
-                    }
-
-                    throw new InvalidOperationException(
-                        $"Activated object for '{link}' does not implement IMFMediaSource.");
-                }
-                finally
-                {
-                    if (!rawReleased)
-                    {
-                        try
+                        MfInteropHelpers.TryReadAllocatedString(
+                            (IMFAttributes)activate,
+                            ref MfGuids.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                            out var link);
+                        if (!string.IsNullOrWhiteSpace(link))
                         {
-                            _ = Marshal.Release(activatePtr);
+                            candidates.Add(link);
                         }
-                        catch (Exception releaseEx)
-                        {
-                            // The activation leaks either way; record why so a leaked
-                            // handle is traceable to this failure path.
-                            Logger.Log(
-                                $"MF_ACTIVATE_RELEASE_FAIL stage=activation_cleanup type={releaseEx.GetType().Name} " +
-                                $"hr=0x{releaseEx.HResult:X8} msg='{releaseEx.Message}'");
-                        }
-                    }
 
-                    MfInteropHelpers.ReleaseComObject(ref activate);
+                        if (!MfInteropHelpers.MatchesSymbolicLink(targetSymbolicLink, link))
+                        {
+                            continue;
+                        }
+
+                        var mediaSourceIid = typeof(IMFMediaSource).GUID;
+                        MfInteropHelpers.ThrowIfFailed(
+                            activate.ActivateObject(ref mediaSourceIid, out var activated),
+                            "IMFActivate.ActivateObject(IMFMediaSource)");
+
+                        if (activated is IMFMediaSource source)
+                        {
+                            return source;
+                        }
+
+                        if (activated != null && Marshal.IsComObject(activated))
+                        {
+                            _ = Marshal.ReleaseComObject(activated);
+                        }
+
+                        throw new InvalidOperationException(
+                            $"Activated object for '{link}' does not implement IMFMediaSource.");
+                    }
+                    finally
+                    {
+                        if (!rawReleased)
+                        {
+                            try
+                            {
+                                _ = Marshal.Release(activatePtr);
+                            }
+                            catch (Exception releaseEx)
+                            {
+                                // The activation leaks either way; record why so a leaked
+                                // handle is traceable to this failure path.
+                                Logger.Log(
+                                    $"MF_ACTIVATE_RELEASE_FAIL stage=activation_cleanup type={releaseEx.GetType().Name} " +
+                                    $"hr=0x{releaseEx.HResult:X8} msg='{releaseEx.Message}'");
+                            }
+
+                            nextUnreleasedIndex = i + 1;
+                        }
+
+                        MfInteropHelpers.ReleaseComObject(ref activate);
+                    }
                 }
+            }
+            finally
+            {
+                ReleaseRemainingActivateObjects(activateArrayPtr, activateCount, nextUnreleasedIndex);
             }
 
             var candidateSummary = candidates.Count > 0
@@ -772,78 +769,87 @@ public sealed class MfSourceReaderVideoCapture : IAsyncDisposable
         var subtypeSummary = new Dictionary<string, int>();
         var requestedSubtypeName = SubtypeGuidToName(requestedSubtype);
 
-        for (var index = 0; ; index++)
+        try
         {
-            IMFMediaType? nativeType = null;
-            try
+            for (var index = 0; ; index++)
             {
-                var hr = reader.GetNativeMediaType(
-                    MfConstants.MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-                    index,
-                    out nativeType);
-                if (hr == MfHResults.MF_E_NO_MORE_TYPES)
+                IMFMediaType? nativeType = null;
+                try
                 {
-                    break;
+                    var hr = reader.GetNativeMediaType(
+                        MfConstants.MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                        index,
+                        out nativeType);
+                    if (hr == MfHResults.MF_E_NO_MORE_TYPES)
+                    {
+                        break;
+                    }
+
+                    MfInteropHelpers.ThrowIfFailed(hr, $"IMFSourceReader.GetNativeMediaType(index={index})");
+                    if (nativeType == null)
+                    {
+                        continue;
+                    }
+
+                    totalNativeTypes++;
+                    var nativeAttributes = (IMFAttributes)nativeType;
+                    var hasSubtype = MfInteropHelpers.TryGetGuid(nativeAttributes, ref MfGuids.MF_MT_SUBTYPE, out var subtype);
+                    var subtypeName = hasSubtype ? SubtypeGuidToName(subtype) : "unknown";
+
+                    if (!subtypeSummary.ContainsKey(subtypeName))
+                        subtypeSummary[subtypeName] = 0;
+                    subtypeSummary[subtypeName]++;
+
+                    TryGetFrameSize(nativeAttributes, out var nWidth, out var nHeight);
+                    var nFps = TryGetFrameRate(nativeAttributes, out var nNum, out var nDen) && nDen > 0
+                        ? (double)nNum / nDen : 0;
+
+                    if (hasSubtype && subtype == requestedSubtype)
+                    {
+                        requestedSubtypeCount++;
+                        Logger.Log($"MF_SOURCE_READER_NATIVE_{requestedSubtypeName} index={index} {nWidth}x{nHeight}@{nFps:0.###}");
+                    }
+
+                    if (!hasSubtype || subtype != requestedSubtype)
+                    {
+                        continue;
+                    }
+
+                    var width = nWidth;
+                    var height = nHeight;
+                    if (width != requestedWidth || height != requestedHeight)
+                    {
+                        continue;
+                    }
+
+                    var delta = Math.Abs(nFps - requestedFps);
+
+                    if (delta < bestFpsDelta)
+                    {
+                        MfInteropHelpers.ReleaseComObject(ref bestType);
+                        bestType = nativeType;
+                        nativeType = null;
+                        bestFpsDelta = delta;
+                        selectedMode = new SourceReaderNegotiatedMode(
+                            subtype,
+                            width,
+                            height,
+                            nFps > 0 ? nFps : requestedFps,
+                            nFps > 0
+                                ? $"{requestedSubtypeName} {width}x{height}@{nFps:0.###}"
+                                : $"{requestedSubtypeName} {width}x{height}");
+                    }
                 }
-
-                MfInteropHelpers.ThrowIfFailed(hr, $"IMFSourceReader.GetNativeMediaType(index={index})");
-                if (nativeType == null)
+                finally
                 {
-                    continue;
-                }
-
-                totalNativeTypes++;
-                var hasSubtype = MfInteropHelpers.TryGetGuid(nativeType, ref MfGuids.MF_MT_SUBTYPE, out var subtype);
-                var subtypeName = hasSubtype ? SubtypeGuidToName(subtype) : "unknown";
-
-                if (!subtypeSummary.ContainsKey(subtypeName))
-                    subtypeSummary[subtypeName] = 0;
-                subtypeSummary[subtypeName]++;
-
-                TryGetFrameSize(nativeType, out var nWidth, out var nHeight);
-                var nFps = TryGetFrameRate(nativeType, out var nNum, out var nDen) && nDen > 0
-                    ? (double)nNum / nDen : 0;
-
-                if (hasSubtype && subtype == requestedSubtype)
-                {
-                    requestedSubtypeCount++;
-                    Logger.Log($"MF_SOURCE_READER_NATIVE_{requestedSubtypeName} index={index} {nWidth}x{nHeight}@{nFps:0.###}");
-                }
-
-                if (!hasSubtype || subtype != requestedSubtype)
-                {
-                    continue;
-                }
-
-                var width = nWidth;
-                var height = nHeight;
-                if (width != requestedWidth || height != requestedHeight)
-                {
-                    continue;
-                }
-
-                var delta = Math.Abs(nFps - requestedFps);
-
-                if (delta < bestFpsDelta)
-                {
-                    MfInteropHelpers.ReleaseComObject(ref bestType);
-                    bestType = nativeType;
-                    nativeType = null;
-                    bestFpsDelta = delta;
-                    selectedMode = new SourceReaderNegotiatedMode(
-                        subtype,
-                        width,
-                        height,
-                        nFps > 0 ? nFps : requestedFps,
-                        nFps > 0
-                            ? $"{requestedSubtypeName} {width}x{height}@{nFps:0.###}"
-                            : $"{requestedSubtypeName} {width}x{height}");
+                    MfInteropHelpers.ReleaseComObject(ref nativeType);
                 }
             }
-            finally
-            {
-                MfInteropHelpers.ReleaseComObject(ref nativeType);
-            }
+        }
+        catch
+        {
+            MfInteropHelpers.ReleaseComObject(ref bestType);
+            throw;
         }
 
         var subtypeList = string.Join(", ", subtypeSummary.Select(kv => $"{kv.Key}={kv.Value}"));
@@ -899,25 +905,27 @@ public sealed class MfSourceReaderVideoCapture : IAsyncDisposable
                 convertedType.SetGUID(ref MfGuids.MF_MT_SUBTYPE, ref requestedOutputSubtype),
                 $"IMFMediaType.SetGUID(MF_MT_SUBTYPE,{SubtypeGuidToName(requestedOutputSubtype)})");
 
-            if (MfInteropHelpers.TryGetUInt64(nativeType, ref MfGuids.MF_MT_FRAME_SIZE, out var frameSize))
+            var nativeAttributes = (IMFAttributes)nativeType;
+            var convertedAttributes = (IMFAttributes)convertedType;
+            if (MfInteropHelpers.TryGetUInt64(nativeAttributes, ref MfGuids.MF_MT_FRAME_SIZE, out var frameSize))
             {
                 MfInteropHelpers.ThrowIfFailed(
                     convertedType.SetUINT64(ref MfGuids.MF_MT_FRAME_SIZE, frameSize),
                     "IMFMediaType.SetUINT64(MF_MT_FRAME_SIZE)");
             }
 
-            if (MfInteropHelpers.TryGetUInt64(nativeType, ref MfGuids.MF_MT_FRAME_RATE, out var frameRate))
+            if (MfInteropHelpers.TryGetUInt64(nativeAttributes, ref MfGuids.MF_MT_FRAME_RATE, out var frameRate))
             {
                 MfInteropHelpers.ThrowIfFailed(
                     convertedType.SetUINT64(ref MfGuids.MF_MT_FRAME_RATE, frameRate),
                     "IMFMediaType.SetUINT64(MF_MT_FRAME_RATE)");
             }
 
-            CopyOptionalUInt64(nativeType, convertedType, ref MfGuids.MF_MT_FRAME_RATE_RANGE_MIN);
-            CopyOptionalUInt64(nativeType, convertedType, ref MfGuids.MF_MT_FRAME_RATE_RANGE_MAX);
-            CopyOptionalUInt64(nativeType, convertedType, ref MfGuids.MF_MT_PIXEL_ASPECT_RATIO);
-            CopyOptionalUInt32(nativeType, convertedType, ref MfGuids.MF_MT_INTERLACE_MODE);
-            CopyOptionalUInt32(nativeType, convertedType, ref MfGuids.MF_MT_ALL_SAMPLES_INDEPENDENT);
+            CopyOptionalUInt64(nativeAttributes, convertedAttributes, ref MfGuids.MF_MT_FRAME_RATE_RANGE_MIN);
+            CopyOptionalUInt64(nativeAttributes, convertedAttributes, ref MfGuids.MF_MT_FRAME_RATE_RANGE_MAX);
+            CopyOptionalUInt64(nativeAttributes, convertedAttributes, ref MfGuids.MF_MT_PIXEL_ASPECT_RATIO);
+            CopyOptionalUInt32(nativeAttributes, convertedAttributes, ref MfGuids.MF_MT_INTERLACE_MODE);
+            CopyOptionalUInt32(nativeAttributes, convertedAttributes, ref MfGuids.MF_MT_ALL_SAMPLES_INDEPENDENT);
 
             selectedMode = selectedMode with
             {
@@ -1069,6 +1077,7 @@ public sealed class MfSourceReaderVideoCapture : IAsyncDisposable
     {
         await StopAsync().ConfigureAwait(false);
 
+        bool releaseStartup;
         lock (_sync)
         {
             _isInitialized = false;
@@ -1083,140 +1092,148 @@ public sealed class MfSourceReaderVideoCapture : IAsyncDisposable
             _nativeInputFormat = "unknown";
             _negotiatedFormat = "unknown";
             Interlocked.Exchange(ref _fatalErrorSignaled, 0);
+            releaseStartup = _startupHeld;
+            _startupHeld = false;
         }
 
-        if (_startupHeld)
+        if (releaseStartup)
         {
             MfInteropHelpers.ReleaseStartupReference();
-            _startupHeld = false;
         }
     }
 
     private void ReadLoop(RawFrameCallback? onFrame, DualFrameCallback? onDualFrame, CancellationToken ct)
     {
+        var previousPriority = Thread.CurrentThread.Priority;
         Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
-
-        // On uncompressed paths this is the only capture-side thread, and frame
-        // delivery (including every consumer's synchronous copy) runs inline on
-        // it while the MF buffer is locked — so it must stay scheduled ahead of
-        // game threads or frames are lost at the source.
-        using var mmcss = MmcssThreadRegistration.TryRegister(
-            _readLoopMmcssTask,
-            _readLoopMmcssPriority,
-            message => Logger.Log(message));
-
-        // The read loop runs on a thread-pool thread, so the registration is disposed when the loop exits and the
-        // pool thread stops being reported as the capture thread.
-        using var hotThread = HotThreads.Register("capture.read", mmcss is not null);
-        var telemetry = new MfReadLoopTelemetry();
-
-        while (!ct.IsCancellationRequested)
+        try
         {
-            IMFSourceReader? reader;
-            lock (_sync)
-            {
-                reader = _sourceReader;
-            }
+            // On uncompressed paths this is the only capture-side thread, and frame
+            // delivery (including every consumer's synchronous copy) runs inline on
+            // it while the MF buffer is locked — so it must stay scheduled ahead of
+            // game threads or frames are lost at the source.
+            using var mmcss = MmcssThreadRegistration.TryRegister(
+                _readLoopMmcssTask,
+                _readLoopMmcssPriority,
+                message => Logger.Log(message));
 
-            if (reader == null)
-            {
-                break;
-            }
+            // The read loop runs on a thread-pool thread, so the registration is disposed when the loop exits and the
+            // pool thread stops being reported as the capture thread.
+            using var hotThread = HotThreads.Register("capture.read", mmcss is not null);
+            var telemetry = new MfReadLoopTelemetry();
 
-            IMFSample? sample = null;
-            var readSampleSucceeded = false;
-            try
+            while (!ct.IsCancellationRequested)
             {
-                var readStartedTickMs = Environment.TickCount64;
-                telemetry.BeginReadSample();
-                Volatile.Write(ref _isReadSampleOutstanding, 1);
-                Interlocked.Exchange(ref _readSampleOutstandingStartTickMs, readStartedTickMs);
+                IMFSourceReader? reader;
+                lock (_sync)
+                {
+                    reader = _sourceReader;
+                }
 
-                int hr;
-                int flags;
-                long mfTimestamp100ns;
+                if (reader == null)
+                {
+                    break;
+                }
+
+                IMFSample? sample = null;
+                var readSampleSucceeded = false;
                 try
                 {
-                    hr = reader.ReadSample(
-                        MfConstants.MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-                        0,
-                        out _,
-                        out flags,
-                        out mfTimestamp100ns,
-                        out sample);
-                }
-                finally
-                {
-                    Interlocked.Exchange(ref _readSampleOutstandingStartTickMs, 0);
-                    Volatile.Write(ref _isReadSampleOutstanding, 0);
-                }
+                    var readStartedTickMs = Environment.TickCount64;
+                    telemetry.BeginReadSample();
+                    Volatile.Write(ref _isReadSampleOutstanding, 1);
+                    Interlocked.Exchange(ref _readSampleOutstandingStartTickMs, readStartedTickMs);
 
-                if (ct.IsCancellationRequested)
+                    int hr;
+                    int flags;
+                    long mfTimestamp100ns;
+                    try
+                    {
+                        hr = reader.ReadSample(
+                            MfConstants.MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                            0,
+                            out _,
+                            out flags,
+                            out mfTimestamp100ns,
+                            out sample);
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _readSampleOutstandingStartTickMs, 0);
+                        Volatile.Write(ref _isReadSampleOutstanding, 0);
+                    }
+
+                    if (ct.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
+                    MfInteropHelpers.ThrowIfFailed(hr, "IMFSourceReader.ReadSample");
+                    readSampleSucceeded = true;
+
+                    if ((flags & MfConstants.MF_SOURCE_READERF_ENDOFSTREAM) != 0)
+                    {
+                        Logger.Log("MF_SOURCE_READER_EOS reached end-of-stream.");
+                        SignalFatalError(new InvalidOperationException(
+                            "The video source reached end-of-stream unexpectedly while capture was active."));
+                        break;
+                    }
+
+                    if (sample == null)
+                    {
+                        Interlocked.Increment(ref _framesDropped);
+                        continue;
+                    }
+
+                    var arrivalTick = Stopwatch.GetTimestamp();
+                    telemetry.OnSampleArrived(arrivalTick, mfTimestamp100ns);
+                    if (mfTimestamp100ns > 0)
+                    {
+                        TrackSourceCadence(mfTimestamp100ns);
+                    }
+
+                    var deliverStartTick = Stopwatch.GetTimestamp();
+                    try
+                    {
+                        DeliverFrame(sample, onFrame, onDualFrame, arrivalTick);
+                    }
+                    finally
+                    {
+                        telemetry.OnDelivered(deliverStartTick, arrivalTick);
+                    }
+
+                    Interlocked.Exchange(ref _lastFrameDeliveredTickMs, Environment.TickCount64);
+                    Interlocked.Increment(ref _framesDelivered);
+                }
+                catch (OperationCanceledException)
                 {
                     break;
                 }
-
-                MfInteropHelpers.ThrowIfFailed(hr, "IMFSourceReader.ReadSample");
-                readSampleSucceeded = true;
-
-                if ((flags & MfConstants.MF_SOURCE_READERF_ENDOFSTREAM) != 0)
-                {
-                    Logger.Log("MF_SOURCE_READER_EOS reached end-of-stream.");
-                    SignalFatalError(new InvalidOperationException(
-                        "The video source reached end-of-stream unexpectedly while capture was active."));
-                    break;
-                }
-
-                if (sample == null)
+                catch (Exception ex)
                 {
                     Interlocked.Increment(ref _framesDropped);
-                    continue;
-                }
+                    PerfMetrics.CaptureReadErrors.Increment();
+                    Logger.Log(
+                        "MF_SOURCE_READER_FRAME_ERROR " +
+                        $"type={ex.GetType().Name} " +
+                        $"hr=0x{ex.HResult:X8} " +
+                        $"msg={ex.Message}");
 
-                var arrivalTick = Stopwatch.GetTimestamp();
-                telemetry.OnSampleArrived(arrivalTick, mfTimestamp100ns);
-                if (mfTimestamp100ns > 0)
-                {
-                    TrackSourceCadence(mfTimestamp100ns);
-                }
-
-                var deliverStartTick = Stopwatch.GetTimestamp();
-                try
-                {
-                    DeliverFrame(sample, onFrame, onDualFrame, arrivalTick);
+                    if (!readSampleSucceeded || Volatile.Read(ref _strictD3DOutputRequired))
+                    {
+                        SignalFatalError(ex);
+                        break;
+                    }
                 }
                 finally
                 {
-                    telemetry.OnDelivered(deliverStartTick, arrivalTick);
-                }
-
-                Interlocked.Exchange(ref _lastFrameDeliveredTickMs, Environment.TickCount64);
-                Interlocked.Increment(ref _framesDelivered);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                Interlocked.Increment(ref _framesDropped);
-                PerfMetrics.CaptureReadErrors.Increment();
-                Logger.Log(
-                    "MF_SOURCE_READER_FRAME_ERROR " +
-                    $"type={ex.GetType().Name} " +
-                    $"hr=0x{ex.HResult:X8} " +
-                    $"msg={ex.Message}");
-
-                if (!readSampleSucceeded || Volatile.Read(ref _strictD3DOutputRequired))
-                {
-                    SignalFatalError(ex);
-                    break;
+                    MfInteropHelpers.ReleaseComObject(ref sample);
                 }
             }
-            finally
-            {
-                MfInteropHelpers.ReleaseComObject(ref sample);
-            }
+        }
+        finally
+        {
+            Thread.CurrentThread.Priority = previousPriority;
         }
     }
 

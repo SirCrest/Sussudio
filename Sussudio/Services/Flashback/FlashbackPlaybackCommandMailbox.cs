@@ -44,6 +44,8 @@ internal sealed class FlashbackPlaybackCommandMailbox
 
     internal sealed class Generation
     {
+        private int _completed;
+
         internal Generation(Channel<Command> channel)
         {
             Channel = channel;
@@ -51,6 +53,8 @@ internal sealed class FlashbackPlaybackCommandMailbox
 
         internal Channel<Command> Channel { get; }
         internal ChannelReader<Command> Reader => Channel.Reader;
+        internal bool IsCompleted => Volatile.Read(ref _completed) != 0;
+        internal void MarkCompleted() => Volatile.Write(ref _completed, 1);
     }
 
     internal enum EnqueueDisposition
@@ -359,6 +363,7 @@ internal sealed class FlashbackPlaybackCommandMailbox
 
     internal void Complete(Generation generation)
     {
+        generation.MarkCompleted();
         try
         {
             generation.Channel.Writer.TryComplete();
@@ -445,17 +450,7 @@ internal sealed class FlashbackPlaybackCommandMailbox
     }
 
     private static bool IsOpenForDropRetry(Generation generation)
-    {
-        try
-        {
-            var canWrite = generation.Channel.Writer.WaitToWriteAsync();
-            return !canWrite.IsCompletedSuccessfully || canWrite.Result;
-        }
-        catch (Exception ex) when (ex is ChannelClosedException or InvalidOperationException)
-        {
-            return false;
-        }
-    }
+        => !generation.IsCompleted && !generation.Reader.Completion.IsCompleted;
 
     private bool TryDropOldest(Generation generation, out Command droppedCommand)
     {

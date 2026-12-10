@@ -294,11 +294,50 @@ internal interface IMFAttributes
     int CopyAllItems(IMFAttributes pDest);
 }
 
+/// <summary>
+/// Flattened IMFMediaType COM interface - does NOT use C# interface inheritance.
+/// .NET COM interop omits base-interface methods from derived COM vtables, so
+/// slots 3-32 are declared inline for the 30 inherited IMFAttributes methods
+/// before IMFMediaType's 5 methods at slots 33-37.
+/// </summary>
 [ComImport]
 [Guid("44ae0fa8-ea31-4109-8d2e-4cae4997c555")]
 [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-internal interface IMFMediaType : IMFAttributes
+internal interface IMFMediaType
 {
+    // IMFAttributes vtable slots 3-32 (30 methods)
+    [PreserveSig] int GetItem(ref Guid guidKey, IntPtr pValue);
+    [PreserveSig] int GetItemType(ref Guid guidKey, out int pType);
+    [PreserveSig] int CompareItem(ref Guid guidKey, IntPtr value, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+    [PreserveSig] int Compare(IMFAttributes pTheirs, int matchType, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+    [PreserveSig] int GetUINT32(ref Guid guidKey, out int punValue);
+    [PreserveSig] int GetUINT64(ref Guid guidKey, out ulong punValue);
+    [PreserveSig] int GetDouble(ref Guid guidKey, out double pfValue);
+    [PreserveSig] int GetGUID(ref Guid guidKey, out Guid pguidValue);
+    [PreserveSig] int GetStringLength(ref Guid guidKey, out int pcchLength);
+    [PreserveSig] int GetString(ref Guid guidKey, [MarshalAs(UnmanagedType.LPWStr)] StringBuilder pwszValue, int cchBufSize, out int pcchLength);
+    [PreserveSig] int GetAllocatedString(ref Guid guidKey, out IntPtr ppwszValue, out int pcchLength);
+    [PreserveSig] int GetBlobSize(ref Guid guidKey, out int pcbBlobSize);
+    [PreserveSig] int GetBlob(ref Guid guidKey, IntPtr pBuf, int cbBufSize, out int pcbBlobSize);
+    [PreserveSig] int GetAllocatedBlob(ref Guid guidKey, out IntPtr ppBuf, out int pcbSize);
+    [PreserveSig] int GetUnknown(ref Guid guidKey, ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
+    [PreserveSig] int SetItem(ref Guid guidKey, IntPtr value);
+    [PreserveSig] int DeleteItem(ref Guid guidKey);
+    [PreserveSig] int DeleteAllItems();
+    [PreserveSig] int SetUINT32(ref Guid guidKey, int unValue);
+    [PreserveSig] int SetUINT64(ref Guid guidKey, ulong unValue);
+    [PreserveSig] int SetDouble(ref Guid guidKey, double fValue);
+    [PreserveSig] int SetGUID(ref Guid guidKey, ref Guid guidValue);
+    [PreserveSig] int SetString(ref Guid guidKey, [MarshalAs(UnmanagedType.LPWStr)] string wszValue);
+    [PreserveSig] int SetBlob(ref Guid guidKey, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 2)] byte[] pBuf, int cbBufSize);
+    [PreserveSig] int SetUnknown(ref Guid guidKey, [MarshalAs(UnmanagedType.IUnknown)] object? pUnknown);
+    [PreserveSig] int LockStore();
+    [PreserveSig] int UnlockStore();
+    [PreserveSig] int GetCount(out int pcItems);
+    [PreserveSig] int GetItemByIndex(int unIndex, out Guid pguidKey, IntPtr pValue);
+    [PreserveSig] int CopyAllItems(IMFAttributes pDest);
+
+    // IMFMediaType vtable slots 33-37
     [PreserveSig]
     int GetMajorType(out Guid pguidMajorType);
 
@@ -315,11 +354,50 @@ internal interface IMFMediaType : IMFAttributes
     int FreeRepresentation(Guid guidRepresentation, IntPtr pvRepresentation);
 }
 
+/// <summary>
+/// Flattened IMFActivate COM interface - does NOT use C# interface inheritance.
+/// Explicitly reserves vtable slots 3-32 for the 30 inherited IMFAttributes methods
+/// so ActivateObject/ShutdownObject/DetachObject dispatch to slots 33-35 instead of
+/// IMFAttributes::GetItem at slot 3.
+/// </summary>
 [ComImport]
 [Guid("7FEE9E9A-4A89-47A6-899C-B6A53A70FB67")]
 [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-internal interface IMFActivate : IMFAttributes
+internal interface IMFActivate
 {
+    // IMFAttributes vtable slots 3-32 (30 methods). Use (IMFAttributes)activate for attribute access.
+    [PreserveSig] int _Attr_GetItem(ref Guid guidKey, IntPtr pValue);
+    [PreserveSig] int _Attr_GetItemType(ref Guid guidKey, out int pType);
+    [PreserveSig] int _Attr_CompareItem(ref Guid guidKey, IntPtr value, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+    [PreserveSig] int _Attr_Compare(IMFAttributes pTheirs, int matchType, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+    [PreserveSig] int _Attr_GetUINT32(ref Guid guidKey, out int punValue);
+    [PreserveSig] int _Attr_GetUINT64(ref Guid guidKey, out ulong punValue);
+    [PreserveSig] int _Attr_GetDouble(ref Guid guidKey, out double pfValue);
+    [PreserveSig] int _Attr_GetGUID(ref Guid guidKey, out Guid pguidValue);
+    [PreserveSig] int _Attr_GetStringLength(ref Guid guidKey, out int pcchLength);
+    [PreserveSig] int _Attr_GetString(ref Guid guidKey, [MarshalAs(UnmanagedType.LPWStr)] StringBuilder pwszValue, int cchBufSize, out int pcchLength);
+    [PreserveSig] int _Attr_GetAllocatedString(ref Guid guidKey, out IntPtr ppwszValue, out int pcchLength);
+    [PreserveSig] int _Attr_GetBlobSize(ref Guid guidKey, out int pcbBlobSize);
+    [PreserveSig] int _Attr_GetBlob(ref Guid guidKey, IntPtr pBuf, int cbBufSize, out int pcbBlobSize);
+    [PreserveSig] int _Attr_GetAllocatedBlob(ref Guid guidKey, out IntPtr ppBuf, out int pcbSize);
+    [PreserveSig] int _Attr_GetUnknown(ref Guid guidKey, ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
+    [PreserveSig] int _Attr_SetItem(ref Guid guidKey, IntPtr value);
+    [PreserveSig] int _Attr_DeleteItem(ref Guid guidKey);
+    [PreserveSig] int _Attr_DeleteAllItems();
+    [PreserveSig] int _Attr_SetUINT32(ref Guid guidKey, int unValue);
+    [PreserveSig] int _Attr_SetUINT64(ref Guid guidKey, ulong unValue);
+    [PreserveSig] int _Attr_SetDouble(ref Guid guidKey, double fValue);
+    [PreserveSig] int _Attr_SetGUID(ref Guid guidKey, ref Guid guidValue);
+    [PreserveSig] int _Attr_SetString(ref Guid guidKey, [MarshalAs(UnmanagedType.LPWStr)] string wszValue);
+    [PreserveSig] int _Attr_SetBlob(ref Guid guidKey, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 2)] byte[] pBuf, int cbBufSize);
+    [PreserveSig] int _Attr_SetUnknown(ref Guid guidKey, [MarshalAs(UnmanagedType.IUnknown)] object? pUnknown);
+    [PreserveSig] int _Attr_LockStore();
+    [PreserveSig] int _Attr_UnlockStore();
+    [PreserveSig] int _Attr_GetCount(out int pcItems);
+    [PreserveSig] int _Attr_GetItemByIndex(int unIndex, out Guid pguidKey, IntPtr pValue);
+    [PreserveSig] int _Attr_CopyAllItems(IMFAttributes pDest);
+
+    // IMFActivate vtable slots 33-35
     [PreserveSig]
     int ActivateObject(ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
 

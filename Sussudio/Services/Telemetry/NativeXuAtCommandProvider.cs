@@ -1012,7 +1012,7 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
         }
 
         var detailEntries = BuildDetailEntries(
-            aviInfo, hdrInfo, hdr2SdrState, systemInfo,
+            aviInfo, hdrInfo, hdr2SdrState,
             in results, effectiveInputSource, vicCode, vfreqHz100);
 
         detailEntries = AppendFlashAudioAnalogGainDetail(detailEntries, results.FlashAudio);
@@ -1036,7 +1036,7 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
                 Quantization = aviInfo.Quantization,
                 HdrTransferFunction = ResolveHdrTransferFunction(hdrInfo.Eotf),
                 HdrTransferCode = hdrInfo.Eotf,
-                Firmware = null,
+                Firmware = systemInfo ?? customerVersion,
                 AudioFormat = sourceAudioFormat,
                 AudioSampleRate = sourceAudioSampleRate,
                 InputSource = ResolveAudioInputSource(results.FlashAudio, sourceInputSource),
@@ -1176,7 +1176,6 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
         AviInfoFrameInfo aviInfoFrame,
         HdrMetadataInfo hdrInfo,
         byte? hdr2SdrState,
-        string? systemInfo,
         in NativeXuSnapshotCommandResults results,
         AtCommandResult effectiveInputSource,
         int? vicCode,

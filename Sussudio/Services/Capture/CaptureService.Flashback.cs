@@ -1019,10 +1019,10 @@ public partial class CaptureService
             ? (settings.UseCustomAudioInput ? settings.AudioDeviceId : (_audioDeviceId ?? _currentDevice?.AudioDeviceId))
             : null;
         var d3dManager = unifiedVideoCapture.D3DManager;
-        // When the software MJPEG decode pipeline is active, frames arrive as CPU NV12
-        // buffers (not D3D11 textures). Do not initialize hw_frames for software
-        // packets; nvenc would expect D3D11 textures and can crash in the driver.
-        var useGpuEncoding = !unifiedVideoCapture.IsSoftwareMjpegPipelineActive;
+        // When the software MJPEG decode pipeline is active or MF SourceReader fell back
+        // to CPU-only output, frames arrive as CPU NV12/P010 buffers (not D3D11 textures).
+        // Do not initialize hw_frames for CPU packets; nvenc would expect D3D11 textures.
+        var useGpuEncoding = !unifiedVideoCapture.IsSoftwareMjpegPipelineActive && unifiedVideoCapture.IsD3DOutputEnabled;
 
         var frameRateParts = ResolveCaptureDeliveryFrameRateParts(settings, frameRate);
         frameRate = frameRateParts.EffectiveFrameRate;

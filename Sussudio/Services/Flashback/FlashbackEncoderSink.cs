@@ -221,7 +221,11 @@ internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEn
             _tsFilePath = tsPath;
             _recordingOutputPath = string.Empty;
 
-            _encoder.Initialize(CreateOptions(sessionContext, tsPath));
+            var encoderOptions = CreateOptions(sessionContext, tsPath) with
+            {
+                PendingVideoFrameCount = () => Volatile.Read(ref _videoQueueDepth) + Volatile.Read(ref _gpuQueueDepth)
+            };
+            _encoder.Initialize(encoderOptions);
             InitializeStartupQueues(sessionContext);
 
             _cts = new CancellationTokenSource();
@@ -468,7 +472,7 @@ internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEn
         });
         _audioQueue = Channel.CreateBounded<AudioSamplePacket>(new BoundedChannelOptions(AudioQueueCapacity)
         {
-            SingleReader = true,
+            SingleReader = false,
             SingleWriter = false,
             FullMode = BoundedChannelFullMode.Wait
         });
@@ -476,7 +480,7 @@ internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEn
         {
             _microphoneQueue = Channel.CreateBounded<AudioSamplePacket>(new BoundedChannelOptions(AudioQueueCapacity)
             {
-                SingleReader = true,
+                SingleReader = false,
                 SingleWriter = false,
                 FullMode = BoundedChannelFullMode.Wait
             });
@@ -1568,6 +1572,11 @@ internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEn
         if (lifecycleReason != null)
         {
             return lifecycleReason;
+        }
+
+        if (Volatile.Read(ref _gpuEncodingEnabled))
+        {
+            return "gpu_encoding_active";
         }
 
         if (queue == null)

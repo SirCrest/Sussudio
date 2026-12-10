@@ -1,5 +1,9 @@
 using System;
+using System.Buffers;
 using System.Diagnostics;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Sussudio.Services.Runtime;
 
 namespace Sussudio.Services.Capture;
@@ -215,6 +219,16 @@ internal sealed class VisualCadenceTracker
 
     public Metrics GetMetrics(int maxRecentIntervals = 180)
     {
+        long sampleCount;
+        long changedFrameCount;
+        long repeatFrameCount;
+        long longestRepeatRun;
+        double lastDelta;
+        double[] outputIntervals;
+        double[] changeIntervals;
+        double[]? deltaScratch = null;
+        int deltaCount;
+
         lock (_sync)
         {
             if (_sampleCount <= 0)
@@ -222,34 +236,61 @@ internal sealed class VisualCadenceTracker
                 return Empty;
             }
 
-            var outputIntervals = RingBufferHelpers.Copy(_outputIntervalsMs, _outputIntervalCount, _outputIntervalIndex, maxRecentIntervals);
-            var changeIntervals = RingBufferHelpers.Copy(_changeIntervalsMs, _changeIntervalCount, _changeIntervalIndex, maxRecentIntervals);
-            var deltas = RingBufferHelpers.Copy(_deltaWindow, _deltaCount, _deltaIndex, WindowSize);
-            var deltaStats = ComputeStats(deltas);
-            var outputStats = ComputeStats(outputIntervals);
-            var changeStats = ComputeStats(changeIntervals);
-            var repeatPercent = _sampleCount > 1
-                ? _repeatFrameCount * 100.0 / Math.Max(1, _sampleCount - 1)
-                : 0;
-            var motionScore = Math.Clamp(deltaStats.Average / Math.Max(1, _sampleSize) * 100.0, 0.0, 100.0);
-            var motionConfidence = ResolveMotionConfidence(_sampleCount, deltaStats.Average, repeatPercent, changeIntervals.Length);
-
-            return new Metrics(
-                SampleCount: (int)Math.Min(int.MaxValue, _sampleCount),
-                ChangedFrameCount: _changedFrameCount,
-                RepeatFrameCount: _repeatFrameCount,
-                LongestRepeatRun: _longestRepeatRun,
-                OutputObservedFps: outputStats.Average > 0 ? 1000.0 / outputStats.Average : 0,
-                ChangeObservedFps: changeStats.Average > 0 ? 1000.0 / changeStats.Average : 0,
-                RepeatFramePercent: repeatPercent,
-                LastDelta: _lastDelta,
-                AverageDelta: deltaStats.Average,
-                P95Delta: deltaStats.P95,
-                MotionScore: motionScore,
-                MotionConfidence: motionConfidence,
-                RecentOutputIntervalsMs: outputIntervals,
-                RecentChangeIntervalsMs: changeIntervals);
+            sampleCount = _sampleCount;
+            changedFrameCount = _changedFrameCount;
+            repeatFrameCount = _repeatFrameCount;
+            longestRepeatRun = _longestRepeatRun;
+            lastDelta = _lastDelta;
+            outputIntervals = RingBufferHelpers.Copy(_outputIntervalsMs, _outputIntervalCount, _outputIntervalIndex, maxRecentIntervals);
+            changeIntervals = RingBufferHelpers.Copy(_changeIntervalsMs, _changeIntervalCount, _changeIntervalIndex, maxRecentIntervals);
+            deltaCount = _deltaCount;
+            if (deltaCount > 0)
+            {
+                deltaScratch = ArrayPool<double>.Shared.Rent(deltaCount);
+                RingBufferHelpers.CopyNewest(_deltaWindow, deltaCount, _deltaIndex, deltaScratch.AsSpan(0, deltaCount));
+            }
         }
+
+        (double Average, double P95) deltaStats;
+        if (deltaScratch != null)
+        {
+            try
+            {
+                deltaStats = ComputeStatsInPlace(deltaScratch.AsSpan(0, deltaCount));
+            }
+            finally
+            {
+                ArrayPool<double>.Shared.Return(deltaScratch);
+            }
+        }
+        else
+        {
+            deltaStats = (0, 0);
+        }
+
+        var outputAvg = ComputeAverage(outputIntervals);
+        var changeAvg = ComputeAverage(changeIntervals);
+        var repeatPercent = sampleCount > 1
+            ? repeatFrameCount * 100.0 / Math.Max(1, sampleCount - 1)
+            : 0;
+        var motionScore = Math.Clamp(deltaStats.Average / Math.Max(1, _sampleSize) * 100.0, 0.0, 100.0);
+        var motionConfidence = ResolveMotionConfidence(sampleCount, deltaStats.Average, repeatPercent, changeIntervals.Length);
+
+        return new Metrics(
+            SampleCount: (int)Math.Min(int.MaxValue, sampleCount),
+            ChangedFrameCount: changedFrameCount,
+            RepeatFrameCount: repeatFrameCount,
+            LongestRepeatRun: longestRepeatRun,
+            OutputObservedFps: outputAvg > 0 ? 1000.0 / outputAvg : 0,
+            ChangeObservedFps: changeAvg > 0 ? 1000.0 / changeAvg : 0,
+            RepeatFramePercent: repeatPercent,
+            LastDelta: lastDelta,
+            AverageDelta: deltaStats.Average,
+            P95Delta: deltaStats.P95,
+            MotionScore: motionScore,
+            MotionConfidence: motionConfidence,
+            RecentOutputIntervalsMs: outputIntervals,
+            RecentChangeIntervalsMs: changeIntervals);
     }
 
     private LumaSample SampleLumaAndCompare(
@@ -268,47 +309,119 @@ internal sealed class VisualCadenceTracker
         var sampleHeight = Math.Min(_sampleRows, cropHeight);
         var sampleX = cropX + Math.Max(0, (cropWidth - sampleWidth) / 2);
         var sampleY = cropY + Math.Max(0, (cropHeight - sampleHeight) / 2);
-        var index = 0;
+
+        var rowCopyBytes = sampleWidth * bytesPerLuma;
+        var rowStrideBytes = width * bytesPerLuma;
+        var colOffsetBytes = sampleX * bytesPerLuma;
+        var totalBytes = sampleHeight * rowCopyBytes;
+        var destSpan = destination.AsSpan(0, totalBytes);
+        var comparePrevious = previous != null && previous.Length >= totalBytes;
+        var prevSpan = comparePrevious ? previous!.AsSpan(0, totalBytes) : ReadOnlySpan<byte>.Empty;
+
         var changed = 0;
+        var destOffset = 0;
         for (var row = 0; row < sampleHeight; row++)
         {
-            var y = sampleY + row;
-            var rowOffset = y * width * bytesPerLuma;
-            for (var col = 0; col < sampleWidth; col++)
+            var srcRow = frame.Slice(((sampleY + row) * rowStrideBytes) + colOffsetBytes, rowCopyBytes);
+            srcRow.CopyTo(destSpan.Slice(destOffset, rowCopyBytes));
+            if (comparePrevious)
             {
-                var x = sampleX + col;
-                var lumaOffset = rowOffset + x * bytesPerLuma;
-                var changedPixel = false;
-                var luma = frame[lumaOffset];
-                destination[index] = luma;
-                if (previous != null && previous[index] != luma)
-                {
-                    changedPixel = true;
-                }
+                var prevRow = prevSpan.Slice(destOffset, rowCopyBytes);
+                changed += bytesPerLuma == 2
+                    ? CountChangedUInt16Pixels(srcRow, prevRow)
+                    : CountChangedBytePixels(srcRow, prevRow);
+            }
 
-                index++;
-                if (bytesPerLuma == 2)
-                {
-                    var secondLuma = lumaOffset + 1 < frame.Length
-                        ? frame[lumaOffset + 1]
-                        : (byte)0;
-                    destination[index] = secondLuma;
-                    if (previous != null && previous[index] != secondLuma)
-                    {
-                        changedPixel = true;
-                    }
+            destOffset += rowCopyBytes;
+        }
 
-                    index++;
-                }
+        return new LumaSample(totalBytes, changed);
+    }
 
-                if (changedPixel)
-                {
-                    changed++;
-                }
+    private static int CountChangedBytePixels(ReadOnlySpan<byte> current, ReadOnlySpan<byte> previous)
+    {
+        var length = current.Length;
+        var changed = 0;
+        var i = 0;
+        ref var aRef = ref MemoryMarshal.GetReference(current);
+        ref var bRef = ref MemoryMarshal.GetReference(previous);
+
+        if (Vector256.IsHardwareAccelerated && length >= Vector256<byte>.Count)
+        {
+            var vecEnd = length - (length % Vector256<byte>.Count);
+            for (; i < vecEnd; i += Vector256<byte>.Count)
+            {
+                var va = Vector256.LoadUnsafe(ref aRef, (nuint)i);
+                var vb = Vector256.LoadUnsafe(ref bRef, (nuint)i);
+                var eqMask = Vector256.Equals(va, vb).ExtractMostSignificantBits();
+                changed += BitOperations.PopCount(~eqMask);
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated && length >= Vector128<byte>.Count)
+        {
+            var vecEnd = length - (length % Vector128<byte>.Count);
+            for (; i < vecEnd; i += Vector128<byte>.Count)
+            {
+                var va = Vector128.LoadUnsafe(ref aRef, (nuint)i);
+                var vb = Vector128.LoadUnsafe(ref bRef, (nuint)i);
+                var eqMask = Vector128.Equals(va, vb).ExtractMostSignificantBits();
+                changed += BitOperations.PopCount((~eqMask) & 0xFFFFu);
             }
         }
 
-        return new LumaSample(index, changed);
+        for (; i < length; i++)
+        {
+            if (current[i] != previous[i])
+            {
+                changed++;
+            }
+        }
+
+        return changed;
+    }
+
+    private static int CountChangedUInt16Pixels(ReadOnlySpan<byte> current, ReadOnlySpan<byte> previous)
+    {
+        var curPixels = MemoryMarshal.Cast<byte, ushort>(current);
+        var prevPixels = MemoryMarshal.Cast<byte, ushort>(previous);
+        var count = curPixels.Length;
+        var changed = 0;
+        var i = 0;
+        ref var aRef = ref MemoryMarshal.GetReference(curPixels);
+        ref var bRef = ref MemoryMarshal.GetReference(prevPixels);
+
+        if (Vector256.IsHardwareAccelerated && count >= Vector256<ushort>.Count)
+        {
+            var vecEnd = count - (count % Vector256<ushort>.Count);
+            for (; i < vecEnd; i += Vector256<ushort>.Count)
+            {
+                var va = Vector256.LoadUnsafe(ref aRef, (nuint)i);
+                var vb = Vector256.LoadUnsafe(ref bRef, (nuint)i);
+                var eqMask = Vector256.Equals(va, vb).AsByte().ExtractMostSignificantBits();
+                changed += BitOperations.PopCount(~eqMask) >> 1;
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated && count >= Vector128<ushort>.Count)
+        {
+            var vecEnd = count - (count % Vector128<ushort>.Count);
+            for (; i < vecEnd; i += Vector128<ushort>.Count)
+            {
+                var va = Vector128.LoadUnsafe(ref aRef, (nuint)i);
+                var vb = Vector128.LoadUnsafe(ref bRef, (nuint)i);
+                var eqMask = Vector128.Equals(va, vb).AsByte().ExtractMostSignificantBits();
+                changed += BitOperations.PopCount((~eqMask) & 0xFFFFu) >> 1;
+            }
+        }
+
+        for (; i < count; i++)
+        {
+            if (curPixels[i] != prevPixels[i])
+            {
+                changed++;
+            }
+        }
+
+        return changed;
     }
 
     private void PromoteCurrentSample(int sampleLength, int bytesPerLuma)
@@ -340,9 +453,25 @@ internal sealed class VisualCadenceTracker
         RingBufferHelpers.Add(window, ref count, ref index, value);
     }
 
-    private static (double Average, double P95) ComputeStats(double[] values)
+    private static double ComputeAverage(double[] values)
     {
         if (values.Length == 0)
+        {
+            return 0;
+        }
+
+        var sum = 0.0;
+        for (var i = 0; i < values.Length; i++)
+        {
+            sum += values[i];
+        }
+
+        return sum / values.Length;
+    }
+
+    private static (double Average, double P95) ComputeStatsInPlace(Span<double> values)
+    {
+        if (values.IsEmpty)
         {
             return (0, 0);
         }
@@ -353,9 +482,8 @@ internal sealed class VisualCadenceTracker
             sum += values[i];
         }
 
-        var sorted = (double[])values.Clone();
-        Array.Sort(sorted);
-        return (sum / values.Length, PercentileHelpers.FromSorted(sorted, 0.95));
+        values.Sort();
+        return (sum / values.Length, PercentileHelpers.FromSorted(values, 0.95));
     }
 
     private static string ResolveMotionConfidence(long samples, double averageDelta, double repeatPercent, int changeIntervalCount)

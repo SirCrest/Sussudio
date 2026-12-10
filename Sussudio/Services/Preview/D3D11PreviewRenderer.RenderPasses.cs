@@ -130,6 +130,10 @@ internal sealed partial class D3D11PreviewRenderer
         var label = wantHdr ? "HDR10-PQ (BT.2020)" : "sRGB (BT.709)";
         _outputColorSpaceLabel = label;
         Logger.Log($"D3D11_PREVIEW_SWAPCHAIN_COLOR_SPACE_SET colorSpace={targetColorSpace} ({label}).");
+        if (_videoProcessor != null && _configuredHdr)
+        {
+            ApplyColorSpaces(_configuredHdr);
+        }
     }
 
     private bool TryResolveInputView(PendingFrame frame, [NotNullWhen(true)] out ID3D11VideoProcessorInputView? inputView, out bool disposeInputView)
@@ -154,23 +158,22 @@ internal sealed partial class D3D11PreviewRenderer
         var ringIndex = _inputTextureRingIndex;
         _inputTextureRingIndex = (ringIndex + 1) % _inputTextures.Length;
         var inputTexture = _inputTextures[ringIndex];
-        var stagingTexture = ringIndex < _stagingTextures.Length ? _stagingTextures[ringIndex] : null;
         var ringInputView = _inputViews[ringIndex];
-        if (inputTexture == null || stagingTexture == null || ringInputView == null)
+        if (inputTexture == null || ringInputView == null)
         {
             return false;
         }
 
         if (frame.RawData != null)
         {
-            if (!UploadRawFrameToTexture(frame.RawData, frame.RawDataLength, frame.Width, frame.Height, frame.IsHdr, stagingTexture, inputTexture))
+            if (!UploadRawFrameToTexture(frame.RawData, frame.RawDataLength, frame.Width, frame.Height, frame.IsHdr, _stagingTextures, ringIndex, inputTexture))
             {
                 return false;
             }
         }
         else if (frame.FrameLease != null)
         {
-            if (!UploadRawFrameToTexture(frame.FrameLease.Memory.Span, frame.Width, frame.Height, frame.IsHdr, stagingTexture, inputTexture))
+            if (!UploadRawFrameToTexture(frame.FrameLease.Memory.Span, frame.Width, frame.Height, frame.IsHdr, _stagingTextures, ringIndex, inputTexture))
             {
                 return false;
             }
@@ -301,12 +304,12 @@ internal sealed partial class D3D11PreviewRenderer
 
     private unsafe bool UploadRawFrameToTexture(
         byte[] data, int dataLength, int width, int height, bool isHdr,
-        ID3D11Texture2D stagingTexture, ID3D11Texture2D inputTexture)
-        => UploadRawFrameToTexture(data.AsSpan(0, Math.Min(dataLength, data.Length)), width, height, isHdr, stagingTexture, inputTexture);
+        ID3D11Texture2D?[] stagingRing, int ringIndex, ID3D11Texture2D inputTexture)
+        => UploadRawFrameToTexture(data.AsSpan(0, Math.Min(dataLength, data.Length)), width, height, isHdr, stagingRing, ringIndex, inputTexture);
 
     private unsafe bool UploadRawFrameToTexture(
         ReadOnlySpan<byte> data, int width, int height, bool isHdr,
-        ID3D11Texture2D stagingTexture, ID3D11Texture2D inputTexture)
+        ID3D11Texture2D?[] stagingRing, int ringIndex, ID3D11Texture2D inputTexture)
     {
         if (_deviceContext == null)
         {
@@ -326,6 +329,12 @@ internal sealed partial class D3D11PreviewRenderer
         if (TryUpdateRawFrameTexture(data, inputTexture, rowBytes, expectedBytes))
         {
             return true;
+        }
+
+        var stagingTexture = EnsureStagingTextureSlot(stagingRing, ringIndex, width, height, isHdr);
+        if (stagingTexture == null)
+        {
+            return false;
         }
 
         return UploadRawFrameViaStaging(data, width, height, rowBytes, uvRows, stagingTexture, inputTexture);
@@ -540,7 +549,10 @@ internal sealed partial class D3D11PreviewRenderer
 
             _rtvArray[0] = _swapChainRTV;
             _deviceContext.OMSetRenderTargets(1, _rtvArray, null);
-            _deviceContext.ClearRenderTargetView(_swapChainRTV, new Color4(0.0f, 0.0f, 0.0f, 1.0f));
+            if (!ViewportCoversSwapChain(viewport))
+            {
+                _deviceContext.ClearRenderTargetView(_swapChainRTV, new Color4(0.0f, 0.0f, 0.0f, 1.0f));
+            }
             _viewportArray[0] = viewport;
             _deviceContext.RSSetViewports(1, _viewportArray);
             _deviceContext.IASetInputLayout(null);
@@ -617,7 +629,6 @@ internal sealed partial class D3D11PreviewRenderer
             var ringIndex = _hdrInputRingIndex;
             _hdrInputRingIndex = (ringIndex + 1) % _hdrInputTextures.Length;
             var hdrInputTexture = _hdrInputTextures[ringIndex]!;
-            var hdrStagingTexture = _hdrStagingTextures[ringIndex]!;
             var hdrYPlaneSRV = _hdrYPlaneSRVs[ringIndex]!;
             var hdrUVPlaneSRV = _hdrUVPlaneSRVs[ringIndex]!;
             inputUploadTicks += Stopwatch.GetTimestamp() - inputStart;
@@ -625,20 +636,16 @@ internal sealed partial class D3D11PreviewRenderer
             if (frame.D3DTexture != null)
             {
                 inputStart = Stopwatch.GetTimestamp();
-                var srcDesc = frame.D3DTexture.Description;
-                var planeOffset = (int)(srcDesc.ArraySize * Math.Max(1, srcDesc.MipLevels));
-
+                // D3D11 represents planar P010 as one aggregate subresource per mip/array slice;
+                // a single CopySubresourceRegion copies both the Y and UV planes together.
                 _deviceContext.CopySubresourceRegion(hdrInputTexture, 0, 0, 0, 0,
                     frame.D3DTexture, (uint)frame.D3DSubresourceIndex);
-
-                _deviceContext.CopySubresourceRegion(hdrInputTexture, 1, 0, 0, 0,
-                    frame.D3DTexture, (uint)(frame.D3DSubresourceIndex + planeOffset));
                 inputUploadTicks += Stopwatch.GetTimestamp() - inputStart;
             }
             else if (frame.RawData != null)
             {
                 inputStart = Stopwatch.GetTimestamp();
-                if (!UploadRawFrameToTexture(frame.RawData, frame.RawDataLength, frame.Width, frame.Height, true, hdrStagingTexture, hdrInputTexture))
+                if (!UploadRawFrameToTexture(frame.RawData, frame.RawDataLength, frame.Width, frame.Height, true, _hdrStagingTextures, ringIndex, hdrInputTexture))
                 {
                     return;
                 }
@@ -647,7 +654,7 @@ internal sealed partial class D3D11PreviewRenderer
             else if (frame.FrameLease != null)
             {
                 inputStart = Stopwatch.GetTimestamp();
-                if (!UploadRawFrameToTexture(frame.FrameLease.Memory.Span, frame.Width, frame.Height, true, hdrStagingTexture, hdrInputTexture))
+                if (!UploadRawFrameToTexture(frame.FrameLease.Memory.Span, frame.Width, frame.Height, true, _hdrStagingTextures, ringIndex, hdrInputTexture))
                 {
                     return;
                 }
@@ -668,7 +675,10 @@ internal sealed partial class D3D11PreviewRenderer
 
             _rtvArray[0] = _swapChainRTV;
             _deviceContext.OMSetRenderTargets(1, _rtvArray, null);
-            _deviceContext.ClearRenderTargetView(_swapChainRTV, new Color4(0.0f, 0.0f, 0.0f, 1.0f));
+            if (!ViewportCoversSwapChain(viewport))
+            {
+                _deviceContext.ClearRenderTargetView(_swapChainRTV, new Color4(0.0f, 0.0f, 0.0f, 1.0f));
+            }
             _viewportArray[0] = viewport;
             _deviceContext.RSSetViewports(1, _viewportArray);
             _deviceContext.IASetInputLayout(null);
@@ -742,10 +752,11 @@ internal sealed partial class D3D11PreviewRenderer
             throw NativeCallFailed("SwapChain.Present", presentResult);
         }
 
+        _frameLatencyTokenAcquired = false;
         NotifyFirstFrameRendered(firstFrameMessage);
 
         Interlocked.Increment(ref _framesRendered);
-        var presentIntervalMs = TrackPresentCadence(frame.CountForPresentCadence);
+        var presentIntervalMs = TrackPresentCadenceAtTick(frame.CountForPresentCadence, presentEnd);
         TrackDxgiFrameStatistics();
         var estimatedVisibleTick = EstimateVisibleTick(presentEnd);
         TrackFramePresented(frame, presentEnd, estimatedVisibleTick);
@@ -794,7 +805,7 @@ internal sealed partial class D3D11PreviewRenderer
             return Task.FromResult(CreateFrameCaptureError("No active preview renderer."));
         }
 
-        if (IsPngFrameCaptureCompletionInProgress())
+        if (IsFrameCaptureCompletionInProgress())
         {
             return Task.FromResult(CreateFrameCaptureError("A preview frame capture is already pending."));
         }
@@ -811,45 +822,41 @@ internal sealed partial class D3D11PreviewRenderer
             return Task.FromResult(CreateFrameCaptureError("A preview frame capture is already pending."));
         }
 
-        CancellationTokenRegistration cancellationRegistration = default;
-        if (cancellationToken.CanBeCanceled)
-        {
-            cancellationRegistration = cancellationToken.Register(
-                static state =>
-                {
-                    var (renderer, request) = ((D3D11PreviewRenderer Renderer, TaskCompletionSource<PreviewFrameCaptureResult> Request))state!;
-                    var pending = Interlocked.CompareExchange(ref renderer._frameCaptureRequest, null, request);
-                    if (!ReferenceEquals(pending, request))
-                    {
-                        return;
-                    }
-
-                    Interlocked.Exchange(ref renderer._frameCaptureOutputPath, null);
-                    request.TrySetResult(CreateFrameCaptureError("Preview frame capture canceled."));
-                    Logger.Log("PREVIEW_FRAME_CAPTURE_CANCELED");
-                },
-                (this, request));
-            _ = request.Task.ContinueWith(
-                _ => cancellationRegistration.Dispose(),
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-        }
-
-        Volatile.Write(ref _frameCaptureOutputPath, resolvedOutputPath);
-        _ = Task.Delay(FrameCaptureTimeoutMs).ContinueWith(
-            _ =>
+        var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(FrameCaptureTimeoutMs);
+        var timeoutRegistration = timeoutCts.Token.Register(
+            static state =>
             {
-                var pending = Interlocked.CompareExchange(ref _frameCaptureRequest, null, request);
-                if (!ReferenceEquals(pending, request))
+                var (renderer, pendingRequest, callerToken) = ((D3D11PreviewRenderer, TaskCompletionSource<PreviewFrameCaptureResult>, CancellationToken))state!;
+                var pending = Interlocked.CompareExchange(ref renderer._frameCaptureRequest, null, pendingRequest);
+                if (!ReferenceEquals(pending, pendingRequest))
                 {
                     return;
                 }
 
-                Interlocked.Exchange(ref _frameCaptureOutputPath, null);
-                request.TrySetResult(CreateFrameCaptureError("Timed out waiting for the next rendered preview frame."));
-                Logger.Log("PREVIEW_FRAME_CAPTURE_TIMEOUT missing=RenderedFrame");
+                Interlocked.Exchange(ref renderer._frameCaptureOutputPath, null);
+                if (callerToken.IsCancellationRequested)
+                {
+                    pendingRequest.TrySetResult(CreateFrameCaptureError("Preview frame capture canceled."));
+                    Logger.Log("PREVIEW_FRAME_CAPTURE_CANCELED");
+                }
+                else
+                {
+                    pendingRequest.TrySetResult(CreateFrameCaptureError("Timed out waiting for the next rendered preview frame."));
+                    Logger.Log("PREVIEW_FRAME_CAPTURE_TIMEOUT missing=RenderedFrame");
+                }
             },
+            (this, request, cancellationToken));
+
+        Volatile.Write(ref _frameCaptureOutputPath, resolvedOutputPath);
+        _ = request.Task.ContinueWith(
+            static (_, state) =>
+            {
+                var (registration, cts) = ((CancellationTokenRegistration, CancellationTokenSource))state!;
+                registration.Dispose();
+                cts.Dispose();
+            },
+            (timeoutRegistration, timeoutCts),
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
@@ -884,6 +891,7 @@ internal sealed partial class D3D11PreviewRenderer
             ? Path.Combine(Path.GetTempPath(), $"preview_capture_{DateTimeOffset.UtcNow:yyyyMMdd_HHmmss_fff}_{Guid.NewGuid():N}.bmp")
             : requestedOutputPath;
 
+        var encodeSlotAcquired = false;
         try
         {
             if (_device == null || _deviceContext == null || _swapChain == null)
@@ -894,11 +902,13 @@ internal sealed partial class D3D11PreviewRenderer
 
             var fullOutputPath = Path.GetFullPath(outputPath);
             var isPng = fullOutputPath.EndsWith(".png", StringComparison.OrdinalIgnoreCase);
-            if (isPng && !TryBeginPngFrameCaptureCompletion())
+            if (!TryBeginFrameCaptureCompletion())
             {
                 request.TrySetResult(CreateFrameCaptureError("A preview frame capture is already pending.", rendererMode));
                 return;
             }
+
+            encodeSlotAcquired = true;
 
             ID3D11Texture2D? backBuffer = _swapChainBackBuffer;
             var disposeBackBuffer = false;
@@ -927,48 +937,28 @@ internal sealed partial class D3D11PreviewRenderer
                 _deviceContext.CopyResource(stagingTexture, backBuffer);
 
                 _deviceContext.Map(stagingTexture, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out var mapped);
-                PreviewFrameCaptureResult captureResult;
-                byte[]? pngFrameBuffer = null;
-                var pngSourceRowBytes = checked(width * 4);
+                byte[] frameBuffer;
+                var sourceRowBytes = checked(width * 4);
                 try
                 {
-                    if (isPng)
-                    {
-                        pngFrameBuffer = PreviewScreenshotCapture.CopyMappedFrameToBuffer(mapped, height, pngSourceRowBytes);
-                        captureResult = default!;
-                    }
-                    else
-                    {
-                        captureResult = PreviewScreenshotCapture.CaptureMappedFrameToBmp(
-                            mapped,
-                            width,
-                            height,
-                            fullOutputPath,
-                            rendererMode,
-                            backBufferDescription.Format);
-                    }
+                    frameBuffer = PreviewScreenshotCapture.CopyMappedFrameToBuffer(mapped, height, sourceRowBytes);
                 }
                 finally
                 {
                     _deviceContext.Unmap(stagingTexture, 0);
                 }
 
-                if (isPng)
-                {
-                    BeginPngFrameCaptureCompletion(
-                        request,
-                        pngFrameBuffer!,
-                        pngSourceRowBytes,
-                        width,
-                        height,
-                        fullOutputPath,
-                        rendererMode,
-                        backBufferDescription.Format);
-                    return;
-                }
-
-                request.TrySetResult(captureResult);
-                LogFrameCaptureResult(captureResult);
+                BeginFrameCaptureCompletion(
+                    request,
+                    frameBuffer,
+                    sourceRowBytes,
+                    width,
+                    height,
+                    fullOutputPath,
+                    rendererMode,
+                    backBufferDescription.Format,
+                    isPng);
+                return;
             }
             finally
             {
@@ -980,22 +970,26 @@ internal sealed partial class D3D11PreviewRenderer
         }
         catch (Exception ex)
         {
-            EndPngFrameCaptureCompletion();
+            if (encodeSlotAcquired)
+            {
+                EndFrameCaptureCompletion();
+            }
+
             request.TrySetResult(CreateFrameCaptureError($"Preview frame capture failed: {ex.Message}", rendererMode));
             LogFrameCaptureFailure(ex, rendererMode);
         }
     }
 
-    private bool IsPngFrameCaptureCompletionInProgress()
+    private bool IsFrameCaptureCompletionInProgress()
         => Volatile.Read(ref _frameCaptureEncodeInProgress) != 0;
 
-    private bool TryBeginPngFrameCaptureCompletion()
+    private bool TryBeginFrameCaptureCompletion()
         => Interlocked.CompareExchange(ref _frameCaptureEncodeInProgress, 1, 0) == 0;
 
-    private void EndPngFrameCaptureCompletion()
+    private void EndFrameCaptureCompletion()
         => Interlocked.Exchange(ref _frameCaptureEncodeInProgress, 0);
 
-    private void BeginPngFrameCaptureCompletion(
+    private void BeginFrameCaptureCompletion(
         TaskCompletionSource<PreviewFrameCaptureResult> request,
         byte[] frameBuffer,
         int sourceRowBytes,
@@ -1003,21 +997,31 @@ internal sealed partial class D3D11PreviewRenderer
         int height,
         string outputPath,
         string rendererMode,
-        Format backBufferFormat)
+        Format backBufferFormat,
+        bool isPng)
     {
         _ = Task.Run(
             () =>
             {
                 try
                 {
-                    var captureResult = PreviewScreenshotCapture.CaptureFrameBufferTo16BitPng(
-                        frameBuffer,
-                        sourceRowBytes,
-                        width,
-                        height,
-                        outputPath,
-                        rendererMode,
-                        backBufferFormat);
+                    var captureResult = isPng
+                        ? PreviewScreenshotCapture.CaptureFrameBufferTo16BitPng(
+                            frameBuffer,
+                            sourceRowBytes,
+                            width,
+                            height,
+                            outputPath,
+                            rendererMode,
+                            backBufferFormat)
+                        : PreviewScreenshotCapture.CaptureFrameBufferToBmp(
+                            frameBuffer,
+                            sourceRowBytes,
+                            width,
+                            height,
+                            outputPath,
+                            rendererMode,
+                            backBufferFormat);
                     request.TrySetResult(captureResult);
                     LogFrameCaptureResult(captureResult);
                 }
@@ -1028,7 +1032,7 @@ internal sealed partial class D3D11PreviewRenderer
                 }
                 finally
                 {
-                    EndPngFrameCaptureCompletion();
+                    EndFrameCaptureCompletion();
                 }
             });
     }
@@ -1107,6 +1111,14 @@ internal sealed partial class D3D11PreviewRenderer
             1.0f);
     }
 
+    private bool ViewportCoversSwapChain(Viewport viewport)
+        => _configuredOutputWidth > 0 &&
+           _configuredOutputHeight > 0 &&
+           viewport.X <= 0.0f &&
+           viewport.Y <= 0.0f &&
+           (viewport.X + viewport.Width) >= _configuredOutputWidth &&
+           (viewport.Y + viewport.Height) >= _configuredOutputHeight;
+
     private void UpdateViewportConstantBuffer(Viewport viewport)
     {
         if (_viewportCB == null || _deviceContext == null)
@@ -1114,17 +1126,27 @@ internal sealed partial class D3D11PreviewRenderer
             return;
         }
 
-        var mapped = _deviceContext.Map(_viewportCB, 0, MapMode.WriteDiscard);
-        unsafe
+        if (!_viewportConstantBufferValid ||
+            _lastUploadedViewport.X != viewport.X ||
+            _lastUploadedViewport.Y != viewport.Y ||
+            _lastUploadedViewport.Width != viewport.Width ||
+            _lastUploadedViewport.Height != viewport.Height)
         {
-            var data = (float*)mapped.DataPointer;
-            data[0] = viewport.X;
-            data[1] = viewport.Y;
-            data[2] = viewport.Width;
-            data[3] = viewport.Height;
+            var mapped = _deviceContext.Map(_viewportCB, 0, MapMode.WriteDiscard);
+            unsafe
+            {
+                var data = (float*)mapped.DataPointer;
+                data[0] = viewport.X;
+                data[1] = viewport.Y;
+                data[2] = viewport.Width;
+                data[3] = viewport.Height;
+            }
+
+            _deviceContext.Unmap(_viewportCB, 0);
+            _lastUploadedViewport = viewport;
+            _viewportConstantBufferValid = true;
         }
 
-        _deviceContext.Unmap(_viewportCB, 0);
         _cbArray[0] = _viewportCB;
         _deviceContext.PSSetConstantBuffers(0, 1, _cbArray);
     }

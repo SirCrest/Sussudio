@@ -58,7 +58,7 @@ public sealed class NvmlMonitor : IDisposable
     private int _pollInProgress;
     private readonly object _demandGate = new();
     private NvmlPollingDemand _pollingDemand;
-    private bool _disposed;
+    private int _disposed;
 
     public NvmlMonitor(int pollIntervalMs = 1000)
     {
@@ -135,7 +135,7 @@ public sealed class NvmlMonitor : IDisposable
     /// </summary>
     public bool SetPollingDemand(NvmlPollingDemand source, bool active)
     {
-        if (!_available || _disposed || _pollTimer == null)
+        if (!_available || Volatile.Read(ref _disposed) != 0 || _pollTimer == null)
         {
             return false;
         }
@@ -143,6 +143,11 @@ public sealed class NvmlMonitor : IDisposable
         NvmlPollingDemand next;
         lock (_demandGate)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+
             var previous = _pollingDemand;
             next = active ? previous | source : previous & ~source;
             if (next == previous)
@@ -180,11 +185,17 @@ public sealed class NvmlMonitor : IDisposable
 
     private void Poll(object? state)
     {
-        if (!_available || _disposed)
+        if (!_available || Volatile.Read(ref _disposed) != 0)
             return;
 
         if (Interlocked.Exchange(ref _pollInProgress, 1) != 0)
             return;
+
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            Interlocked.Exchange(ref _pollInProgress, 0);
+            return;
+        }
 
         try
         {
@@ -268,12 +279,52 @@ public sealed class NvmlMonitor : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _pollTimer?.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        Timer? timer;
+        lock (_demandGate)
+        {
+            _pollingDemand = NvmlPollingDemand.None;
+            timer = _pollTimer;
+        }
+
+        var timerDrained = true;
+        if (timer != null)
+        {
+            var waitHandle = new ManualResetEvent(false);
+            var disposeWaitHandle = true;
+            try
+            {
+                if (timer.Dispose(waitHandle))
+                {
+                    timerDrained = waitHandle.WaitOne(TimeSpan.FromSeconds(2));
+                    // If the callback is still stuck in nvml.dll, leave the wait handle
+                    // alive so the late timer completion can signal it without crashing.
+                    disposeWaitHandle = timerDrained;
+                }
+            }
+            finally
+            {
+                if (disposeWaitHandle)
+                {
+                    waitHandle.Dispose();
+                }
+            }
+        }
+
         if (_available)
         {
-            nvmlShutdown();
+            if (timerDrained && Volatile.Read(ref _pollInProgress) == 0)
+            {
+                nvmlShutdown();
+            }
+            else
+            {
+                // Calling nvmlShutdown while a Poll() driver call is still in flight can
+                // trigger an uncatchable AccessViolationException in nvml.dll.
+                Logger.Log("NVML_MONITOR_SHUTDOWN_SKIPPED reason=poll_in_flight");
+            }
         }
     }
 

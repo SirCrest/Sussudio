@@ -351,6 +351,15 @@ internal sealed class StatusStripPresentationController
         UpdateDiskWarning(snapshot.IsDiskWarningActive);
     }
 
+    public static bool HandlesProperty(string? propertyName)
+        => propertyName is nameof(MainViewModel.StatusText)
+            or nameof(MainViewModel.RecordingTime)
+            or nameof(MainViewModel.DiskSpaceInfo)
+            or nameof(MainViewModel.RecordingSizeInfo)
+            or nameof(MainViewModel.RecordingBitrateInfo)
+            or nameof(MainViewModel.FlashbackBitrateInfo)
+            or nameof(MainViewModel.IsDiskWarningActive);
+
     public bool TryHandlePropertyChanged(
         string? propertyName,
         StatusStripPresentationSnapshot snapshot,

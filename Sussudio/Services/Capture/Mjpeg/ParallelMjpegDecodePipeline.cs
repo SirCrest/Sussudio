@@ -101,6 +101,7 @@ internal sealed class ParallelMjpegDecodePipeline : IDisposable
     private long _emitFailures;
     private int _stopRequested;
     private int _threadsStopped;
+    private int _priorShutdownTimedOut;
     private int _fatalErrorSignaled;
     private int _resourcesDisposed;
     private int _disposed;
@@ -305,6 +306,15 @@ internal sealed class ParallelMjpegDecodePipeline : IDisposable
                 Interlocked.Add(ref _compressedQueueBytes, -item.JpegLength);
                 Interlocked.Increment(ref _compressedFramesDequeued);
 
+                if (_stopped)
+                {
+                    ArrayPool<byte>.Shared.Return(item.JpegBuffer);
+                    Interlocked.Increment(ref _compressedDropsDisposed);
+                    Interlocked.Increment(ref _totalFramesDropped);
+                    MarkKnownMissing(item.SeqNo, "worker_stopped");
+                    break;
+                }
+
                 var queueWaitTicks = Stopwatch.GetTimestamp() - item.EnqueueTick;
                 PerfMetrics.MjpegQueueWait.RecordTicks(queueWaitTicks);
                 FrameTrace.Record(FrameTraceEventKind.MjpegQueueWait, item.EnqueueTick, queueWaitTicks, item.ArrivalTick);
@@ -434,104 +444,121 @@ internal sealed class ParallelMjpegDecodePipeline : IDisposable
 
     public PipelineTimingMetrics GetTimingMetrics()
     {
-        double[][] decoderSamples;
-        int[] decoderCounts;
-        int[] decoderIndexes;
-        double[] reorderSamples;
-        int reorderCount;
-        int reorderIndex;
-        double[] pipelineSamples;
-        int pipelineCount;
-        int pipelineIndex;
-
-        // Snapshot per-decoder timing under individual locks to avoid contention.
-        decoderSamples = new double[_decoderCount][];
-        decoderCounts = new int[_decoderCount];
-        decoderIndexes = new int[_decoderCount];
-        for (var i = 0; i < _decoderCount; i++)
+        const int maxPerDecoderWindow = 300;
+        var allDecodeScratch = ArrayPool<double>.Shared.Rent(_decoderCount * maxPerDecoderWindow);
+        var perDecoderScratch = ArrayPool<double>.Shared.Rent(maxPerDecoderWindow);
+        var reorderScratch = ArrayPool<double>.Shared.Rent(_reorderLatencyMs.Length);
+        var pipelineScratch = ArrayPool<double>.Shared.Rent(_pipelineLatencyMs.Length);
+        try
         {
-            lock (_perDecoderTimingLocks[i])
+            var perDecoder = new PerDecoderMetrics[_decoderCount];
+            var totalDecodeSamples = 0;
+
+            // Snapshot each decoder ring directly into pooled scratch under its own lock
+            // so hub polling never clones full arrays or blocks workers during sorts.
+            for (var i = 0; i < _decoderCount; i++)
             {
-                decoderSamples[i] = (double[])_perDecoderDecodeTimeMs[i].Clone();
-                decoderCounts[i] = _perDecoderDecodeTimeCount[i];
-                decoderIndexes[i] = _perDecoderDecodeTimeIndex[i];
+                int count;
+                lock (_perDecoderTimingLocks[i])
+                {
+                    count = _perDecoderDecodeTimeCount[i];
+                    if (count > 0)
+                    {
+                        RingBufferHelpers.CopyNewest(
+                            _perDecoderDecodeTimeMs[i],
+                            count,
+                            _perDecoderDecodeTimeIndex[i],
+                            perDecoderScratch.AsSpan(0, count));
+                    }
+                }
+
+                if (count > 0)
+                {
+                    perDecoderScratch.AsSpan(0, count).CopyTo(allDecodeScratch.AsSpan(totalDecodeSamples, count));
+                    totalDecodeSamples += count;
+                }
+
+                var decoderMetrics = SummarizeTimingSpan(perDecoderScratch.AsSpan(0, count));
+                perDecoder[i] = new PerDecoderMetrics(
+                    WorkerIndex: i,
+                    SampleCount: decoderMetrics.SampleCount,
+                    AvgMs: decoderMetrics.AverageMs,
+                    P95Ms: decoderMetrics.P95Ms,
+                    MaxMs: decoderMetrics.MaxMs);
             }
-        }
 
-        // Reorder and pipeline latency are written by emit thread only; shared lock is fine.
-        lock (_timingLock)
+            int reorderCount;
+            int pipelineCount;
+            lock (_timingLock)
+            {
+                reorderCount = _reorderLatencyCount;
+                if (reorderCount > 0)
+                {
+                    RingBufferHelpers.CopyNewest(
+                        _reorderLatencyMs,
+                        reorderCount,
+                        _reorderLatencyIndex,
+                        reorderScratch.AsSpan(0, reorderCount));
+                }
+
+                pipelineCount = _pipelineLatencyCount;
+                if (pipelineCount > 0)
+                {
+                    RingBufferHelpers.CopyNewest(
+                        _pipelineLatencyMs,
+                        pipelineCount,
+                        _pipelineLatencyIndex,
+                        pipelineScratch.AsSpan(0, pipelineCount));
+                }
+            }
+
+            var aggregateDecode = SummarizeTimingSpan(allDecodeScratch.AsSpan(0, totalDecodeSamples));
+            var reorderMetrics = SummarizeTimingSpan(reorderScratch.AsSpan(0, reorderCount));
+            var pipelineMetrics = SummarizeTimingSpan(pipelineScratch.AsSpan(0, pipelineCount));
+
+            return new PipelineTimingMetrics(
+                DecoderCount: _decoderCount,
+                DecodeSampleCount: aggregateDecode.SampleCount,
+                DecodeAvgMs: aggregateDecode.AverageMs,
+                DecodeP95Ms: aggregateDecode.P95Ms,
+                DecodeMaxMs: aggregateDecode.MaxMs,
+                ReorderSampleCount: reorderMetrics.SampleCount,
+                ReorderAvgMs: reorderMetrics.AverageMs,
+                ReorderP95Ms: reorderMetrics.P95Ms,
+                ReorderMaxMs: reorderMetrics.MaxMs,
+                PipelineSampleCount: pipelineMetrics.SampleCount,
+                PipelineAvgMs: pipelineMetrics.AverageMs,
+                PipelineP95Ms: pipelineMetrics.P95Ms,
+                PipelineMaxMs: pipelineMetrics.MaxMs,
+                TotalDecoded: Interlocked.Read(ref _totalFramesDecoded),
+                TotalEmitted: Interlocked.Read(ref _totalFramesEmitted),
+                TotalDropped: Interlocked.Read(ref _totalFramesDropped),
+                CompressedFramesQueued: Interlocked.Read(ref _compressedFramesQueued),
+                CompressedFramesDequeued: Interlocked.Read(ref _compressedFramesDequeued),
+                CompressedDropsQueueFull: Interlocked.Read(ref _compressedDropsQueueFull),
+                CompressedDropsByteBudget: Interlocked.Read(ref _compressedDropsByteBudget),
+                CompressedDropsDisposed: Interlocked.Read(ref _compressedDropsDisposed),
+                LoadShedDrops: Interlocked.Read(ref _loadShedDrops),
+                DecodeFailures: Interlocked.Read(ref _decodeFailures),
+                ReorderCollisions: Interlocked.Read(ref _reorderCollisions),
+                EmitFailures: Interlocked.Read(ref _emitFailures),
+                CompressedQueueDepth: Volatile.Read(ref _compressedQueueDepth),
+                CompressedQueueBytes: Interlocked.Read(ref _compressedQueueBytes),
+                CompressedQueueByteBudget: _compressedQueueByteBudget,
+                ReorderSkips: Interlocked.Read(ref _reorderSkips),
+                ReorderBufferDepth: Volatile.Read(ref _reorderBufferDepth),
+                PeakReorderDepth: Volatile.Read(ref _peakReorderDepth),
+                PeakCompressedQueueBytes: Interlocked.Read(ref _peakCompressedQueueBytes),
+                ReorderRingForceDrops: Interlocked.Read(ref _reorderForceDrops),
+                PerDecoder: perDecoder);
+        }
+        finally
         {
-            reorderSamples = (double[])_reorderLatencyMs.Clone();
-            reorderCount = _reorderLatencyCount;
-            reorderIndex = _reorderLatencyIndex;
-            pipelineSamples = (double[])_pipelineLatencyMs.Clone();
-            pipelineCount = _pipelineLatencyCount;
-            pipelineIndex = _pipelineLatencyIndex;
+            ArrayPool<double>.Shared.Return(pipelineScratch);
+            ArrayPool<double>.Shared.Return(reorderScratch);
+            ArrayPool<double>.Shared.Return(perDecoderScratch);
+            ArrayPool<double>.Shared.Return(allDecodeScratch);
         }
-
-        var perDecoder = new PerDecoderMetrics[_decoderCount];
-        var totalDecodeSamples = 0;
-        for (var i = 0; i < decoderCounts.Length; i++)
-        {
-            totalDecodeSamples += decoderCounts[i];
-        }
-
-        var allDecodeSamples = new double[totalDecodeSamples];
-        var decodeOffset = 0;
-        for (var i = 0; i < _decoderCount; i++)
-        {
-            var copied = RingBufferHelpers.Copy(decoderSamples[i], decoderCounts[i], decoderIndexes[i]);
-            Array.Copy(copied, 0, allDecodeSamples, decodeOffset, copied.Length);
-            decodeOffset += copied.Length;
-
-            var decoderMetrics = ComputeTimingMetrics(copied);
-            perDecoder[i] = new PerDecoderMetrics(
-                WorkerIndex: i,
-                SampleCount: decoderMetrics.SampleCount,
-                AvgMs: decoderMetrics.AverageMs,
-                P95Ms: decoderMetrics.P95Ms,
-                MaxMs: decoderMetrics.MaxMs);
-        }
-
-        var aggregateDecode = ComputeTimingMetrics(allDecodeSamples);
-        var reorderMetrics = ComputeTimingMetrics(RingBufferHelpers.Copy(reorderSamples, reorderCount, reorderIndex));
-        var pipelineMetrics = ComputeTimingMetrics(RingBufferHelpers.Copy(pipelineSamples, pipelineCount, pipelineIndex));
-
-        return new PipelineTimingMetrics(
-            DecoderCount: _decoderCount,
-            DecodeSampleCount: aggregateDecode.SampleCount,
-            DecodeAvgMs: aggregateDecode.AverageMs,
-            DecodeP95Ms: aggregateDecode.P95Ms,
-            DecodeMaxMs: aggregateDecode.MaxMs,
-            ReorderSampleCount: reorderMetrics.SampleCount,
-            ReorderAvgMs: reorderMetrics.AverageMs,
-            ReorderP95Ms: reorderMetrics.P95Ms,
-            ReorderMaxMs: reorderMetrics.MaxMs,
-            PipelineSampleCount: pipelineMetrics.SampleCount,
-            PipelineAvgMs: pipelineMetrics.AverageMs,
-            PipelineP95Ms: pipelineMetrics.P95Ms,
-            PipelineMaxMs: pipelineMetrics.MaxMs,
-            TotalDecoded: Interlocked.Read(ref _totalFramesDecoded),
-            TotalEmitted: Interlocked.Read(ref _totalFramesEmitted),
-            TotalDropped: Interlocked.Read(ref _totalFramesDropped),
-            CompressedFramesQueued: Interlocked.Read(ref _compressedFramesQueued),
-            CompressedFramesDequeued: Interlocked.Read(ref _compressedFramesDequeued),
-            CompressedDropsQueueFull: Interlocked.Read(ref _compressedDropsQueueFull),
-            CompressedDropsByteBudget: Interlocked.Read(ref _compressedDropsByteBudget),
-            CompressedDropsDisposed: Interlocked.Read(ref _compressedDropsDisposed),
-            LoadShedDrops: Interlocked.Read(ref _loadShedDrops),
-            DecodeFailures: Interlocked.Read(ref _decodeFailures),
-            ReorderCollisions: Interlocked.Read(ref _reorderCollisions),
-            EmitFailures: Interlocked.Read(ref _emitFailures),
-            CompressedQueueDepth: Volatile.Read(ref _compressedQueueDepth),
-            CompressedQueueBytes: Interlocked.Read(ref _compressedQueueBytes),
-            CompressedQueueByteBudget: _compressedQueueByteBudget,
-            ReorderSkips: Interlocked.Read(ref _reorderSkips),
-            ReorderBufferDepth: Volatile.Read(ref _reorderBufferDepth),
-            PeakReorderDepth: Volatile.Read(ref _peakReorderDepth),
-            PeakCompressedQueueBytes: Interlocked.Read(ref _peakCompressedQueueBytes),
-            ReorderRingForceDrops: Interlocked.Read(ref _reorderForceDrops),
-            PerDecoder: perDecoder);
     }
 
     public FrameFingerprintCadenceTracker.Metrics GetPacketHashMetrics()
@@ -562,7 +589,7 @@ internal sealed class ParallelMjpegDecodePipeline : IDisposable
         }
     }
 
-    // Shared with MjpegPreviewJitterBuffer so both stages report identically computed timing windows.
+    // Shared with MjpegPreviewJitterBuffer and unit tests; non-mutating wrapper over SummarizeTimingSpan.
     internal static (int SampleCount, double AverageMs, double P95Ms, double MaxMs) ComputeTimingMetrics(double[] samples)
     {
         var sampleCount = samples.Length;
@@ -571,20 +598,40 @@ internal sealed class ParallelMjpegDecodePipeline : IDisposable
             return (0, 0, 0, 0);
         }
 
-        var sorted = (double[])samples.Clone();
+        var scratch = ArrayPool<double>.Shared.Rent(sampleCount);
+        try
+        {
+            samples.CopyTo(scratch, 0);
+            return SummarizeTimingSpan(scratch.AsSpan(0, sampleCount));
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(scratch);
+        }
+    }
+
+    // Sorts samples in place: callers pass private pooled scratch, never a live ring buffer.
+    internal static (int SampleCount, double AverageMs, double P95Ms, double MaxMs) SummarizeTimingSpan(Span<double> samples)
+    {
+        var sampleCount = samples.Length;
+        if (sampleCount == 0)
+        {
+            return (0, 0, 0, 0);
+        }
+
         var sum = 0.0;
         var max = 0.0;
-        for (var i = 0; i < sorted.Length; i++)
+        for (var i = 0; i < sampleCount; i++)
         {
-            sum += sorted[i];
-            if (sorted[i] > max)
+            sum += samples[i];
+            if (samples[i] > max)
             {
-                max = sorted[i];
+                max = samples[i];
             }
         }
 
-        Array.Sort(sorted);
-        return (sampleCount, sum / sampleCount, PercentileHelpers.FromSorted(sorted, 0.95), max);
+        samples.Sort();
+        return (sampleCount, sum / sampleCount, PercentileHelpers.FromSorted(samples, 0.95), max);
     }
 
     private static double GetElapsedMilliseconds(long startTimestamp, long endTimestamp)
@@ -672,7 +719,10 @@ internal sealed class ParallelMjpegDecodePipeline : IDisposable
         }
 
         BeginStop();
-        if (!TryWaitForShutdown(TimeSpan.FromSeconds(5), out var failureReason))
+        var waitTimeout = Volatile.Read(ref _priorShutdownTimedOut) != 0
+            ? TimeSpan.FromMilliseconds(500)
+            : TimeSpan.FromSeconds(5);
+        if (!TryWaitForShutdown(waitTimeout, out var failureReason))
         {
             Logger.Log(
                 $"PARALLEL_MJPEG_PIPELINE_DISPOSE_TIMEOUT reason='{failureReason ?? "unknown"}' " +
@@ -698,7 +748,13 @@ internal sealed class ParallelMjpegDecodePipeline : IDisposable
         }
 
         BeginStop();
-        return TryWaitForShutdown(timeout, out failureReason);
+        var stopped = TryWaitForShutdown(timeout, out failureReason);
+        if (!stopped && timeout >= TimeSpan.FromSeconds(3))
+        {
+            Interlocked.Exchange(ref _priorShutdownTimedOut, 1);
+        }
+
+        return stopped;
     }
 
     private void BeginStop()
@@ -1076,20 +1132,85 @@ internal sealed class ParallelMjpegDecodePipeline : IDisposable
         return e.Current.Key;
     }
 
-    private bool TryTakeNextDecodedFrame(out DecodedFrame frame)
+    private bool TryTakeNextReadyFrame(out DecodedFrame frame, out bool consumedMissing)
     {
+        frame = default;
+        consumedMissing = false;
+        List<DecodedFrame>? staleFrames = null;
+        var skippedCount = 0;
+        long lastSkippedSeq = -1;
+        long nextEmitAfterSkip = 0;
+        var gotFrame = false;
+
         lock (_reorderLock)
         {
-            if (!_reorderFrames.TryGetValue(_nextEmitSeq, out frame))
+            // Discard any stale frames that arrived below the emit cursor.
+            while (_reorderFrames.Count > 0)
             {
-                return false;
+                var seqNo = PeekFirstSequenceUnderLock();
+                if (seqNo >= _nextEmitSeq)
+                {
+                    break;
+                }
+
+                staleFrames ??= new List<DecodedFrame>(4);
+                staleFrames.Add(_reorderFrames[seqNo]);
+                _reorderFrames.Remove(seqNo);
             }
 
-            _reorderFrames.Remove(_nextEmitSeq);
-            Volatile.Write(ref _reorderBufferDepth, _reorderFrames.Count);
-            Monitor.PulseAll(_reorderLock);
-            return true;
+            // Advance past contiguous known-missing sequences.
+            while (_knownMissingSequences.Remove(_nextEmitSeq))
+            {
+                lastSkippedSeq = _nextEmitSeq++;
+                skippedCount++;
+            }
+
+            if (skippedCount > 0)
+            {
+                nextEmitAfterSkip = _nextEmitSeq;
+            }
+
+            // Take the next ready frame and advance the cursor atomically under the
+            // same lock so waiting workers see the new cursor immediately.
+            if (_reorderFrames.TryGetValue(_nextEmitSeq, out frame))
+            {
+                _reorderFrames.Remove(_nextEmitSeq);
+                _nextEmitSeq++;
+                gotFrame = true;
+            }
+
+            if (staleFrames != null || skippedCount > 0 || gotFrame)
+            {
+                Volatile.Write(ref _reorderBufferDepth, _reorderFrames.Count);
+                Monitor.PulseAll(_reorderLock);
+            }
         }
+
+        if (staleFrames != null)
+        {
+            foreach (var stale in staleFrames)
+            {
+                Interlocked.Increment(ref _totalFramesDropped);
+                stale.Frame.Dispose();
+                Logger.Log(
+                    $"MJPEG_REORDER_DISCARD reason=stale seq={stale.SeqNo} nextEmit={Volatile.Read(ref _nextEmitSeq)} " +
+                    $"depth={Volatile.Read(ref _reorderBufferDepth)}");
+            }
+        }
+
+        if (skippedCount > 0)
+        {
+            consumedMissing = true;
+            var totalSkips = Interlocked.Add(ref _reorderSkips, skippedCount);
+            if (totalSkips - skippedCount == 0 || (totalSkips / 30) > ((totalSkips - skippedCount) / 30))
+            {
+                Logger.Log(
+                    $"MJPEG_PIPELINE_KNOWN_MISSING_SKIP seq={lastSkippedSeq} " +
+                    $"nextEmit={nextEmitAfterSkip} totalSkips={totalSkips}");
+            }
+        }
+
+        return gotFrame;
     }
 
     private bool TryAddDecodedFrame(long seqNo, PooledVideoFrame frame, long decodedTick)
@@ -1119,6 +1240,12 @@ internal sealed class ParallelMjpegDecodePipeline : IDisposable
 
             if (_stopped || Volatile.Read(ref _fatalErrorSignaled) != 0)
             {
+                if (seqNo >= _nextEmitSeq)
+                {
+                    _knownMissingSequences.Add(seqNo);
+                    Monitor.PulseAll(_reorderLock);
+                }
+
                 return false;
             }
 
@@ -1184,38 +1311,6 @@ internal sealed class ParallelMjpegDecodePipeline : IDisposable
         oldest.Frame.Dispose();
     }
 
-    private void DiscardStaleReorderFrames()
-    {
-        while (true)
-        {
-            DecodedFrame frame;
-            lock (_reorderLock)
-            {
-                if (_reorderFrames.Count == 0)
-                {
-                    return;
-                }
-
-                var seqNo = PeekFirstSequenceUnderLock();
-                if (seqNo >= _nextEmitSeq)
-                {
-                    return;
-                }
-
-                frame = _reorderFrames[seqNo];
-                _reorderFrames.Remove(seqNo);
-                Volatile.Write(ref _reorderBufferDepth, _reorderFrames.Count);
-                Monitor.PulseAll(_reorderLock);
-            }
-
-            Interlocked.Increment(ref _totalFramesDropped);
-            frame.Frame.Dispose();
-            Logger.Log(
-                $"MJPEG_REORDER_DISCARD reason=stale seq={frame.SeqNo} nextEmit={_nextEmitSeq} " +
-                $"depth={Volatile.Read(ref _reorderBufferDepth)}");
-        }
-    }
-
     private void EmitLoop()
     {
         using var mmcss = MmcssThreadRegistration.TryRegister(_decodeMmcssTask, _decodeMmcssPriority, message => Logger.Log(message));
@@ -1258,9 +1353,9 @@ internal sealed class ParallelMjpegDecodePipeline : IDisposable
         var emittedAny = false;
         while (true)
         {
-            DiscardStaleReorderFrames();
-            emittedAny = ConsumeKnownMissingFrames() || emittedAny;
-            if (!TryTakeNextDecodedFrame(out var frame))
+            var gotFrame = TryTakeNextReadyFrame(out var frame, out var consumedMissing);
+            emittedAny = consumedMissing || emittedAny;
+            if (!gotFrame)
             {
                 break;
             }
@@ -1272,7 +1367,7 @@ internal sealed class ParallelMjpegDecodePipeline : IDisposable
             RecordTimingSample(_reorderLatencyMs, ref _reorderLatencyCount, ref _reorderLatencyIndex, GetElapsedMilliseconds(frame.DecodedTick, emitTick));
             RecordTimingSample(_pipelineLatencyMs, ref _pipelineLatencyCount, ref _pipelineLatencyIndex, GetElapsedMilliseconds(frame.Frame.ArrivalTick, emitTick));
 
-            // Arrival to strict-order emit, recorded outside _reorderLock (TryTakeNextDecodedFrame has released it).
+            // Arrival to strict-order emit, recorded outside _reorderLock (TryTakeNextReadyFrame has released it).
             var pipelineStartTick = frame.Frame.ArrivalTick;
             var pipelineTicks = emitTick - pipelineStartTick;
             PerfMetrics.MjpegPipeline.RecordTicks(pipelineTicks);
@@ -1298,17 +1393,6 @@ internal sealed class ParallelMjpegDecodePipeline : IDisposable
             finally
             {
                 frame.Frame.Dispose();
-            }
-
-            // The reorder cursor belongs to _reorderLock (see its declaration): workers
-            // evaluate `seqNo != _nextEmitSeq` and the staleness comparisons while holding
-            // it. Advance under the lock and pulse, so a producer blocked on a full ring
-            // re-evaluates immediately instead of waiting out its 8ms timeout and
-            // force-dropping the oldest frame. Mirrors ConsumeKnownMissingFrames.
-            lock (_reorderLock)
-            {
-                _nextEmitSeq++;
-                Monitor.PulseAll(_reorderLock);
             }
 
             if (emitted)
