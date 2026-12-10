@@ -383,6 +383,9 @@ internal sealed class AudioMeterController
             return;
         }
 
+        // Clear the activation gates (full Interlocked fence) before re-checking targets so any
+        // audio burst that fired and returned to silence while minimized cannot leave the gate latched.
+        _context.ViewModel.ResetAudioMeterTimerFlag();
         if (_context.ViewModel.AudioMeterTarget > 0 ||
             _context.ViewModel.MicrophoneMeterTarget > 0 ||
             _audioMeterDisplayLevel > 0 ||
