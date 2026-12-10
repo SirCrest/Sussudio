@@ -4,7 +4,6 @@
     <PublishReadyToRun Condition="'$(Configuration)' == 'Debug'">False</PublishReadyToRun>
     <PublishReadyToRun Condition="'$(Configuration)' != 'Debug'">True</PublishReadyToRun>
     <PublishTrimmed>false</PublishTrimmed>
-    <LatestBuildRoot>$(MSBuildProjectDirectory)\..\latest-build\</LatestBuildRoot>
   </PropertyGroup>
 
   <!-- Keep the SDK's configuration-dependent initialization body and ordering,
@@ -59,18 +58,20 @@
           ContinueOnError="WarnAndContinue" />
   </Target>
 
-  <Target Name="StageLatestBuildToRepoRoot"
-          AfterTargets="Build"
-          Condition="'$(StageLatestBuild)' == 'true' and '$(DesignTimeBuild)' != 'true' and '$(IsCrossTargetingBuild)' != 'true'">
-    <Message Text="Staging latest build output to $(LatestBuildRoot)" Importance="High" />
-    <RemoveDir Directories="$(LatestBuildRoot)" ContinueOnError="WarnAndContinue" />
-    <MakeDir Directories="$(LatestBuildRoot)" ContinueOnError="WarnAndContinue" />
-    <ItemGroup>
-      <LatestBuildFiles Include="$(TargetDir)**\*" />
-    </ItemGroup>
-    <Copy SourceFiles="@(LatestBuildFiles)"
-          DestinationFiles="@(LatestBuildFiles->'$(LatestBuildRoot)%(RecursiveDir)%(Filename)%(Extension)')"
-          SkipUnchangedFiles="false"
-          ContinueOnError="WarnAndContinue" />
+  <!-- Automatically mirror self-contained unpackaged Release publishes into the primary repo's
+       latest-build\ folder. On clean 'main' this runs automatically (-Auto); on feature/worktree
+       builds it skips unless -p:StageLatestBuild=true is passed, and -p:StageLatestBuild=false
+       always disables it. -->
+  <Target Name="StageLatestBuildOnPublish"
+          AfterTargets="Publish"
+          Condition="'$(Configuration)' == 'Release' and '$(WindowsPackageType)' == 'None' and '$(SelfContained)' == 'true' and '$(StageLatestBuild)' != 'false' and '$(DesignTimeBuild)' != 'true' and '$(IsCrossTargetingBuild)' != 'true' and '$(PublishDir)' != ''">
+    <PropertyGroup>
+      <_LatestBuildRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..').TrimEnd('\'))</_LatestBuildRepoRoot>
+      <_LatestBuildPublishDir>$([System.IO.Path]::GetFullPath('$(PublishDir)').TrimEnd('\'))</_LatestBuildPublishDir>
+      <_LatestBuildStageMode Condition="'$(StageLatestBuild)' == 'true'">-Force</_LatestBuildStageMode>
+      <_LatestBuildStageMode Condition="'$(StageLatestBuild)' != 'true'">-Auto</_LatestBuildStageMode>
+    </PropertyGroup>
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(_LatestBuildRepoRoot)\scripts\Update-LatestBuild.ps1&quot; -Root &quot;$(_LatestBuildRepoRoot)&quot; -SkipPublish -SourceDir &quot;$(_LatestBuildPublishDir)&quot; -Configuration &quot;$(Configuration)&quot; $(_LatestBuildStageMode)"
+          Condition="Exists('$(_LatestBuildRepoRoot)\scripts\Update-LatestBuild.ps1')" />
   </Target>
 </Project>
