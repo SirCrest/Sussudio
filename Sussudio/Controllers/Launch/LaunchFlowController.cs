@@ -316,11 +316,11 @@ internal static class SplashLoadingPhraseCatalog
 {
     private static readonly string[] DefaultSplashLoadingPhrases =
     {
-        "Initializing capture pipeline",
-        "Preparing video surface",
-        "Syncing audio endpoints",
-        "Checking hardware encoders",
-        "Ready",
+        "Reticulating splines",
+        "Re-rounding corners",
+        "Warming the silicon",
+        "Calibrating HDR",
+        "Summoning Phil",
     };
 
     private static string[]? _cachedSplashPhrases;

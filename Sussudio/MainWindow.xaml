@@ -2100,14 +2100,34 @@
                            FontWeight="SemiBold"
                            Foreground="{StaticResource GxText1Brush}"
                            HorizontalAlignment="Center"/>
-                <!-- Kept collapsed for contract compatibility -->
-                <Grid x:Name="SplashLoadingArea" Height="0" Visibility="Collapsed" HorizontalAlignment="Center">
-                    <TextBlock x:Name="SplashLoadingTextA" Text="" Opacity="0">
+                <Grid x:Name="SplashLoadingArea" Height="20" HorizontalAlignment="Center">
+                    <Grid.Clip>
+                        <RectangleGeometry Rect="-2000,0,4000,20"/>
+                    </Grid.Clip>
+                    <TextBlock x:Name="SplashLoadingTextA"
+                               Text=""
+                               FontSize="13"
+                               FontWeight="Normal"
+                               FontStyle="Italic"
+                               Foreground="{StaticResource GxText2Brush}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Top"
+                               CharacterSpacing="40"
+                               Opacity="0.6">
                         <TextBlock.RenderTransform>
                             <TranslateTransform x:Name="SplashLoadingTransformA" Y="0"/>
                         </TextBlock.RenderTransform>
                     </TextBlock>
-                    <TextBlock x:Name="SplashLoadingTextB" Text="" Opacity="0">
+                    <TextBlock x:Name="SplashLoadingTextB"
+                               Text=""
+                               FontSize="13"
+                               FontWeight="Normal"
+                               FontStyle="Italic"
+                               Foreground="{StaticResource GxText2Brush}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Top"
+                               CharacterSpacing="40"
+                               Opacity="0">
                         <TextBlock.RenderTransform>
                             <TranslateTransform x:Name="SplashLoadingTransformB" Y="18"/>
                         </TextBlock.RenderTransform>
