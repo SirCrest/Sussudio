@@ -2061,7 +2061,7 @@
                                   AutomationProperties.AutomationId="NoticesToggleButton"
                                   AutomationProperties.Name="Notices"
                                   Click="NoticesToggleButton_Click"
-                                  Style="{StaticResource GxIconToggleStyle}"
+                                  Style="{StaticResource GxSegmentToggleStyle}"
                                   Visibility="Collapsed"
                                   Width="Auto"
                                   MinWidth="34"
