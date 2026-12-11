@@ -85,7 +85,9 @@ internal sealed class WasapiAudioPlayback : IDisposable
     private long _lastRenderEventTick;
     private long _renderingPtsTicks; // PTS of chunk currently being rendered
     private const float VolumeRampPerFrame = 1.0f / (0.3f * OutputSampleRate); // 300ms ramp at 48kHz
+    private const int ResumeDeclickTotalFrames = OutputSampleRate / 160; // ~6ms (300 frames) micro-fade-in after pause/scrub resume
     private float _renderVolumeRampPerFrame = VolumeRampPerFrame;
+    private int _resumeDeclickFramesRemaining;
     private long _renderResamplePhase;
     private float _renderCurrentLeft;
     private float _renderCurrentRight;
@@ -811,6 +813,7 @@ internal sealed class WasapiAudioPlayback : IDisposable
                     }
 
                     _lastRenderEventTick = 0;
+                    _resumeDeclickFramesRemaining = ResumeDeclickTotalFrames;
                     Interlocked.Exchange(ref _renderingPaused, 0);
                     _renderPausedAcknowledged.Reset();
                     _renderRunningAcknowledged.Set();
@@ -966,6 +969,7 @@ internal sealed class WasapiAudioPlayback : IDisposable
             if (_renderFastPath)
             {
                 ApplyVolume(destinationSpan);
+                ApplyResumeDeclick(destinationSpan);
                 UpdateOutputLevel(destinationSpan);
             }
             Volatile.Write(ref _endpointQueuedFrames, checked((int)Math.Min(int.MaxValue, paddingFrames + framesToWrite)));
@@ -1336,6 +1340,30 @@ internal sealed class WasapiAudioPlayback : IDisposable
                 return;
             }
         }
+    }
+
+    private void ApplyResumeDeclick(Span<byte> buffer)
+    {
+        var remaining = _resumeDeclickFramesRemaining;
+        if (remaining <= 0)
+        {
+            return;
+        }
+
+        var floats = MemoryMarshal.Cast<byte, float>(buffer);
+        var framesInBuffer = floats.Length / OutputChannels;
+        var framesToFade = Math.Min(remaining, framesInBuffer);
+        var startFrame = ResumeDeclickTotalFrames - remaining;
+
+        for (var f = 0; f < framesToFade; f++)
+        {
+            var gain = (float)(startFrame + f + 1) / ResumeDeclickTotalFrames;
+            var offset = f * OutputChannels;
+            floats[offset] *= gain;
+            floats[offset + 1] *= gain;
+        }
+
+        _resumeDeclickFramesRemaining = remaining - framesToFade;
     }
 
     private void UpdateOutputLevel(ReadOnlySpan<byte> buffer)

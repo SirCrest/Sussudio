@@ -1730,10 +1730,28 @@ internal sealed partial class FlashbackPlaybackController : IDisposable
                 break;
             case FlashbackPlaybackState.Paused:
             case FlashbackPlaybackState.Scrubbing:
-                SuppressLiveAudio();
-                SafePauseRendering(operation);
+                SuppressLiveAudioAndPause(operation);
                 break;
         }
+    }
+
+    /// <summary>
+    /// Detaches live audio capture and stops/flushes WASAPI atomically on the render thread
+    /// so transitioning into scrub/seek/pause never wipes the queue while WASAPI is actively
+    /// rendering (which otherwise triggers silence underrun clicks).
+    /// </summary>
+    private void SuppressLiveAudioAndPause(string operation)
+    {
+        try
+        {
+            _audioCapture?.SetPlayback(null);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"FLASHBACK_PLAYBACK_AUDIO_WARN op=suppress_live_set_playback type={ex.GetType().Name} msg='{ex.Message}'");
+        }
+
+        SafePauseRendering(operation);
     }
 
     private void ApplyPreviewRoutingForState(string operation)
@@ -2001,6 +2019,46 @@ internal sealed partial class FlashbackPlaybackController : IDisposable
             $"buffered_ms={audioPlayback.PlaybackBufferedDurationMs:F1} target_ms={PlaybackAudioPrebufferTargetMs:F1} " +
             $"resume_target_ms={(long)resumeTarget.TotalMilliseconds} elapsed_ms={Stopwatch.GetElapsedTime(start).TotalMilliseconds:F1} " +
             $"timed_out={timedOut} eof_retries={eofRetries} command_pending={commandPending} pending_command={pendingCommandKind}");
+    }
+
+    /// <summary>
+    /// Keeps the WASAPI playback buffer topped up near <see cref="PlaybackAudioPrebufferTargetMs"/>
+    /// during steady-state playback and right after segment/fMP4 reopens. Without incremental
+    /// top-up, draining the initial stashed video packets drops the audio cushion to ~12 frames
+    /// (~75-100ms at 120fps), which starves WASAPI whenever a fragment reopen or decode spike occurs.
+    /// </summary>
+    private void TopUpPlaybackAudioBufferIfLow(
+        FlashbackDecoder decoder,
+        ChannelReader<PlaybackCommand> commandChannel,
+        CancellationToken cancellationToken,
+        double lowWaterMs = 130.0,
+        int maxAdditionalStashedPackets = 16)
+    {
+        var audioPlayback = _audioPlayback;
+        if (audioPlayback == null || !decoder.IsOpen || decoder.AudioChunkCallback == null)
+        {
+            return;
+        }
+
+        if (audioPlayback.PlaybackBufferedDurationMs >= lowWaterMs ||
+            commandChannel.TryPeek(out _))
+        {
+            return;
+        }
+
+        var availableStashBudget = PlaybackAudioPrebufferMaxStashedVideoPackets - decoder.StashedVideoPacketCount;
+        var cap = Math.Min(maxAdditionalStashedPackets, availableStashBudget);
+        if (cap <= 0)
+        {
+            return;
+        }
+
+        decoder.PrebufferAudio(
+            () => commandChannel.TryPeek(out _) ||
+                  audioPlayback.PlaybackBufferedDurationMs >= PlaybackAudioPrebufferTargetMs,
+            cap,
+            cancellationToken,
+            out _);
     }
 
     private void RestoreAudioCallback(

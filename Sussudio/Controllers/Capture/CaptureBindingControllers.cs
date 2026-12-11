@@ -497,6 +497,7 @@ internal sealed class CaptureSelectionBindingControllerContext
     public required StackPanel AnalogAudioGainPanel { get; init; }
     public required Slider AnalogAudioGainSlider { get; init; }
     public required TextBlock AnalogAudioGainValueTextBlock { get; init; }
+    public TextBlock? ActiveDeviceNameText { get; init; }
 }
 
 internal sealed class CaptureDeviceActionControllerContext
@@ -673,6 +674,7 @@ internal sealed class CaptureSelectionBindingController
         if (_context.ViewModel.Devices.Count == 0)
         {
             _context.DeviceComboBox.SelectedItem = null;
+            UpdateActiveDeviceNameDisplay();
             return;
         }
 
@@ -681,6 +683,7 @@ internal sealed class CaptureSelectionBindingController
             _context.ViewModel.SelectedDevice);
         if (matchingDevice == null)
         {
+            UpdateActiveDeviceNameDisplay();
             return;
         }
 
@@ -694,6 +697,7 @@ internal sealed class CaptureSelectionBindingController
             _context.DeviceComboBox.SelectedItem = matchingDevice;
         }
 
+        UpdateActiveDeviceNameDisplay();
         UpdateDeviceApplyButtonState();
     }
 
@@ -938,7 +942,19 @@ internal sealed class CaptureSelectionBindingController
         }
 
         EnsureDeviceSelection();
+        UpdateActiveDeviceNameDisplay();
         UpdateDeviceApplyButtonState();
+    }
+
+    private void UpdateActiveDeviceNameDisplay()
+    {
+        if (_context.ActiveDeviceNameText == null)
+        {
+            return;
+        }
+
+        var name = _context.ViewModel.SelectedDevice?.Name;
+        _context.ActiveDeviceNameText.Text = string.IsNullOrWhiteSpace(name) ? "No source" : name;
     }
 
     public void HandleAvailableResolutionsPropertyChanged()

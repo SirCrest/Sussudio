@@ -51,6 +51,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private FlashbackScrubInteractionController _flashbackScrubInteractionController = null!;
     private FlashbackSettingsBindingController _flashbackSettingsBindingController = null!;
     private FlashbackTimelineController _flashbackTimelineController = null!;
+    private FlashbackFilmstripController _flashbackFilmstripController = null!;
+    private PreviewLayoutMotionController _previewLayoutMotionController = null!;
 
     public MainWindow()
     {
@@ -72,10 +74,12 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             this);
         InitializePreviewReinitTransitionController();
         InitializePreviewRendererHostController();
+        InitializePreviewLayoutMotionController();
         InitializeStatsOverlayCompositionController();
         InitializeWindowShutdownCleanupController();
 
         var appWindow = InitializeNativeShellWindow();
+        SetTitleBar(CustomTitleBar);
         appWindow.Changed += StatsWindowVisibility_Changed;
         Activated += StatsWindow_Activated;
         RegisterCloseLifecycle(appWindow);
@@ -143,6 +147,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         InitializeFlashbackPollingController();
         InitializeFlashbackScrubInteractionController();
         InitializeFlashbackPlayheadMotionController();
+        InitializeFlashbackFilmstripController();
         InitializeFlashbackTimelineController();
         InitializeFlashbackSettingsBindingController();
         InitializeFlashbackCommandController();
@@ -272,6 +277,12 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private void FlashbackGoLiveButton_Click(object sender, RoutedEventArgs e)
         => _flashbackCommandController.GoLive();
 
+    private void FlashbackNudgeBackButton_Click(object sender, RoutedEventArgs e)
+        => _flashbackCommandController.NudgeBackward();
+
+    private void FlashbackNudgeForwardButton_Click(object sender, RoutedEventArgs e)
+        => _flashbackCommandController.NudgeForward();
+
     private void FlashbackExportButton_Click(object sender, RoutedEventArgs e)
         => _flashbackCommandController.Export(nameof(FlashbackExportButton_Click));
 
@@ -313,6 +324,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             Playhead = FlashbackPlayhead,
             PlayheadHandle = FlashbackPlayheadHandle,
             PlayheadTimeBorder = FlashbackPlayheadTimeBorder,
+            ResolveDisplaySpan = filled => _flashbackFilmstripController.GetDisplaySpan(filled),
         });
     }
 
@@ -330,6 +342,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             RefreshPlayheadMotion = reason => _flashbackPlayheadMotionController.RefreshPlayheadMotion(reason),
             DispatcherQueue = DispatcherQueue,
             GetTimestamp = System.Diagnostics.Stopwatch.GetTimestamp,
+            HideHoverPreview = () => _flashbackFilmstripController.HideHoverPreview(),
+            ResolveDisplaySpan = filled => _flashbackFilmstripController.GetDisplaySpan(filled),
         });
     }
 
@@ -376,13 +390,37 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         _flashbackSettingsBindingController.HandleBufferDurationSelectionChanged();
     }
 
+    private void InitializeFlashbackFilmstripController()
+    {
+        _flashbackFilmstripController = new FlashbackFilmstripController(new FlashbackFilmstripControllerContext
+        {
+            ViewModel = ViewModel,
+            TrackClipHost = FlashbackTrackClipHost,
+            FilmstripGrid = FlashbackFilmstripGrid,
+            TimeRulerCanvas = FlashbackTimeRulerCanvas,
+            EmptyTrackHint = FlashbackEmptyTrackHint,
+            ScrubArea = FlashbackScrubArea,
+            HoverLine = FlashbackHoverLine,
+            HoverTimeBorder = FlashbackHoverTimeBorder,
+            HoverTimeText = FlashbackHoverTimeText,
+            ClipHeaderChip = FlashbackClipHeaderChip,
+            ClipHeaderText = FlashbackClipHeaderText,
+            IsScrubbing = () => _flashbackScrubInteractionController.IsScrubbing,
+        });
+        _flashbackFilmstripController.Attach();
+    }
+
     private void InitializeFlashbackTimelineController()
     {
         _flashbackTimelineController = new FlashbackTimelineController(new FlashbackTimelineControllerContext
         {
             ViewModel = ViewModel,
+            DispatcherQueue = _dispatcherQueue,
             FlashbackToggle = FlashbackToggle,
             FlashbackTimelinePanel = FlashbackTimelinePanel,
+            FlashbackTimelineSpacer = FlashbackTimelineSpacer,
+            PreviewLayoutMotion = _previewLayoutMotionController,
+            IsFullScreen = () => _fullScreenController?.IsFullScreenOrEntering ?? false,
             FlashbackTrackBackground = FlashbackTrackBackground,
             FlashbackScrubArea = FlashbackScrubArea,
             FlashbackPlayhead = FlashbackPlayhead,
@@ -390,6 +428,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             StartStatusPolling = () => _flashbackPollingController.StartStatusPolling(),
             StopStatusPolling = StopFlashbackStatusPolling,
             ClearScrubInteraction = () => _flashbackScrubInteractionController.ClearForLockout(),
+            RefreshFilmstrip = () => _flashbackFilmstripController.Refresh(force: true),
         });
     }
 
@@ -407,6 +446,14 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             InPointMarker = FlashbackInPointMarker,
             OutPointMarker = FlashbackOutPointMarker,
             SelectionRegion = FlashbackSelectionRegion,
+            RangeRulerBar = FlashbackRangeRulerBar,
+            DimLeftOverlay = FlashbackDimLeftOverlay,
+            DimRightOverlay = FlashbackDimRightOverlay,
+            SelectionDurationPill = FlashbackSelectionDurationPill,
+            SelectionDurationText = FlashbackSelectionDurationText,
+            ClearButton = FlashbackClearButton,
+            ExportButton = FlashbackExportButton,
+            ResolveDisplaySpan = filled => _flashbackFilmstripController.GetDisplaySpan(filled),
         });
     }
 
@@ -424,6 +471,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             GoLiveButton = FlashbackGoLiveButton,
             BufferDurationText = FlashbackBufferDurationText,
             PlayheadTimeText = FlashbackPlayheadTimeText,
+            PlayheadTimeBorder = FlashbackPlayheadTimeBorder,
+            GetConfiguredBufferDuration = () => TimeSpan.FromMinutes(Math.Max(1, ViewModel.FlashbackBufferMinutes)),
         });
     }
 
@@ -433,6 +482,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         {
             ViewModel = ViewModel,
             ApplyTrackSize = _flashbackTimelineController.ApplyTrackSize,
+            ApplyFilmstripSize = _flashbackFilmstripController.HandleTrackSizeChanged,
+            RefreshFilmstrip = () => _flashbackFilmstripController.Refresh(),
             RequestPlayheadSnapOnNextUpdate = () => _flashbackPlayheadMotionController.RequestSnapOnNextUpdate(),
             UpdateMarkers = UpdateFlashbackMarkers,
             RefreshPlayheadMotion = reason => _flashbackPlayheadMotionController.RefreshPlayheadMotion(reason),
@@ -656,7 +707,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private void StopRecordingVisualsForShutdown()
     {
         StopMicMeterRowAnimation();
-        RecordingGlowPulseStoryboard.Stop();
         RecordingGlowBorder.Opacity = 0;
     }
 
@@ -857,11 +907,11 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         _recordingButtonChromeController = new RecordingButtonChromeController(new RecordingButtonChromeControllerContext
         {
             RecordingGlowBorder = RecordingGlowBorder,
-            RecordingGlowPulseStoryboard = RecordingGlowPulseStoryboard,
             RecordButton = RecordButton,
             RecordButtonNormalContent = RecordButtonNormalContent,
             RecordButtonStartingContent = RecordButtonStartingContent,
             RecordButtonRecordingContent = RecordButtonRecordingContent,
+            TitleBarRecordingPill = TitleBarRecordingPill,
         });
     }
 
@@ -884,6 +934,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             RefreshHdrHintText = RefreshHdrHintText,
             UpdateDeviceApplyButtonState = UpdateDeviceApplyButtonState,
             ApplyWindowTitle = ApplyWindowTitle,
+            UpdateRecordingStatsVisibility = isRecording => _statusStripPresentationController.UpdateRecordingStatsVisibility(isRecording),
         });
     }
 
@@ -942,7 +993,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
                 DeviceAudioModeToggle = DeviceAudioModeToggle,
                 AnalogAudioGainPanel = AnalogAudioGainPanel,
                 AnalogAudioGainSlider = AnalogAudioGainSlider,
-                AnalogAudioGainValueTextBlock = AnalogAudioGainValueTextBlock
+                AnalogAudioGainValueTextBlock = AnalogAudioGainValueTextBlock,
+                ActiveDeviceNameText = ActiveDeviceNameText,
             });
     }
 
@@ -1364,34 +1416,24 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
                 ScreenshotButton,
                 RecordButton,
                 PreviewButton,
+                FlashbackToggle,
                 HdrToggle,
-                AudioRecordToggle,
                 TrueHdrPreviewToggle,
+                AudioRecordToggle,
                 AudioPreviewToggle,
                 StatsToggle,
                 FrameTimeOverlayToggle,
+                FullScreenButton,
             },
         });
     }
 
     private void InitializeResponsiveShellLayoutController()
     {
-        var controlBarLabels = new UIElement[]
-        {
-            HdrToggleLabel,
-            AudioRecordToggleLabel,
-            PreviewButtonLabel,
-            HdrPreviewToggleLabel,
-            AudioPreviewToggleLabel,
-            StatsToggleLabel,
-            FrameTimeOverlayToggleLabel,
-            FlashbackToggleLabel,
-        };
-
         _controlBarLabelVisibilityController = new ControlBarLabelVisibilityController(new ControlBarLabelVisibilityControllerContext
         {
             ControlBarBorder = ControlBarBorder,
-            ControlBarLabels = controlBarLabels,
+            ControlBarLabels = Array.Empty<UIElement>(),
         });
 
         _responsiveShellLayoutController = new ResponsiveShellLayoutController(new ResponsiveShellLayoutControllerContext
@@ -1420,6 +1462,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     {
         _launchEntranceAnimationController = new LaunchEntranceAnimationController(new LaunchEntranceAnimationControllerContext
         {
+            DispatcherQueue = _dispatcherQueue,
             SplashContent = SplashContent,
             SplashOverlay = SplashOverlay,
             SplashScale = SplashScale,
@@ -1431,8 +1474,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             IsPreviewFirstVisualConfirmed = () => IsPreviewFirstVisualConfirmed,
             StartSplashLoadingPhrases = () => _splashLoadingPhraseController.Start(),
             StopSplashLoadingPhrases = () => _splashLoadingPhraseController.Stop(),
-            AddPreviewShellEntranceAnimations = AddPreviewShellEntranceAnimations,
-            FadeInControlBarShadow = () => FadeInControlBarShadow(delayMs: 400, durationMs: 500),
+            AnimatePreviewShellEntrance = AnimatePreviewShellEntrance,
+            FadeInControlBarShadow = () => FadeInControlBarShadow(delayMs: 180, durationMs: 360),
         });
     }
 
@@ -1463,7 +1506,29 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     }
 
     private void MainWindow_Loaded(object sender, RoutedEventArgs e)
-        => _launchStartupController.HandleLoaded(nameof(MainWindow_Loaded));
+    {
+        UpdateTitleBarInsets();
+        _launchStartupController.HandleLoaded(nameof(MainWindow_Loaded));
+    }
+
+    private void UpdateTitleBarInsets()
+    {
+        if (!AppWindowTitleBar.IsCustomizationSupported())
+        {
+            return;
+        }
+
+        var scale = CustomTitleBar.XamlRoot?.RasterizationScale ?? 1.0;
+        if (scale <= 0)
+        {
+            scale = 1.0;
+        }
+
+        var titleBar = AppWindow.TitleBar;
+        var leftInset = Math.Max(12.0, titleBar.LeftInset / scale);
+        var rightInset = Math.Max(138.0, (titleBar.RightInset / scale) + 12.0);
+        CustomTitleBar.Padding = new Thickness(leftInset, 0, rightInset, 0);
+    }
 
     private async Task InitializeViewModelForLaunchAsync()
     {
@@ -1493,11 +1558,34 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         await Windows.System.Launcher.LaunchFolderAsync(folder);
     }
 
+    private void InitializePreviewLayoutMotionController()
+    {
+        _previewLayoutMotionController = new PreviewLayoutMotionController(new PreviewLayoutMotionControllerContext
+        {
+            DispatcherQueue = _dispatcherQueue,
+            RootElement = (FrameworkElement)Content,
+            PreviewSurfaceHost = PreviewShadowHost,
+            PreviewContentGrid = PreviewContentGrid,
+            VideoShadowHost = VideoShadowHost,
+            NoDevicePlaceholder = NoDevicePlaceholder,
+            GetSourceWidth = () => ViewModel.SourceWidth,
+            GetSourceHeight = () => ViewModel.SourceHeight,
+            IsVideoVisible = () => PreviewSwapChainPanel.Visibility == Visibility.Visible ||
+                                   PreviewImage.Visibility == Visibility.Visible,
+            SetRendererLayoutTransitionActive = active => _previewRendererHostController.SetLayoutTransitionActive(active),
+        });
+    }
+
     private void InitializeSettingsShelfController()
     {
         _settingsShelfController = new SettingsShelfController(new SettingsShelfControllerContext
         {
+            DispatcherQueue = _dispatcherQueue,
             SettingsOverlayPanel = SettingsOverlayPanel,
+            SettingsShelfSpacer = SettingsShelfSpacer,
+            PreviewLayoutMotion = _previewLayoutMotionController,
+            IsFullScreen = () => _fullScreenController?.IsFullScreenOrEntering ?? false,
+            SettingsToggleButton = SettingsToggleButton,
         });
     }
 
@@ -1547,6 +1635,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             StatsToggle = StatsToggle,
             StatsDockPanel = StatsDockPanel,
             StatsDockMotionSurface = StatsDockMotionSurface,
+            StatsDockSpacer = StatsDockSpacer,
+            PreviewLayoutMotion = _previewLayoutMotionController,
             FrameTimeOverlay = FrameTimeOverlay,
             FrameTimeOverlayToggle = FrameTimeOverlayToggle,
             IsWindowClosing = () => _isWindowClosing,
@@ -1575,7 +1665,10 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         => _previewRendererHostController.Renderer?.CopyPresentFrameTimeSamples(cursor, destination) ?? default;
 
     private void StatsWindowVisibility_Changed(AppWindow sender, AppWindowChangedEventArgs args)
-        => UpdateStatsWindowVisibility();
+    {
+        UpdateTitleBarInsets();
+        UpdateStatsWindowVisibility();
+    }
 
     private void StatsWindow_Activated(object sender, WindowActivatedEventArgs args)
         => UpdateStatsWindowVisibility();
@@ -1699,6 +1792,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             LiveResolutionTextBlock = LiveResolutionTextBlock,
             LiveFrameRateTextBlock = LiveFrameRateTextBlock,
             LivePixelFormatTextBlock = LivePixelFormatTextBlock,
+            SignalDot = SignalStatusDot,
         });
     }
 
@@ -1715,6 +1809,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             DiskSpaceTextBlock = DiskSpaceTextBlock,
             RecordingSizeTextBlock = RecordingSizeTextBlock,
             RecordingBitrateTextBlock = RecordingBitrateTextBlock,
+            RecordingStatsPanel = RecordingStatsPanel,
         });
     }
 
@@ -1772,6 +1867,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             RootGrid = (Grid)Content,
             RootElement = (UIElement)Content,
             RootFrameworkElement = (FrameworkElement)Content,
+            CustomTitleBar = CustomTitleBar,
+            FullScreenBackdropScrim = FullScreenBackdropScrim,
             PreviewBorder = PreviewBorder,
             PreviewShadowHost = PreviewShadowHost,
             PreviewContentGrid = PreviewContentGrid,
@@ -1786,15 +1883,24 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             FullScreenButtonIcon = FullScreenButtonIcon,
             FullScreenMenuItem = FullScreenMenuItem,
             GetAppWindow = GetAppWindow,
+            GetWindowHandle = () => _hwnd,
             HandleFlashbackKeyboardCommand = _flashbackCommandController.HandleFullScreenKeyboardCommand,
             EndFlashbackScrubForFullScreen = _flashbackScrubInteractionController.EndForFullScreen,
             ResetFlashbackTimelineAnimation = _flashbackTimelineController.ResetAnimationForFullScreen,
             ResetSettingsShelfAnimation = _settingsShelfController.ResetAnimationState,
+            CancelPreviewLayoutMotion = () => _previewLayoutMotionController.CancelActiveTransition(),
+            SetRendererLayoutTransitionActive = active => _previewRendererHostController.SetLayoutTransitionActive(active),
+            RestoreSettingsShelfSpacer = visible => _settingsShelfController.RestoreSpacerAfterFullScreen(visible),
+            RestoreFlashbackTimelineSpacer = () => _flashbackTimelineController.RestoreSpacerAfterFullScreen(),
             SyncFlashbackTimelineToggle = _flashbackTimelineController.SyncToggle,
             HideStatsDockPanelImmediate = () => HideStatsDockPanel(immediate: true),
             ShowStatsDockPanel = () => _statsOverlayCompositionController.ShowDockPanel(),
+            ShowStatsDockPanelImmediate = () => _statsOverlayCompositionController.ShowDockPanel(immediate: true),
             UpdateVideoContentOverlays = UpdateVideoContentOverlays,
             FadeInVideoShadow = () => FadeInVideoFrameShadow(delayMs: 0, durationMs: 400),
+            SetFullScreenVideoClipDisabled = disabled => _previewSurfaceShadowController.SetFullScreenClipDisabled(disabled),
+            AnimateVideoCornerRadius = (from, to, duration, p1, p2) =>
+                _previewSurfaceShadowController.AnimateVideoCornerRadius(from, to, duration, p1, p2),
             IsWindowClosing = () => _isWindowClosing,
         });
     }
@@ -1874,6 +1980,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             VideoShadowHost = VideoShadowHost,
             ControlBarShadowHost = ControlBarShadowHost,
             ControlBarBorder = ControlBarBorder,
+            PreviewShadowHost = PreviewShadowHost,
         });
 
         _previewSurfacePresentationController = new PreviewSurfacePresentationController(
@@ -1977,6 +2084,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
 
     private void StopPreviewForShutdown()
     {
+        _previewLayoutMotionController?.Dispose();
         ViewModel.DisposePreviewAudioVolume();
         _previewRendererHostController.StopForShutdown();
         ViewModel.PreviewRendererStopRequested -= ViewModel_PreviewRendererStopRequested;
@@ -1987,6 +2095,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
 
     private void MainWindow_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        UpdateTitleBarInsets();
         _previewResizeTelemetryController.HandleSizeChanged(
             ViewModel.IsPreviewing,
             _previewRendererHostController.HasD3D11Renderer,
@@ -2139,8 +2248,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         });
     }
 
-    private void AddPreviewShellEntranceAnimations(Storyboard storyboard, EasingFunctionBase easing, int beginMs, int durationMs)
-        => _previewTransitionAnimationController.AddPreviewShellEntranceAnimations(storyboard, easing, beginMs, durationMs);
+    private void AnimatePreviewShellEntrance(int delayMs, int durationMs)
+        => _previewTransitionAnimationController.AnimatePreviewShellEntrance(delayMs, durationMs);
 
     private void ResetPreviewContentTransform()
         => _previewTransitionAnimationController.ResetPreviewContentTransform();

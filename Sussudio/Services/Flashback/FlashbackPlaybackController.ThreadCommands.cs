@@ -487,8 +487,7 @@ internal sealed partial class FlashbackPlaybackController
         worker.IsScrubbing = false;
         worker.IsPlaying = true;
         SafeSuppressPreviewSubmission("play");
-        SuppressLiveAudio();
-        SafePauseRendering("play");
+        SuppressLiveAudioAndPause("play");
         ResetPlaybackMetrics();
         worker.PacingStopwatch.Restart();
 
@@ -590,8 +589,7 @@ internal sealed partial class FlashbackPlaybackController
             // last presented frame, so nothing is decoded now; the paused position is the
             // live edge, and the first scrub, nudge or play seeks exactly to it.
             SafeSuppressPreviewSubmission("pause_from_live");
-            SuppressLiveAudio();
-            SafePauseRendering("pause_from_live");
+            SuppressLiveAudioAndPause("pause_from_live");
             ClearPrebufferedFrames(worker.PrebufferedFrames, "pause_from_live");
 
             worker.FrozenValidStart = _bufferManager.ValidStartPts;
@@ -636,8 +634,7 @@ internal sealed partial class FlashbackPlaybackController
         worker.IsScrubbing = false;
         worker.FrozenValidStart = _bufferManager.ValidStartPts;
         SafeSuppressPreviewSubmission("seek");
-        SuppressLiveAudio();
-        SafePauseRendering("seek");
+        SuppressLiveAudioAndPause("seek");
 
         cmd = cmd with { Position = ClampPosition(cmd.Position, worker.FrozenValidStart) };
         var seekResumeTarget = ClampPlaybackTargetToMinimumLiveLead(
@@ -737,8 +734,7 @@ internal sealed partial class FlashbackPlaybackController
         worker.IsPlaying = false;
         worker.IsScrubbing = true;
         SafeSuppressPreviewSubmission("begin_scrub");
-        SuppressLiveAudio();
-        SafePauseRendering("begin_scrub");
+        SuppressLiveAudioAndPause("begin_scrub");
         SetState(FlashbackPlaybackState.Scrubbing, "user");
 
         cmd = cmd with { Position = ClampScrubPosition(cmd.Position, worker.FrozenValidStart) };

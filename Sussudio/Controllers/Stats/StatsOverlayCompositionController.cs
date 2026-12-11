@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Numerics;
+using Microsoft.UI.Composition;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Sussudio.Models;
 using Sussudio.Services.Capture.Mjpeg;
@@ -28,6 +31,8 @@ internal sealed class StatsOverlayShellContext
     public required ToggleButton StatsToggle { get; init; }
     public required Border StatsDockPanel { get; init; }
     public required FrameworkElement StatsDockMotionSurface { get; init; }
+    public FrameworkElement? StatsDockSpacer { get; init; }
+    public PreviewLayoutMotionController? PreviewLayoutMotion { get; init; }
     public required FrameworkElement FrameTimeOverlay { get; init; }
     public required ToggleButton FrameTimeOverlayToggle { get; init; }
     public required Func<bool> IsWindowClosing { get; init; }
@@ -37,9 +42,12 @@ internal sealed class StatsOverlayShellContext
 
 internal sealed class StatsOverlayControllerContext
 {
+    public required DispatcherQueue DispatcherQueue { get; init; }
     public required ToggleButton StatsToggle { get; init; }
     public required Border StatsDockPanel { get; init; }
     public required FrameworkElement StatsDockMotionSurface { get; init; }
+    public FrameworkElement? StatsDockSpacer { get; init; }
+    public PreviewLayoutMotionController? PreviewLayoutMotion { get; init; }
     public required FrameworkElement FrameTimeOverlay { get; init; }
     public required ToggleButton FrameTimeOverlayToggle { get; init; }
     public required Func<bool> IsWindowClosing { get; init; }
@@ -58,18 +66,26 @@ internal sealed class StatsOverlayController : IDisposable
     private IDisposable? _subscription;
     private bool _toggleBindingsAttached;
     private bool _dockVisible;
+    private bool _frameTimeTargetVisible;
+    private long _frameTimeRevision;
+    private DispatcherQueueTimer? _frameTimeFailsafeTimer;
     private bool _windowVisible = true;
     private bool _disposed;
 
     public StatsOverlayController(StatsOverlayControllerContext context)
     {
         _context = context;
-        _dockMotion = new StatsDockMotionController(context.StatsDockPanel, context.StatsDockMotionSurface);
+        _dockMotion = new StatsDockMotionController(
+            context.StatsDockPanel,
+            context.StatsDockMotionSurface,
+            layoutSpacer: context.StatsDockSpacer,
+            previewLayoutMotion: context.PreviewLayoutMotion);
         _dockVisible = context.StatsDockPanel.Visibility == Visibility.Visible;
+        _frameTimeTargetVisible = context.FrameTimeOverlay.Visibility == Visibility.Visible;
     }
 
     public bool IsFrameTimeOverlayVisible
-        => _context.FrameTimeOverlay.Visibility == Visibility.Visible;
+        => _frameTimeTargetVisible;
 
     public void AttachToggleBindings()
     {
@@ -137,8 +153,101 @@ internal sealed class StatsOverlayController : IDisposable
         {
             _context.FrameTimeOverlayToggle.IsChecked = visible;
         }
-        _context.FrameTimeOverlay.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+
+        _frameTimeTargetVisible = visible;
+        AnimateFrameTimeOverlay(visible);
         RefreshActivity();
+    }
+
+    private void AnimateFrameTimeOverlay(bool visible)
+    {
+        var overlay = _context.FrameTimeOverlay;
+        var revision = ++_frameTimeRevision;
+        _frameTimeFailsafeTimer?.Stop();
+        _frameTimeFailsafeTimer = null;
+        overlay.IsHitTestVisible = false;
+
+        var visual = ElementCompositionPreview.GetElementVisual(overlay);
+        var compositor = visual.Compositor;
+        ElementCompositionPreview.SetIsTranslationEnabled(overlay, true);
+
+        var centerExpr = compositor.CreateExpressionAnimation(
+            "Vector3(this.Target.Size.X * 0.5f, 0.0f, 0.0f)");
+        visual.StartAnimation("CenterPoint", centerExpr);
+
+        if (visible)
+        {
+            overlay.Visibility = Visibility.Visible;
+            var duration = TimeSpan.FromMilliseconds(220);
+            using var easing = compositor.CreateCubicBezierEasingFunction(
+                PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2);
+
+            using var opacityAnim = compositor.CreateScalarKeyFrameAnimation();
+            opacityAnim.InsertKeyFrame(0f, 0f);
+            opacityAnim.InsertKeyFrame(1f, 1f, easing);
+            opacityAnim.Duration = duration;
+
+            using var scaleAnim = compositor.CreateVector3KeyFrameAnimation();
+            scaleAnim.InsertKeyFrame(0f, new Vector3(0.96f, 0.96f, 1f));
+            scaleAnim.InsertKeyFrame(1f, Vector3.One, easing);
+            scaleAnim.Duration = duration;
+
+            using var translateAnim = compositor.CreateScalarKeyFrameAnimation();
+            translateAnim.InsertKeyFrame(0f, -8f);
+            translateAnim.InsertKeyFrame(1f, 0f, easing);
+            translateAnim.Duration = duration;
+
+            visual.StartAnimation("Opacity", opacityAnim);
+            visual.StartAnimation("Scale", scaleAnim);
+            visual.StartAnimation("Translation.Y", translateAnim);
+        }
+        else if (overlay.Visibility == Visibility.Visible)
+        {
+            var duration = TimeSpan.FromMilliseconds(160);
+            using var easing = compositor.CreateCubicBezierEasingFunction(
+                new Vector2(0.4f, 0f), new Vector2(0.2f, 1f));
+
+            using var opacityAnim = compositor.CreateScalarKeyFrameAnimation();
+            opacityAnim.InsertKeyFrame(1f, 0f, easing);
+            opacityAnim.Duration = duration;
+
+            using var scaleAnim = compositor.CreateVector3KeyFrameAnimation();
+            scaleAnim.InsertKeyFrame(1f, new Vector3(0.96f, 0.96f, 1f), easing);
+            scaleAnim.Duration = duration;
+
+            using var translateAnim = compositor.CreateScalarKeyFrameAnimation();
+            translateAnim.InsertKeyFrame(1f, -6f, easing);
+            translateAnim.Duration = duration;
+
+            void CompleteHide()
+            {
+                if (_disposed || revision != _frameTimeRevision || _frameTimeTargetVisible)
+                {
+                    return;
+                }
+
+                _frameTimeFailsafeTimer?.Stop();
+                _frameTimeFailsafeTimer = null;
+                overlay.Visibility = Visibility.Collapsed;
+                visual.Opacity = 1f;
+                visual.Scale = Vector3.One;
+                visual.Properties.InsertVector3("Translation", Vector3.Zero);
+            }
+
+            var failsafe = _context.DispatcherQueue.CreateTimer();
+            failsafe.Interval = duration + TimeSpan.FromMilliseconds(140);
+            failsafe.IsRepeating = false;
+            failsafe.Tick += (_, _) => CompleteHide();
+            _frameTimeFailsafeTimer = failsafe;
+            failsafe.Start();
+
+            var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+            batch.Completed += (_, _) => _context.DispatcherQueue.TryEnqueue(CompleteHide);
+            visual.StartAnimation("Opacity", opacityAnim);
+            visual.StartAnimation("Scale", scaleAnim);
+            visual.StartAnimation("Translation.Y", translateAnim);
+            batch.End();
+        }
     }
 
     public void SetWindowVisible(bool visible)
@@ -157,7 +266,7 @@ internal sealed class StatsOverlayController : IDisposable
         _context.SetGraphActive(false);
     }
 
-    public void ShowDockPanel() => ApplyStatsVisibility(true);
+    public void ShowDockPanel(bool immediate = false) => ApplyStatsVisibility(true, immediate);
     public void HideDockPanel(bool immediate = false) => ApplyStatsVisibility(false, immediate);
 
     private void RefreshActivity()
@@ -203,6 +312,8 @@ internal sealed class StatsOverlayController : IDisposable
             return;
         }
         _disposed = true;
+        _frameTimeFailsafeTimer?.Stop();
+        _frameTimeFailsafeTimer = null;
         DetachToggleBindings();
         StopPolling();
         _dockMotion.Dispose();
@@ -423,11 +534,30 @@ internal sealed class StatsSectionChromeController
 
     private void SetChevronExpanded(string chevronName, bool expanded)
     {
-        if (_context.StatsDockPanel.FindName(chevronName) is FontIcon chevron &&
-            chevron.RenderTransform is RotateTransform rotate)
+        if (_context.StatsDockPanel.FindName(chevronName) is not FontIcon chevron)
         {
-            rotate.Angle = expanded ? 0 : -90;
+            return;
         }
+
+        var visual = ElementCompositionPreview.GetElementVisual(chevron);
+        if (chevron.RenderTransform is RotateTransform rotate && Math.Abs(rotate.Angle) > 0.01)
+        {
+            visual.RotationAngleInDegrees = (float)rotate.Angle;
+            rotate.Angle = 0;
+        }
+
+        var compositor = visual.Compositor;
+        var centerExpr = compositor.CreateExpressionAnimation(
+            "Vector3(this.Target.Size.X * 0.5f, this.Target.Size.Y * 0.5f, 0.0f)");
+        visual.StartAnimation("CenterPoint", centerExpr);
+
+        using var easing = compositor.CreateCubicBezierEasingFunction(
+            PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2);
+        using var anim = compositor.CreateScalarKeyFrameAnimation();
+        anim.InsertKeyFrame(1f, expanded ? 0f : -90f, easing);
+        anim.Duration = TimeSpan.FromMilliseconds(150);
+        anim.StopBehavior = AnimationStopBehavior.LeaveCurrentValue;
+        visual.StartAnimation("RotationAngleInDegrees", anim);
     }
 }
 
@@ -550,8 +680,8 @@ internal sealed class StatsOverlayCompositionController : IDisposable
     public void SetWindowVisible(bool visible)
         => _statsOverlayController.SetWindowVisible(visible);
 
-    public void ShowDockPanel()
-        => _statsOverlayController.ShowDockPanel();
+    public void ShowDockPanel(bool immediate = false)
+        => _statsOverlayController.ShowDockPanel(immediate);
 
     public void HideDockPanel(bool immediate = false)
         => _statsOverlayController.HideDockPanel(immediate);
@@ -593,9 +723,12 @@ internal sealed class StatsOverlayCompositionController : IDisposable
     {
         return new StatsOverlayController(new StatsOverlayControllerContext
         {
+            DispatcherQueue = context.Shell.DispatcherQueue,
             StatsToggle = context.Shell.StatsToggle,
             StatsDockPanel = context.Shell.StatsDockPanel,
             StatsDockMotionSurface = context.Shell.StatsDockMotionSurface,
+            StatsDockSpacer = context.Shell.StatsDockSpacer,
+            PreviewLayoutMotion = context.Shell.PreviewLayoutMotion,
             FrameTimeOverlay = context.Shell.FrameTimeOverlay,
             FrameTimeOverlayToggle = context.Shell.FrameTimeOverlayToggle,
             IsWindowClosing = context.Shell.IsWindowClosing,
@@ -749,11 +882,11 @@ internal enum StatsDockSimpleRowPool
 
 internal sealed class StatsDockPresentationController
 {
-    private static readonly SolidColorBrush MetricNeutralBrush = new(Windows.UI.Color.FromArgb(0xFF, 0xF1, 0xF1, 0xF1));
-    private static readonly SolidColorBrush MetricGoodBrush = new(Windows.UI.Color.FromArgb(0xFF, 0x70, 0xF0, 0x8B));
-    private static readonly SolidColorBrush MetricInfoBrush = new(Windows.UI.Color.FromArgb(0xFF, 0x55, 0xD6, 0xFF));
-    private static readonly SolidColorBrush MetricWarningBrush = new(Windows.UI.Color.FromArgb(0xFF, 0xFF, 0xC8, 0x57));
-    private static readonly SolidColorBrush MetricBadBrush = new(Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x6B, 0x6B));
+    private static readonly SolidColorBrush MetricNeutralBrush = new(Windows.UI.Color.FromArgb(0xFF, 0xED, 0xEE, 0xF0));
+    private static readonly SolidColorBrush MetricGoodBrush = new(Windows.UI.Color.FromArgb(0xFF, 0x3D, 0xD6, 0x8C));
+    private static readonly SolidColorBrush MetricInfoBrush = new(Windows.UI.Color.FromArgb(0xFF, 0xA3, 0xA5, 0xAB));
+    private static readonly SolidColorBrush MetricWarningBrush = new(Windows.UI.Color.FromArgb(0xFF, 0xF0, 0xB4, 0x3C));
+    private static readonly SolidColorBrush MetricBadBrush = new(Windows.UI.Color.FromArgb(0xFF, 0xF2, 0x35, 0x3B));
 
     private readonly StatsOverlayDockTargetsContext _context;
 

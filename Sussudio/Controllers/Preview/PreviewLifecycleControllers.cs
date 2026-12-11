@@ -461,7 +461,8 @@ internal sealed class PreviewTransitionAnimationController
 {
     // The latest opacity fade begun on each element (UI thread only). A start that fails within
     // the 200 ms placeholder fade-out reveals the placeholder again before that fade-out completes.
-    private static readonly ConditionalWeakTable<UIElement, Storyboard> LatestElementFades = new();
+    private static readonly ConditionalWeakTable<UIElement, StrongBox<long>> LatestFadeRevisions = new();
+    private static long _globalFadeRevision;
 
     private readonly PreviewTransitionAnimationControllerContext _context;
 
@@ -470,45 +471,28 @@ internal sealed class PreviewTransitionAnimationController
         _context = context;
     }
 
-    public void AddPreviewShellEntranceAnimations(Storyboard storyboard, EasingFunctionBase easing, int beginMs, int durationMs)
+    public void AnimatePreviewShellEntrance(int delayMs, int durationMs)
     {
-        var beginTime = TimeSpan.FromMilliseconds(beginMs);
+        var visual = ElementCompositionPreview.GetElementVisual(_context.PreviewBorder);
+        var compositor = visual.Compositor;
+        BindCenteredPoint(visual);
+        using var easing = compositor.CreateCubicBezierEasingFunction(
+            PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2);
+        var delay = TimeSpan.FromMilliseconds(delayMs);
         var duration = TimeSpan.FromMilliseconds(durationMs);
 
-        var previewFade = new DoubleAnimation
-        {
-            To = 1,
-            BeginTime = beginTime,
-            Duration = duration,
-            EasingFunction = easing
-        };
-        Storyboard.SetTarget(previewFade, _context.PreviewBorder);
-        Storyboard.SetTargetProperty(previewFade, "Opacity");
-        storyboard.Children.Add(previewFade);
+        using var fade = compositor.CreateScalarKeyFrameAnimation();
+        fade.DelayTime = delay;
+        fade.InsertKeyFrame(1f, 1f, easing);
+        fade.Duration = duration;
 
-        var previewScaleX = new DoubleAnimation
-        {
-            To = 1.0,
-            BeginTime = beginTime,
-            Duration = duration,
-            EasingFunction = easing,
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(previewScaleX, _context.PreviewBorderScale);
-        Storyboard.SetTargetProperty(previewScaleX, "ScaleX");
-        storyboard.Children.Add(previewScaleX);
+        using var scale = compositor.CreateVector3KeyFrameAnimation();
+        scale.DelayTime = delay;
+        scale.InsertKeyFrame(1f, Vector3.One, easing);
+        scale.Duration = duration;
 
-        var previewScaleY = new DoubleAnimation
-        {
-            To = 1.0,
-            BeginTime = beginTime,
-            Duration = duration,
-            EasingFunction = easing,
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(previewScaleY, _context.PreviewBorderScale);
-        Storyboard.SetTargetProperty(previewScaleY, "ScaleY");
-        storyboard.Children.Add(previewScaleY);
+        visual.StartAnimation("Opacity", fade);
+        visual.StartAnimation("Scale", scale);
     }
 
     public void ResetPreviewContentTransform()
@@ -516,38 +500,58 @@ internal sealed class PreviewTransitionAnimationController
         _context.PreviewContentGrid.Opacity = 1.0;
         _context.PreviewContentScale.ScaleX = 1.0;
         _context.PreviewContentScale.ScaleY = 1.0;
+        var visual = ElementCompositionPreview.GetElementVisual(_context.PreviewContentGrid);
+        visual.StopAnimation("Opacity");
+        visual.StopAnimation("Scale");
+        visual.Opacity = 1f;
+        visual.Scale = Vector3.One;
     }
 
     public Task AnimatePreviewOutAsync()
     {
         _context.FadeOutVideoFrameShadow(150);
-        return AnimatePreviewTransitionAsync(0.0, 0.97, 200, EasingMode.EaseIn);
+        return AnimatePreviewTransitionAsync(0.0f, 0.975f, 180, easeIn: true);
     }
 
     public Task AnimatePreviewInAsync()
     {
-        _context.FadeInVideoFrameShadow(0, 400);
+        _context.FadeInVideoFrameShadow(0, 360);
         return Task.WhenAll(
-            AnimatePreviewShellInAsync(350),
-            AnimatePreviewTransitionAsync(1.0, 1.0, 250, EasingMode.EaseOut));
+            AnimatePreviewShellInAsync(300),
+            AnimatePreviewTransitionAsync(1.0f, 1.0f, 240, easeIn: false));
     }
 
     public Task AnimatePreviewShellInAsync(int durationMs)
     {
-        if (_context.PreviewBorder.Opacity >= 0.999 &&
-            Math.Abs(_context.PreviewBorderScale.ScaleX - 1.0) < 0.001 &&
-            Math.Abs(_context.PreviewBorderScale.ScaleY - 1.0) < 0.001)
+        var visual = ElementCompositionPreview.GetElementVisual(_context.PreviewBorder);
+        if (visual.Opacity >= 0.999f &&
+            Math.Abs(visual.Scale.X - 1.0f) < 0.001f &&
+            Math.Abs(visual.Scale.Y - 1.0f) < 0.001f)
         {
             return Task.CompletedTask;
         }
 
-        var storyboard = new Storyboard();
-        AddPreviewShellEntranceAnimations(
-            storyboard,
-            new CubicEase { EasingMode = EasingMode.EaseOut },
-            beginMs: 0,
-            durationMs: durationMs);
-        return BeginStoryboardAsync(storyboard);
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var compositor = visual.Compositor;
+        BindCenteredPoint(visual);
+        using var easing = compositor.CreateCubicBezierEasingFunction(
+            PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2);
+        var duration = TimeSpan.FromMilliseconds(durationMs);
+
+        using var fade = compositor.CreateScalarKeyFrameAnimation();
+        fade.InsertKeyFrame(1f, 1f, easing);
+        fade.Duration = duration;
+
+        using var scale = compositor.CreateVector3KeyFrameAnimation();
+        scale.InsertKeyFrame(1f, Vector3.One, easing);
+        scale.Duration = duration;
+
+        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+        batch.Completed += (_, _) => tcs.TrySetResult(true);
+        visual.StartAnimation("Opacity", fade);
+        visual.StartAnimation("Scale", scale);
+        batch.End();
+        return tcs.Task;
     }
 
     public void PrepareStartupPresentation()
@@ -555,9 +559,15 @@ internal sealed class PreviewTransitionAnimationController
         _context.StopPreviewFadeInTimer();
         FadeOutElement(_context.NoDevicePlaceholder);
         _context.StartPreviewStartupOverlay();
-        _context.PreviewContentGrid.Opacity = 0.0;
-        _context.PreviewContentScale.ScaleX = 0.97;
-        _context.PreviewContentScale.ScaleY = 0.97;
+        _context.PreviewContentGrid.Opacity = 1.0;
+        _context.PreviewContentScale.ScaleX = 1.0;
+        _context.PreviewContentScale.ScaleY = 1.0;
+        var visual = ElementCompositionPreview.GetElementVisual(_context.PreviewContentGrid);
+        BindCenteredPoint(visual);
+        visual.StopAnimation("Opacity");
+        visual.StopAnimation("Scale");
+        visual.Opacity = 0f;
+        visual.Scale = new Vector3(0.975f, 0.975f, 1f);
     }
 
     public void RevealUnavailablePlaceholder()
@@ -565,96 +575,108 @@ internal sealed class PreviewTransitionAnimationController
         _context.StopPreviewStartupOverlay();
         _context.StopPreviewFadeInTimer();
         ResetPreviewContentTransform();
-        _ = AnimatePreviewShellInAsync(300);
+        _ = AnimatePreviewShellInAsync(280);
         FadeInElement(_context.NoDevicePlaceholder);
     }
 
     public static void FadeOutElement(UIElement element)
     {
-        var animation = new DoubleAnimation
+        var revision = ++_globalFadeRevision;
+        LatestFadeRevisions.AddOrUpdate(element, new StrongBox<long>(revision));
+        element.IsHitTestVisible = false;
+
+        var visual = ElementCompositionPreview.GetElementVisual(element);
+        var compositor = visual.Compositor;
+        var duration = TimeSpan.FromMilliseconds(180);
+        using var easing = compositor.CreateCubicBezierEasingFunction(
+            new Vector2(0.4f, 0f), new Vector2(0.2f, 1f));
+        using var anim = compositor.CreateScalarKeyFrameAnimation();
+        anim.InsertKeyFrame(1f, 0f, easing);
+        anim.Duration = duration;
+
+        DispatcherQueueTimer? failsafe = null;
+
+        void CompleteFadeOut()
         {
-            From = 1.0,
-            To = 0.0,
-            Duration = new Duration(TimeSpan.FromMilliseconds(200))
-        };
-        var storyboard = new Storyboard();
-        Storyboard.SetTarget(animation, element);
-        Storyboard.SetTargetProperty(animation, "Opacity");
-        storyboard.Completed += (_, _) =>
-        {
-            // A fade-in that started during this fade-out owns the element now; collapsing
-            // it here would hide a placeholder or overlay that was just shown again.
-            if (!LatestElementFades.TryGetValue(element, out var latest) || !ReferenceEquals(latest, storyboard))
+            failsafe?.Stop();
+            failsafe = null;
+
+            if (!LatestFadeRevisions.TryGetValue(element, out var latest) || latest.Value != revision)
             {
                 return;
             }
 
             element.Visibility = Visibility.Collapsed;
+            visual.Opacity = 1f;
             element.Opacity = 1.0;
-        };
-        storyboard.Children.Add(animation);
-        BeginElementFade(element, storyboard);
+        }
+
+        failsafe = element.DispatcherQueue.CreateTimer();
+        failsafe.Interval = duration + TimeSpan.FromMilliseconds(140);
+        failsafe.IsRepeating = false;
+        failsafe.Tick += (_, _) => CompleteFadeOut();
+        failsafe.Start();
+
+        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+        batch.Completed += (_, _) => element.DispatcherQueue.TryEnqueue(CompleteFadeOut);
+        visual.StartAnimation("Opacity", anim);
+        batch.End();
     }
 
     public static void FadeInElement(UIElement element)
     {
-        element.Opacity = 0.0;
+        var revision = ++_globalFadeRevision;
+        LatestFadeRevisions.AddOrUpdate(element, new StrongBox<long>(revision));
+
+        element.Opacity = 1.0;
+        element.IsHitTestVisible = true;
+        var visual = ElementCompositionPreview.GetElementVisual(element);
+        visual.StopAnimation("Opacity");
+        visual.Opacity = 0f;
         element.Visibility = Visibility.Visible;
-        var animation = new DoubleAnimation
-        {
-            From = 0.0,
-            To = 1.0,
-            Duration = new Duration(TimeSpan.FromMilliseconds(200))
-        };
-        var storyboard = new Storyboard();
-        Storyboard.SetTarget(animation, element);
-        Storyboard.SetTargetProperty(animation, "Opacity");
-        storyboard.Children.Add(animation);
-        BeginElementFade(element, storyboard);
+
+        var compositor = visual.Compositor;
+        using var easing = compositor.CreateCubicBezierEasingFunction(
+            PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2);
+        using var anim = compositor.CreateScalarKeyFrameAnimation();
+        anim.InsertKeyFrame(0f, 0f);
+        anim.InsertKeyFrame(1f, 1f, easing);
+        anim.Duration = TimeSpan.FromMilliseconds(220);
+        visual.StartAnimation("Opacity", anim);
     }
 
-    // Stops the fade this one replaces, so one storyboard at a time animates the element's opacity.
-    private static void BeginElementFade(UIElement element, Storyboard storyboard)
-    {
-        if (LatestElementFades.TryGetValue(element, out var replaced))
-        {
-            replaced.Stop();
-        }
-
-        LatestElementFades.AddOrUpdate(element, storyboard);
-        storyboard.Begin();
-    }
-
-    private Task AnimatePreviewTransitionAsync(double opacityTarget, double scaleTarget, int durationMs, EasingMode easingMode)
-    {
-        var duration = TimeSpan.FromMilliseconds(durationMs);
-        var easing = new CubicEase { EasingMode = easingMode };
-
-        var fade = new DoubleAnimation { To = opacityTarget, Duration = new Duration(duration), EasingFunction = easing };
-        Storyboard.SetTarget(fade, _context.PreviewContentGrid);
-        Storyboard.SetTargetProperty(fade, "Opacity");
-
-        var scaleX = new DoubleAnimation { To = scaleTarget, Duration = new Duration(duration), EasingFunction = easing };
-        Storyboard.SetTarget(scaleX, _context.PreviewContentScale);
-        Storyboard.SetTargetProperty(scaleX, "ScaleX");
-
-        var scaleY = new DoubleAnimation { To = scaleTarget, Duration = new Duration(duration), EasingFunction = easing };
-        Storyboard.SetTarget(scaleY, _context.PreviewContentScale);
-        Storyboard.SetTargetProperty(scaleY, "ScaleY");
-
-        var storyboard = new Storyboard();
-        storyboard.Children.Add(fade);
-        storyboard.Children.Add(scaleX);
-        storyboard.Children.Add(scaleY);
-        return BeginStoryboardAsync(storyboard);
-    }
-
-    private static Task BeginStoryboardAsync(Storyboard storyboard)
+    private Task AnimatePreviewTransitionAsync(float opacityTarget, float scaleTarget, int durationMs, bool easeIn)
     {
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        storyboard.Completed += (_, _) => tcs.TrySetResult(true);
-        storyboard.Begin();
+        var visual = ElementCompositionPreview.GetElementVisual(_context.PreviewContentGrid);
+        var compositor = visual.Compositor;
+        BindCenteredPoint(visual);
+        var duration = TimeSpan.FromMilliseconds(durationMs);
+        using var easing = easeIn
+            ? compositor.CreateCubicBezierEasingFunction(new Vector2(0.4f, 0f), new Vector2(0.2f, 1f))
+            : compositor.CreateCubicBezierEasingFunction(PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2);
+
+        using var fade = compositor.CreateScalarKeyFrameAnimation();
+        fade.InsertKeyFrame(1f, opacityTarget, easing);
+        fade.Duration = duration;
+
+        using var scale = compositor.CreateVector3KeyFrameAnimation();
+        scale.InsertKeyFrame(1f, new Vector3(scaleTarget, scaleTarget, 1f), easing);
+        scale.Duration = duration;
+
+        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+        batch.Completed += (_, _) => tcs.TrySetResult(true);
+        visual.StartAnimation("Opacity", fade);
+        visual.StartAnimation("Scale", scale);
+        batch.End();
         return tcs.Task;
+    }
+
+    private static void BindCenteredPoint(Visual visual)
+    {
+        var expr = visual.Compositor.CreateExpressionAnimation(
+            "Vector3(this.Target.Size.X * 0.5f, this.Target.Size.Y * 0.5f, 0.0f)");
+        visual.StartAnimation("CenterPoint", expr);
     }
 }
 
@@ -928,141 +950,178 @@ internal sealed class PreviewSurfaceShadowControllerContext
     public required UIElement VideoShadowHost { get; init; }
     public required UIElement ControlBarShadowHost { get; init; }
     public required FrameworkElement ControlBarBorder { get; init; }
+    public FrameworkElement? PreviewShadowHost { get; init; }
 }
 
 internal sealed class PreviewSurfaceShadowController
 {
+    internal const float VideoCornerRadius = 6f;
+
     private readonly PreviewSurfaceShadowControllerContext _context;
-    private SpriteVisual? _videoShadowVisual;
-    private SpriteVisual? _controlBarShadowVisual;
+    private CompositionRoundedRectangleGeometry? _videoClipGeometry;
+    private CompositionGeometricClip? _videoClip;
+    private bool _fullScreenClipDisabled;
+    private bool _cornerRadiusAnimated;
+    private double _lastMarginH;
+    private double _lastMarginV;
+    private double _lastFitW;
+    private double _lastFitH;
 
     public PreviewSurfaceShadowController(PreviewSurfaceShadowControllerContext context)
     {
         _context = context;
     }
 
-    public void UpdateVideoFrameBounds(double marginH, double marginV, double fitW, double fitH)
+    public void SetFullScreenClipDisabled(bool disabled)
     {
-        if (_videoShadowVisual == null)
+        _fullScreenClipDisabled = disabled;
+        _cornerRadiusAnimated = false;
+        if (!disabled && _videoClipGeometry != null)
+        {
+            _videoClipGeometry.StopAnimation("CornerRadius");
+            _videoClipGeometry.CornerRadius = new Vector2(VideoCornerRadius, VideoCornerRadius);
+        }
+
+        ApplyVideoClip();
+    }
+
+    public void AnimateVideoCornerRadius(
+        float fromRadius,
+        float toRadius,
+        TimeSpan duration,
+        Vector2 easingP1,
+        Vector2 easingP2)
+    {
+        if (_context.PreviewShadowHost == null || _lastFitW <= 0 || _lastFitH <= 0)
         {
             return;
         }
 
-        const float borderMarginH = 12f; // PreviewBorder Margin left/right
-        const float borderMarginV = 6f;  // PreviewBorder Margin top/bottom
-        const float hostMargin = 16f;    // PreviewShadowHost Margin
-        _videoShadowVisual.Offset = new Vector3(
-            borderMarginH + hostMargin + (float)marginH,
-            borderMarginV + hostMargin + (float)marginV,
-            0);
-        _videoShadowVisual.Size = new Vector2(Math.Max(0, (float)fitW), Math.Max(0, (float)fitH));
+        _fullScreenClipDisabled = false;
+        _cornerRadiusAnimated = true;
+        EnsureVideoClip();
+        if (_videoClipGeometry == null || _videoClip == null)
+        {
+            return;
+        }
+
+        var visual = ElementCompositionPreview.GetElementVisual(_context.PreviewShadowHost);
+        _videoClipGeometry.Offset = new Vector2((float)_lastMarginH, (float)_lastMarginV);
+        _videoClipGeometry.Size = new Vector2((float)_lastFitW, (float)_lastFitH);
+        _videoClipGeometry.StopAnimation("CornerRadius");
+        _videoClipGeometry.CornerRadius = new Vector2(fromRadius, fromRadius);
+        visual.Clip = _videoClip;
+
+        var compositor = _videoClipGeometry.Compositor;
+        using var easing = compositor.CreateCubicBezierEasingFunction(easingP1, easingP2);
+        using var anim = compositor.CreateVector2KeyFrameAnimation();
+        anim.InsertKeyFrame(0f, new Vector2(fromRadius, fromRadius));
+        anim.InsertKeyFrame(1f, new Vector2(toRadius, toRadius), easing);
+        anim.Duration = duration;
+        anim.StopBehavior = AnimationStopBehavior.LeaveCurrentValue;
+        _videoClipGeometry.StartAnimation("CornerRadius", anim);
+    }
+
+    public void UpdateVideoFrameBounds(double marginH, double marginV, double fitW, double fitH)
+    {
+        _lastMarginH = marginH;
+        _lastMarginV = marginV;
+        _lastFitW = fitW;
+        _lastFitH = fitH;
+        ApplyVideoClip();
     }
 
     public void ClearVideoFrameBounds()
     {
-        if (_videoShadowVisual != null)
+        _lastFitW = 0;
+        _lastFitH = 0;
+        if (_context.PreviewShadowHost != null)
         {
-            _videoShadowVisual.Size = Vector2.Zero;
+            var visual = ElementCompositionPreview.GetElementVisual(_context.PreviewShadowHost);
+            visual.Clip = null;
         }
     }
 
     public void SetupVideoFrameShadow()
     {
-        var compositor = ElementCompositionPreview.GetElementVisual(_context.VideoShadowHost).Compositor;
-
-        var shadow = compositor.CreateDropShadow();
-        shadow.BlurRadius = 16;
-        shadow.Color = Windows.UI.Color.FromArgb(160, 0, 0, 0);
-        shadow.Offset = new Vector3(0, 2, 0);
-        shadow.Mask = compositor.CreateColorBrush(Windows.UI.Color.FromArgb(255, 0, 0, 0));
-
-        var spriteVisual = compositor.CreateSpriteVisual();
-        spriteVisual.Shadow = shadow;
-
-        spriteVisual.Opacity = 0f; // Start invisible - faded in with preview entrance.
-        _videoShadowVisual = spriteVisual;
-        ElementCompositionPreview.SetElementChildVisual(_context.VideoShadowHost, spriteVisual);
+        // On the matte #0C0D0F canvas, a crisp 6px Composition rounded clip on the fitted
+        // video rect frames the hardware SwapChainPanel cleanly without invisible black shadows.
+        EnsureVideoClip();
+        ApplyVideoClip();
     }
 
     public void SetupControlBarShadow()
     {
-        var compositor = ElementCompositionPreview.GetElementVisual(_context.ControlBarShadowHost).Compositor;
-
-        var shadow = compositor.CreateDropShadow();
-        shadow.BlurRadius = 12;
-        shadow.Color = Windows.UI.Color.FromArgb(120, 0, 0, 0);
-        shadow.Offset = new Vector3(0, 1, 0);
-        shadow.Mask = compositor.CreateColorBrush(Windows.UI.Color.FromArgb(255, 0, 0, 0));
-
-        var spriteVisual = compositor.CreateSpriteVisual();
-        spriteVisual.Shadow = shadow;
-        spriteVisual.Opacity = 0f; // Start invisible - faded in with control bar entrance.
-
-        _controlBarShadowVisual = spriteVisual;
-        ElementCompositionPreview.SetElementChildVisual(_context.ControlBarShadowHost, spriteVisual);
-
-        // Track control bar size changes to keep the shadow aligned.
-        _context.ControlBarBorder.SizeChanged += (_, e) =>
-        {
-            if (_controlBarShadowVisual == null)
-            {
-                return;
-            }
-
-            var margin = _context.ControlBarBorder.Margin;
-            _controlBarShadowVisual.Offset = new Vector3((float)margin.Left, (float)margin.Top, 0);
-            _controlBarShadowVisual.Size = new Vector2((float)e.NewSize.Width, (float)e.NewSize.Height);
-        };
+        // Control deck is docked flush to the window bottom with a 1px hairline; no drop shadow.
     }
 
     public void ClearVideoFrameShadow()
     {
-        _videoShadowVisual = null;
+        ClearVideoFrameBounds();
+        _videoClip?.Dispose();
+        _videoClip = null;
+        _videoClipGeometry?.Dispose();
+        _videoClipGeometry = null;
         ElementCompositionPreview.SetElementChildVisual(_context.VideoShadowHost, null);
     }
 
     public void FadeInVideoFrameShadow(int delayMs, int durationMs)
-        => FadeIn(_videoShadowVisual, delayMs, durationMs);
-
-    public void FadeOutVideoFrameShadow(int durationMs)
-        => FadeOut(_videoShadowVisual, durationMs);
-
-    public void FadeInControlBarShadow(int delayMs, int durationMs)
-        => FadeIn(_controlBarShadowVisual, delayMs, durationMs);
-
-    private static void FadeIn(SpriteVisual? visual, int delayMs, int durationMs)
     {
-        if (visual == null)
-        {
-            return;
-        }
-
-        var compositor = visual.Compositor;
-        var animation = compositor.CreateScalarKeyFrameAnimation();
-        animation.InsertKeyFrame(0f, 0f);
-        animation.InsertKeyFrame(
-            1f,
-            1f,
-            compositor.CreateCubicBezierEasingFunction(new Vector2(0.25f, 0.1f), new Vector2(0.25f, 1f)));
-        animation.Duration = TimeSpan.FromMilliseconds(durationMs);
-        animation.DelayTime = TimeSpan.FromMilliseconds(delayMs);
-        visual.StartAnimation("Opacity", animation);
+        _ = delayMs;
+        _ = durationMs;
     }
 
-    private static void FadeOut(SpriteVisual? visual, int durationMs)
+    public void FadeOutVideoFrameShadow(int durationMs)
     {
-        if (visual == null)
+        _ = durationMs;
+    }
+
+    public void FadeInControlBarShadow(int delayMs, int durationMs)
+    {
+        _ = delayMs;
+        _ = durationMs;
+    }
+
+    private void EnsureVideoClip()
+    {
+        if (_videoClip != null || _context.PreviewShadowHost == null)
         {
             return;
         }
 
-        var compositor = visual.Compositor;
-        var animation = compositor.CreateScalarKeyFrameAnimation();
-        animation.InsertKeyFrame(
-            1f,
-            0f,
-            compositor.CreateCubicBezierEasingFunction(new Vector2(0.25f, 0.1f), new Vector2(0.25f, 1f)));
-        animation.Duration = TimeSpan.FromMilliseconds(durationMs);
-        visual.StartAnimation("Opacity", animation);
+        var compositor = ElementCompositionPreview.GetElementVisual(_context.PreviewShadowHost).Compositor;
+        _videoClipGeometry = compositor.CreateRoundedRectangleGeometry();
+        _videoClipGeometry.CornerRadius = new Vector2(VideoCornerRadius, VideoCornerRadius);
+        _videoClip = compositor.CreateGeometricClip(_videoClipGeometry);
+    }
+
+    private void ApplyVideoClip()
+    {
+        if (_context.PreviewShadowHost == null)
+        {
+            return;
+        }
+
+        var visual = ElementCompositionPreview.GetElementVisual(_context.PreviewShadowHost);
+        if (_fullScreenClipDisabled || _lastFitW <= 0 || _lastFitH <= 0)
+        {
+            visual.Clip = null;
+            return;
+        }
+
+        EnsureVideoClip();
+        if (_videoClipGeometry == null || _videoClip == null)
+        {
+            return;
+        }
+
+        _videoClipGeometry.Offset = new Vector2((float)_lastMarginH, (float)_lastMarginV);
+        _videoClipGeometry.Size = new Vector2((float)_lastFitW, (float)_lastFitH);
+        if (!_cornerRadiusAnimated)
+        {
+            _videoClipGeometry.CornerRadius = new Vector2(VideoCornerRadius, VideoCornerRadius);
+        }
+
+        visual.Clip = _videoClip;
     }
 }

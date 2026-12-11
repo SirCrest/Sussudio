@@ -1,9 +1,13 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Numerics;
 using System.Threading.Tasks;
+using Microsoft.UI.Composition;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 
@@ -62,6 +66,7 @@ internal sealed class LaunchStartupController
 
 internal sealed class LaunchEntranceAnimationControllerContext
 {
+    public required DispatcherQueue DispatcherQueue { get; init; }
     public required UIElement SplashContent { get; init; }
     public required UIElement SplashOverlay { get; init; }
     public required ScaleTransform SplashScale { get; init; }
@@ -73,14 +78,16 @@ internal sealed class LaunchEntranceAnimationControllerContext
     public required Func<bool> IsPreviewFirstVisualConfirmed { get; init; }
     public required Action StartSplashLoadingPhrases { get; init; }
     public required Action StopSplashLoadingPhrases { get; init; }
-    public required Action<Storyboard, EasingFunctionBase, int, int> AddPreviewShellEntranceAnimations { get; init; }
+    public required Action<int, int> AnimatePreviewShellEntrance { get; init; }
     public required Action FadeInControlBarShadow { get; init; }
 }
 
 internal sealed class LaunchEntranceAnimationController
 {
     private readonly LaunchEntranceAnimationControllerContext _context;
+    private DispatcherQueueTimer? _splashFailsafeTimer;
     private bool _played;
+    private bool _splashDismissed;
 
     public LaunchEntranceAnimationController(LaunchEntranceAnimationControllerContext context)
     {
@@ -89,27 +96,23 @@ internal sealed class LaunchEntranceAnimationController
 
     public void PrepareInitialState()
     {
-        _context.ControlBarBorder.Opacity = 0;
-        _context.ControlBarBorder.RenderTransformOrigin = new Windows.Foundation.Point(0.5, 1.0);
-        _context.ControlBarBorder.RenderTransform = new TranslateTransform { Y = 16 };
+        PrepareCompositedElement(_context.ControlBarBorder, initialOpacity: 0f, initialTranslateY: 8f);
 
-        _context.StatsRow.Opacity = 0;
-        _context.StatsRow.RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0);
-        _context.StatsRow.RenderTransform = new TranslateTransform { Y = -8 };
+        _context.PreviewBorderScale.ScaleX = 1.0;
+        _context.PreviewBorderScale.ScaleY = 1.0;
+        var previewVisual = ElementCompositionPreview.GetElementVisual(_context.PreviewBorder);
+        previewVisual.Opacity = 0f;
+        previewVisual.Scale = new Vector3(0.985f, 0.985f, 1f);
+        BindCenteredPoint(previewVisual);
 
-        _context.PreviewBorder.Opacity = 0;
-        _context.PreviewBorderScale.ScaleX = 0.97;
-        _context.PreviewBorderScale.ScaleY = 0.97;
-
-        foreach (var button in _context.GetEntranceButtons())
-        {
-            button.Opacity = 0;
-            if (button.RenderTransform is ScaleTransform transform)
-            {
-                transform.ScaleX = 0.85;
-                transform.ScaleY = 0.85;
-            }
-        }
+        _context.SplashScale.ScaleX = 1.0;
+        _context.SplashScale.ScaleY = 1.0;
+        _context.SplashContent.Opacity = 1.0;
+        _context.SplashOverlay.IsHitTestVisible = false;
+        var splashContentVisual = ElementCompositionPreview.GetElementVisual(_context.SplashContent);
+        ElementCompositionPreview.SetIsTranslationEnabled(_context.SplashContent, true);
+        splashContentVisual.Opacity = 0f;
+        splashContentVisual.Properties.InsertVector3("Translation", new Vector3(0f, 6f, 0f));
     }
 
     public void PlaySplashAndEntrance()
@@ -120,195 +123,144 @@ internal sealed class LaunchEntranceAnimationController
         }
 
         _played = true;
-        _context.StartSplashLoadingPhrases();
+        _context.SplashOverlay.IsHitTestVisible = false;
 
-        var easing = new CubicEase { EasingMode = EasingMode.EaseOut };
-        var easingIn = new CubicEase { EasingMode = EasingMode.EaseIn };
+        // Failsafe guarantees the splash overlay never stays stuck above interactive chrome
+        // even if a Composition batch callback is deferred while cloaked or occluded.
+        _splashFailsafeTimer = _context.DispatcherQueue.CreateTimer();
+        _splashFailsafeTimer.Interval = TimeSpan.FromMilliseconds(900);
+        _splashFailsafeTimer.IsRepeating = false;
+        _splashFailsafeTimer.Tick += (_, _) => DismissSplashAndPlayEntrance();
+        _splashFailsafeTimer.Start();
 
-        // Phase 0: let the dark window settle first, then fade the title and loading
-        // phrase in shortly afterward so startup feels composed rather than abrupt.
-        var contentFadeIn = new DoubleAnimation
+        var contentVisual = ElementCompositionPreview.GetElementVisual(_context.SplashContent);
+        var overlayVisual = ElementCompositionPreview.GetElementVisual(_context.SplashOverlay);
+        var compositor = overlayVisual.Compositor;
+
+        using var easeOut = compositor.CreateCubicBezierEasingFunction(
+            PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2);
+        using var easeOutFast = compositor.CreateCubicBezierEasingFunction(
+            new Vector2(0.4f, 0f), new Vector2(1f, 1f));
+
+        // Brief composed emblem fade-in (120ms), followed immediately by a clean 160ms dissolve.
+        using var contentFade = compositor.CreateScalarKeyFrameAnimation();
+        contentFade.InsertKeyFrame(0f, 0f);
+        contentFade.InsertKeyFrame(1f, 1f, easeOut);
+        contentFade.Duration = TimeSpan.FromMilliseconds(120);
+
+        using var contentRise = compositor.CreateScalarKeyFrameAnimation();
+        contentRise.InsertKeyFrame(0f, 6f);
+        contentRise.InsertKeyFrame(1f, 0f, easeOut);
+        contentRise.Duration = TimeSpan.FromMilliseconds(120);
+
+        contentVisual.StartAnimation("Opacity", contentFade);
+        contentVisual.StartAnimation("Translation.Y", contentRise);
+
+        using var overlayFade = compositor.CreateScalarKeyFrameAnimation();
+        overlayFade.DelayTime = TimeSpan.FromMilliseconds(140);
+        overlayFade.InsertKeyFrame(0f, 1f);
+        overlayFade.InsertKeyFrame(1f, 0f, easeOutFast);
+        overlayFade.Duration = TimeSpan.FromMilliseconds(160);
+
+        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+        batch.Completed += (_, _) => _context.DispatcherQueue.TryEnqueue(DismissSplashAndPlayEntrance);
+        overlayVisual.StartAnimation("Opacity", overlayFade);
+        batch.End();
+    }
+
+    private void DismissSplashAndPlayEntrance()
+    {
+        if (_splashDismissed)
         {
-            From = 0,
-            To = 1,
-            BeginTime = TimeSpan.FromMilliseconds(180),
-            Duration = TimeSpan.FromMilliseconds(420),
-            EasingFunction = easing
-        };
-        Storyboard.SetTarget(contentFadeIn, _context.SplashContent);
-        Storyboard.SetTargetProperty(contentFadeIn, "Opacity");
+            return;
+        }
 
-        // Phase 1: keep the splash up long enough for hidden device priming to begin,
-        // then ease into the chrome while the preview shell waits for real frames.
-        var splashFade = new DoubleAnimation
-        {
-            From = 1,
-            To = 0,
-            BeginTime = TimeSpan.FromMilliseconds(3000),
-            Duration = TimeSpan.FromMilliseconds(500),
-            EasingFunction = easingIn
-        };
-        Storyboard.SetTarget(splashFade, _context.SplashOverlay);
-        Storyboard.SetTargetProperty(splashFade, "Opacity");
+        _splashDismissed = true;
+        _splashFailsafeTimer?.Stop();
+        _splashFailsafeTimer = null;
 
-        var splashScaleX = new DoubleAnimation
-        {
-            From = 1.0,
-            To = 0.95,
-            BeginTime = TimeSpan.FromMilliseconds(3000),
-            Duration = TimeSpan.FromMilliseconds(500),
-            EasingFunction = easingIn,
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(splashScaleX, _context.SplashScale);
-        Storyboard.SetTargetProperty(splashScaleX, "ScaleX");
-
-        var splashScaleY = new DoubleAnimation
-        {
-            From = 1.0,
-            To = 0.95,
-            BeginTime = TimeSpan.FromMilliseconds(3000),
-            Duration = TimeSpan.FromMilliseconds(500),
-            EasingFunction = easingIn,
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(splashScaleY, _context.SplashScale);
-        Storyboard.SetTargetProperty(splashScaleY, "ScaleY");
-
-        var splashStoryboard = new Storyboard();
-        splashStoryboard.Children.Add(contentFadeIn);
-        splashStoryboard.Children.Add(splashFade);
-        splashStoryboard.Children.Add(splashScaleX);
-        splashStoryboard.Children.Add(splashScaleY);
-        splashStoryboard.Completed += (_, _) =>
+        try
         {
             _context.StopSplashLoadingPhrases();
+        }
+        catch (Exception ex)
+        {
+            Sussudio.Logger.Log($"LAUNCH_SPLASH_PHRASE_STOP_FAIL type={ex.GetType().Name} msg='{ex.Message}'");
+        }
+        finally
+        {
+            _context.SplashOverlay.IsHitTestVisible = false;
             _context.SplashOverlay.Visibility = Visibility.Collapsed;
-            PlayEntranceAnimation();
-        };
-        splashStoryboard.Begin();
+            var overlayVisual = ElementCompositionPreview.GetElementVisual(_context.SplashOverlay);
+            overlayVisual.StopAnimation("Opacity");
+            overlayVisual.Opacity = 1f;
+        }
+
+        PlayEntranceAnimation();
     }
 
     private void PlayEntranceAnimation()
     {
-        var easing = new CubicEase { EasingMode = EasingMode.EaseOut };
-        var storyboard = new Storyboard();
+        var barVisual = ElementCompositionPreview.GetElementVisual(_context.ControlBarBorder);
+        var compositor = barVisual.Compositor;
+        using var easeOut = compositor.CreateCubicBezierEasingFunction(
+            PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2);
 
-        // 1. Control bar: slide up 20px + fade in (0ms, 350ms)
-        var barFade = new DoubleAnimation
-        {
-            From = 0,
-            To = 1,
-            Duration = TimeSpan.FromMilliseconds(350),
-            EasingFunction = easing
-        };
-        Storyboard.SetTarget(barFade, _context.ControlBarBorder);
-        Storyboard.SetTargetProperty(barFade, "Opacity");
-        storyboard.Children.Add(barFade);
+        // Single calm deck reveal (no button popcorn stagger).
+        StartSlideFadeIn(barVisual, delayMs: 0, durationMs: 240, fromY: 8f, easeOut);
 
-        var barSlide = new DoubleAnimation
-        {
-            From = 20,
-            To = 0,
-            Duration = TimeSpan.FromMilliseconds(350),
-            EasingFunction = easing,
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(barSlide, (TranslateTransform)_context.ControlBarBorder.RenderTransform);
-        Storyboard.SetTargetProperty(barSlide, "Y");
-        storyboard.Children.Add(barSlide);
-
-        // 2. Buttons stagger: 50ms offset, 200ms each (starting at 150ms)
-        var buttons = _context.GetEntranceButtons();
-        for (var i = 0; i < buttons.Count; i++)
-        {
-            var button = buttons[i];
-            var beginTime = TimeSpan.FromMilliseconds(150 + (i * 50));
-            var duration = TimeSpan.FromMilliseconds(200);
-
-            var buttonFade = new DoubleAnimation
-            {
-                From = 0,
-                To = 1,
-                BeginTime = beginTime,
-                Duration = duration,
-                EasingFunction = easing
-            };
-            Storyboard.SetTarget(buttonFade, button);
-            Storyboard.SetTargetProperty(buttonFade, "Opacity");
-            storyboard.Children.Add(buttonFade);
-
-            if (button.RenderTransform is ScaleTransform transform)
-            {
-                var scaleX = new DoubleAnimation
-                {
-                    From = 0.85,
-                    To = 1.0,
-                    BeginTime = beginTime,
-                    Duration = duration,
-                    EasingFunction = easing,
-                    EnableDependentAnimation = true
-                };
-                Storyboard.SetTarget(scaleX, transform);
-                Storyboard.SetTargetProperty(scaleX, "ScaleX");
-                storyboard.Children.Add(scaleX);
-
-                var scaleY = new DoubleAnimation
-                {
-                    From = 0.85,
-                    To = 1.0,
-                    BeginTime = beginTime,
-                    Duration = duration,
-                    EasingFunction = easing,
-                    EnableDependentAnimation = true
-                };
-                Storyboard.SetTarget(scaleY, transform);
-                Storyboard.SetTargetProperty(scaleY, "ScaleY");
-                storyboard.Children.Add(scaleY);
-            }
-        }
-
-        // 3. Stats row: slide down 10px + fade in (600ms begin, 300ms duration)
-        var statsFade = new DoubleAnimation
-        {
-            From = 0,
-            To = 1,
-            BeginTime = TimeSpan.FromMilliseconds(600),
-            Duration = TimeSpan.FromMilliseconds(300),
-            EasingFunction = easing
-        };
-        Storyboard.SetTarget(statsFade, _context.StatsRow);
-        Storyboard.SetTargetProperty(statsFade, "Opacity");
-        storyboard.Children.Add(statsFade);
-
-        var statsSlide = new DoubleAnimation
-        {
-            From = -10,
-            To = 0,
-            BeginTime = TimeSpan.FromMilliseconds(600),
-            Duration = TimeSpan.FromMilliseconds(300),
-            EasingFunction = easing,
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(statsSlide, (TranslateTransform)_context.StatsRow.RenderTransform);
-        Storyboard.SetTargetProperty(statsSlide, "Y");
-        storyboard.Children.Add(statsSlide);
-
-        // 4. Preview shell: only reveal it if the first visual is already confirmed.
         if (_context.IsPreviewFirstVisualConfirmed())
         {
-            _context.AddPreviewShellEntranceAnimations(storyboard, easing, 900, 400);
+            _context.AnimatePreviewShellEntrance(40, 260);
         }
         else
         {
             Sussudio.Logger.Log("LAUNCH_PREVIEW_REVEAL_DEFERRED reason=waiting-for-first-visual");
         }
 
-        storyboard.Begin();
-
-        // 5. Control bar shadow depth fade-in (Composition animation, compositor thread)
-        // Delayed so the bar appears first, then gains depth.
         _context.FadeInControlBarShadow();
+    }
+
+    private static void PrepareCompositedElement(UIElement element, float initialOpacity, float initialTranslateY)
+    {
+        ElementCompositionPreview.SetIsTranslationEnabled(element, true);
+        var visual = ElementCompositionPreview.GetElementVisual(element);
+        visual.Opacity = initialOpacity;
+        visual.Properties.InsertVector3("Translation", new Vector3(0f, initialTranslateY, 0f));
+    }
+
+    private static void BindCenteredPoint(Visual visual)
+    {
+        var expr = visual.Compositor.CreateExpressionAnimation(
+            "Vector3(this.Target.Size.X * 0.5f, this.Target.Size.Y * 0.5f, 0.0f)");
+        visual.StartAnimation("CenterPoint", expr);
+    }
+
+    private static void StartSlideFadeIn(
+        Visual visual,
+        int delayMs,
+        int durationMs,
+        float fromY,
+        CompositionEasingFunction easing)
+    {
+        var compositor = visual.Compositor;
+        var delay = TimeSpan.FromMilliseconds(delayMs);
+        var duration = TimeSpan.FromMilliseconds(durationMs);
+
+        using var fade = compositor.CreateScalarKeyFrameAnimation();
+        fade.DelayTime = delay;
+        fade.InsertKeyFrame(0f, 0f);
+        fade.InsertKeyFrame(1f, 1f, easing);
+        fade.Duration = duration;
+
+        using var translate = compositor.CreateScalarKeyFrameAnimation();
+        translate.DelayTime = delay;
+        translate.InsertKeyFrame(0f, fromY);
+        translate.InsertKeyFrame(1f, 0f, easing);
+        translate.Duration = duration;
+
+        visual.StartAnimation("Opacity", fade);
+        visual.StartAnimation("Translation.Y", translate);
     }
 }
 
@@ -432,11 +384,11 @@ internal static class SplashLoadingPhraseCatalog
 {
     private static readonly string[] DefaultSplashLoadingPhrases =
     {
-        "Reticulating splines",
-        "Re-rounding corners",
-        "Warming the silicon",
-        "Calibrating HDR",
-        "Summoning Phil",
+        "Initializing capture pipeline",
+        "Preparing video surface",
+        "Syncing audio endpoints",
+        "Checking hardware encoders",
+        "Ready",
     };
 
     private static string[]? _cachedSplashPhrases;

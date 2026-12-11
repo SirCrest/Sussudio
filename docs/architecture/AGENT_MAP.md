@@ -97,10 +97,10 @@ tests that pin which file owns a symbol; see AGENTS.md § Testing Policy.
 | App service contracts | `Sussudio/Services/Contracts/ServiceContracts.cs`, `Sussudio/Services/Contracts/ISourceSignalTelemetryProvider.cs` | Shared source, recording, preview, and telemetry interfaces, separate from `Sussudio.Automation.Contracts` wire/protocol contracts. |
 | Recording | `Sussudio/Services/Recording/LibAvEncoder.cs`, `LibAvEncoder.Audio.cs`, `LibAvEncoder.VideoFrames.cs`, `LibAvRecordingSink.cs`, `Sussudio/Services/Recording/Verification/RecordingVerifier.cs`, `InProcessRecordingStructureVerifier.cs` | Encoder lifecycle, audio/video input, sink queues, and verification. See [recording](#recording). |
 | Portable release tooling | `tools/reliability-gates.ps1`, `tools/package-github-release.ps1`, `tools/release/release-helpers.ps1`, `Sussudio/ffmpeg/manifest.json` | Reliability gates, package assembly, shared release helpers, and native-runtime manifest. |
-| Flashback | `FlashbackDecoder.cs`, `FlashbackPlaybackController.cs`, `FlashbackPlaybackCommandMailbox.cs`, `FlashbackPlaybackController.PlaybackFrames.cs`, `FlashbackPlaybackController.ThreadCommands.cs`, `FlashbackEncoderSink.cs`, `FlashbackBufferManager.cs`, `FlashbackStartupCacheCleanup.cs`, `FlashbackExporter.cs`, `FlashbackExportOutputTransaction.cs`, `FlashbackExportPlanner.cs` | Buffer retention, encoding, playback, and transactional export. See [Flashback](#flashback) for per-owner lifetimes and invariants. |
+| Flashback | `FlashbackDecoder.cs`, `FlashbackPlaybackController.cs`, `FlashbackPlaybackCommandMailbox.cs`, `FlashbackPlaybackController.PlaybackFrames.cs`, `FlashbackPlaybackController.ThreadCommands.cs`, `FlashbackEncoderSink.cs`, `FlashbackBufferManager.cs`, `FlashbackStartupCacheCleanup.cs`, `FlashbackExporter.cs`, `FlashbackExportOutputTransaction.cs`, `FlashbackExportPlanner.cs`, `FlashbackThumbnailStrip.cs` | Buffer retention, encoding, playback, transactional export, and bounded live filmstrip thumbnail sampling/projection (`FlashbackThumbnailStrip.cs`, UI rendering in `Sussudio/Controllers/Flashback/FlashbackFilmstripController.cs`). See [Flashback](#flashback) for per-owner lifetimes and invariants. |
 | Flashback playback command handlers | `FlashbackPlaybackController.ThreadCommands.cs` | Playback-thread dispatch, seek/scrub transitions, frame stepping, and terminal live restore. |
-| Preview rendering | `D3D11PreviewRenderer.cs`, `D3D11PreviewRenderer.RenderPasses.cs`, `D3D11PreviewRenderer.Resources.cs`, `D3D11PreviewRenderer.GpuTiming.cs`, `PreviewOutputSizePolicy.cs`, `PreviewRefreshCadencePolicy.cs`, `PreviewScreenshotCapture.cs` | Render-thread scheduling with waitable presentation, render passes, GPU resource lifetime, GPU render timing, missed refreshes against the source cadence, and screenshots. See [UI and presentation](#ui-shell-and-presentation). |
-| UI shell | `Sussudio/MainWindow.xaml.cs` composition root and XAML adapter; feature behavior lives in controllers under `Sussudio/Controllers/` | The single code-behind file wires XAML to feature controllers. See [UI and presentation](#ui-shell-and-presentation). |
+| Preview rendering | `D3D11PreviewRenderer.cs`, `D3D11PreviewRenderer.RenderPasses.cs`, `D3D11PreviewRenderer.Resources.cs`, `D3D11PreviewRenderer.GpuTiming.cs`, `D3D11PreviewRenderer.Thumbnails.cs`, `PreviewOutputSizePolicy.cs`, `PreviewRefreshCadencePolicy.cs`, `PreviewScreenshotCapture.cs` | Render-thread scheduling with waitable presentation, render passes, GPU resource lifetime, GPU render timing, non-blocking Flashback filmstrip thumbnail tap (`D3D11PreviewRenderer.Thumbnails.cs`), trailing-debounce output sizing (`PreviewOutputSizePolicy.cs`), missed refreshes against the source cadence, and screenshots. See [UI and presentation](#ui-shell-and-presentation). |
+| UI shell | `Sussudio/MainWindow.xaml.cs` composition root and XAML adapter; feature behavior lives in controllers under `Sussudio/Controllers/` (including `Shell/PreviewLayoutMotionController.cs` + `Shell/PreviewLayoutFlipMath.cs` for GPU-composited FLIP layout transitions and `Flashback/FlashbackFilmstripController.cs` for NLE filmstrip + timecode ruler rendering) | The single code-behind file wires XAML to feature controllers. See [UI and presentation](#ui-shell-and-presentation). |
 | Presentation | `MainViewModel.*.cs` facade/feature partial family, `Sussudio/ViewModels/MainViewModel.cs`, plus focused `Sussudio/ViewModels` policy/presentation helpers | View-model facade, feature state, and presentation policies. See [UI and presentation](#ui-shell-and-presentation). |
 
 ### Flashback export output transaction
@@ -1457,9 +1457,12 @@ Primary current owners:
 
 - `Sussudio/MainWindow.xaml.cs` for shell, renderer, fullscreen, screenshots,
   animations, and window lifecycle.
-- `Sussudio/Controllers/FullScreen/FullScreenController.cs` owns fullscreen public
-  toggle/state, enter/exit orchestration, rect animation and size waits,
-  chrome/material state, overlay pointer/auto-hide behavior, and full-screen key
+- `Sussudio/Controllers/FullScreen/FullScreenController.cs` and
+  `Sussudio/Controllers/FullScreen/FullScreenTransitionMath.cs` own fullscreen
+  public toggle/state, enter/exit orchestration, monitor-space FLIP lift/settle
+  geometry, synchronous `SizeChanged` transition lock-in, corner-radius and
+  backdrop scrim transitions, chrome/material state, overlay pointer/auto-hide
+  behavior, and full-screen key
   routing behind the shared full-screen context.
   `Sussudio/MainWindow.xaml.cs` wires the controller context,
   button/menu/double-tap and automation command adapters, key routing, pointer,
@@ -1667,7 +1670,15 @@ Primary current owners:
   to collect independent fresh snapshots.
   `Sussudio/Controllers/Stats/StatsDockMotionController.cs` owns fixed-slot dock
   visibility, compositor translation/opacity, reduced motion, clipping, and
-  revision-checked transition completion. Width is not animated.
+  revision-checked transition completion, coordinating its layout spacer with
+  `Sussudio/Controllers/Shell/PreviewLayoutMotionController.cs` so the preview
+  glides smoothly via GPU FLIP without per-frame SwapChainPanel resizing.
+  `Sussudio/Controllers/Shell/PreviewLayoutFlipMath.cs` owns pure FLIP geometry
+  and cubic-bezier interpolation rules covered by `PreviewLayoutFlipMathTests.cs`.
+  `Sussudio/Controllers/Flashback/FlashbackFilmstripController.cs` owns the NLE
+  filmstrip tile grid, rounded compositor clip, dynamic timecode ruler, and hover
+  scrub timestamp pill backed by `Sussudio/Services/Flashback/FlashbackThumbnailStrip.cs`
+  and `Sussudio/Services/Preview/D3D11PreviewRenderer.Thumbnails.cs`.
   `Sussudio/MainWindow.xaml.cs` is the XAML-facing
   surface for stats visibility, polling, snapshot source wiring, frame-time
   targets, and section chrome commands; stats provider/controller context

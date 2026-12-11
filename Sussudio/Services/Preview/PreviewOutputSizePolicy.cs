@@ -12,6 +12,7 @@ internal static class PreviewOutputSizePolicy
     internal const int BucketPixels = 64;
     internal const int MinimumResizeDeltaPixels = 96;
     internal const int ResizeDebounceMilliseconds = 250;
+    internal const int MaxLayoutTransitionHoldMilliseconds = 2500;
 
     internal static PreviewOutputSize Resolve(int panelWidth, int panelHeight, int fallbackWidth, int fallbackHeight)
     {
@@ -62,6 +63,58 @@ internal static class PreviewOutputSizePolicy
         return Math.Abs(current.Width - target.Width) >= MinimumResizeDeltaPixels ||
                Math.Abs(current.Height - target.Height) >= MinimumResizeDeltaPixels;
     }
+
+    /// <summary>
+    /// Trailing-debounce gate for swap-chain buffer reallocation. Initial startup sizing
+    /// (<paramref name="currentWidth"/> &lt;= 0) proceeds immediately. Once running, buffer
+    /// reallocation waits until active UI layout animations finish and the panel size has
+    /// settled for <see cref="ResizeDebounceMilliseconds"/> so GPU composition scaling handles
+    /// motion without mid-animation <c>ResizeBuffers</c> stutters.
+    /// </summary>
+    internal static bool CanResizeOutputNow(
+        int currentWidth,
+        int currentHeight,
+        bool layoutTransitionActive,
+        long lastPanelSizeChangeTick,
+        long lastOutputResizeTick,
+        long nowTick,
+        long layoutTransitionStartedTick = 0)
+    {
+        if (currentWidth <= 0 || currentHeight <= 0)
+        {
+            return true;
+        }
+
+        if (layoutTransitionActive)
+        {
+            // Safety valve: ignore a transition gate held longer than MaxLayoutTransitionHoldMilliseconds
+            // so a missed/failed UI transition can never freeze swap-chain resizing permanently.
+            var transitionExpired =
+                layoutTransitionStartedTick != 0 &&
+                nowTick - layoutTransitionStartedTick >= MaxLayoutTransitionHoldMilliseconds;
+            if (!transitionExpired)
+            {
+                return false;
+            }
+        }
+
+        if (lastPanelSizeChangeTick != 0 &&
+            nowTick - lastPanelSizeChangeTick < ResizeDebounceMilliseconds)
+        {
+            return false;
+        }
+
+        if (lastOutputResizeTick != 0 &&
+            nowTick - lastOutputResizeTick < ResizeDebounceMilliseconds)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    internal static int ClampLayoutTransitionRefCount(int count)
+        => count > 0 ? count : 0;
 
     private static int RoundToBucket(int value)
         => Math.Max(2, ((Math.Max(2, value) + (BucketPixels / 2)) / BucketPixels) * BucketPixels);

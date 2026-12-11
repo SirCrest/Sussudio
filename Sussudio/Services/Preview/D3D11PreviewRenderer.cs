@@ -107,8 +107,11 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
     private int _configuredOutputHeight;
     private int _requestedOutputWidth;
     private int _requestedOutputHeight;
+    private long _lastPanelSizeChangeTick;
     private long _lastOutputResizeTick;
     private long _outputResizeCount;
+    private int _layoutTransitionActiveCount;
+    private long _layoutTransitionStartedTick;
     private Format _configuredInputFormat = Format.Unknown;
     private bool _configuredHdr;
     private bool _fullRangeInput;
@@ -293,6 +296,36 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         set => Volatile.Write(ref _fullRangeInput, value);
     }
 
+    public void SetLayoutTransitionActive(bool active)
+    {
+        if (active)
+        {
+            var count = Interlocked.Increment(ref _layoutTransitionActiveCount);
+            if (count == 1)
+            {
+                Interlocked.Exchange(ref _layoutTransitionStartedTick, Environment.TickCount64);
+            }
+
+            return;
+        }
+
+        var decremented = Interlocked.Decrement(ref _layoutTransitionActiveCount);
+        var remaining = PreviewOutputSizePolicy.ClampLayoutTransitionRefCount(decremented);
+        if (decremented < 0)
+        {
+            Interlocked.Exchange(ref _layoutTransitionActiveCount, 0);
+        }
+
+        if (remaining == 0)
+        {
+            Interlocked.Exchange(ref _layoutTransitionStartedTick, 0);
+            // Mark the settle point so trailing resize debounce runs cleanly after motion stops.
+            Interlocked.Exchange(ref _lastPanelSizeChangeTick, Environment.TickCount64 - PreviewOutputSizePolicy.ResizeDebounceMilliseconds);
+            Interlocked.Exchange(ref _compositionTransformDirty, 1);
+            SignalFrameReady("layout_transition_end");
+        }
+    }
+
     public void OnPanelSizeChanged(double logicalWidth, double logicalHeight, double rasterizationScale)
     {
         if (logicalWidth <= 0 || logicalHeight <= 0 || rasterizationScale <= 0) return;
@@ -312,6 +345,7 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
             Math.Max(1, Volatile.Read(ref _naturalHeight)));
         Volatile.Write(ref _requestedOutputWidth, target.Width);
         Volatile.Write(ref _requestedOutputHeight, target.Height);
+        Interlocked.Exchange(ref _lastPanelSizeChangeTick, Environment.TickCount64);
         Interlocked.Exchange(ref _compositionTransformDirty, 1);
         SignalFrameReady("panel_size_changed");
         Logger.Log($"D3D11_PREVIEW_PANEL_SIZE width={pixelWidth} height={pixelHeight} target={target.Width}x{target.Height} scale={rasterizationScale}.");
@@ -764,6 +798,7 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
                 height);
             Volatile.Write(ref _requestedOutputWidth, outputTarget.Width);
             Volatile.Write(ref _requestedOutputHeight, outputTarget.Height);
+            Interlocked.Exchange(ref _lastPanelSizeChangeTick, 0);
             Interlocked.Exchange(ref _lastOutputResizeTick, 0);
             Interlocked.Exchange(ref _outputResizeCount, 0);
 
@@ -1039,8 +1074,18 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         }
 
         var now = Environment.TickCount64;
+        var layoutTransitionActive = Volatile.Read(ref _layoutTransitionActiveCount) > 0;
+        var layoutTransitionStarted = Interlocked.Read(ref _layoutTransitionStartedTick);
+        var lastPanelSizeChange = Interlocked.Read(ref _lastPanelSizeChangeTick);
         var lastResize = Interlocked.Read(ref _lastOutputResizeTick);
-        if (lastResize != 0 && now - lastResize < PreviewOutputSizePolicy.ResizeDebounceMilliseconds)
+        if (!PreviewOutputSizePolicy.CanResizeOutputNow(
+                _configuredOutputWidth,
+                _configuredOutputHeight,
+                layoutTransitionActive,
+                lastPanelSizeChange,
+                lastResize,
+                now,
+                layoutTransitionStarted))
         {
             return;
         }
