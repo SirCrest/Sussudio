@@ -312,7 +312,7 @@ public sealed class ProcessFailureEvidenceTests
             {
                 var arguments = Get<string>(spec, "Arguments");
                 var phase = arguments.Contains("-version", StringComparison.Ordinal) ? "availability"
-                    : arguments.Contains("-show_frames", StringComparison.Ordinal) ? "cadence"
+                    : arguments.Contains("-show_packets", StringComparison.Ordinal) || arguments.Contains("-show_frames", StringComparison.Ordinal) ? "cadence"
                     : arguments.Contains("side_data_list", StringComparison.Ordinal) ? "HDR side-data"
                     : "metadata";
                 Phases.Add(phase);

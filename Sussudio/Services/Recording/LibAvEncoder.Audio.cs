@@ -34,6 +34,8 @@ internal sealed unsafe partial class LibAvEncoder
         public long NextPts;
         /// <summary>Cached copy of <see cref="AVCodecContext.time_base"/> set at open time.</summary>
         public AVRational CachedTimeBase;
+        /// <summary>Video frame index at which drift correction last ran for this stream.</summary>
+        public long LastDriftCorrectionVideoFrame;
     }
 
     private long _audioSamplesReceived;
@@ -269,6 +271,7 @@ internal sealed unsafe partial class LibAvEncoder
         var queuedSamples = s.BufferedSamples + convertedSamples;
         var queuedStreamSamples = s.NextPts + queuedSamples;
         var correctionSamples = GetDriftCorrectionSamples(
+            ref s,
             queuedStreamSamples,
             s.CodecCtx->sample_rate,
             out var correctionVideoFrame,
@@ -289,9 +292,10 @@ internal sealed unsafe partial class LibAvEncoder
             appliedCorrectionSamples += correctionSamples;
         }
 
-        if (trackDriftCorrection && (correctionSamples == 0 || appliedCorrectionSamples == correctionSamples))
+        if (correctionVideoFrame > 0 &&
+            (correctionSamples == 0 || appliedCorrectionSamples == correctionSamples))
         {
-            _lastDriftCorrectionVideoFrame = correctionVideoFrame;
+            s.LastDriftCorrectionVideoFrame = correctionVideoFrame;
         }
 
         s.BufferedSamples = queuedSamples;
@@ -451,9 +455,13 @@ internal sealed unsafe partial class LibAvEncoder
     // dropped by the sink); a transient lead from the encode loop draining audio ahead
     // of a video backlog returns to zero inside the window and is ignored.
     private const int AudioClockLockWindowFrames = 120;
+    private const double AudioClockLockWindowSeconds = 2.0;
+    private const double AudioClockLockWarmupSeconds = 2.0;
     private const double AudioClockLockThresholdFrames = 2.0;
     // Beyond this the two counters are not describing one session; log, do not correct.
     private const double AudioClockLockMaxCorrectionSeconds = 30.0;
+    // Cap each single jump so a transient spike cannot push video hundreds of ms ahead.
+    private const double AudioClockLockMaxSingleSkipSeconds = 0.25;
     private const double AudioClockStaleMs = 500.0;
     // Drift correction disabled: capture card audio and video share the same USB bus
     // clock, so there is no ongoing drift. The apparent drift at startup is a one-time
@@ -466,7 +474,6 @@ internal sealed unsafe partial class LibAvEncoder
 
     private long _lastSyncLogVideoFrame;
     private long _driftCorrectionAppliedSamples;
-    private long _lastDriftCorrectionVideoFrame;
 
     /// <summary>
     /// Allocates the next video PTS (frame units). With
@@ -482,22 +489,12 @@ internal sealed unsafe partial class LibAvEncoder
             ApplyAudioClockLock();
         }
 
+        _sessionEncodedVideoFrames++;
         return Interlocked.Increment(ref _nextVideoPts) - 1;
     }
 
     private void ApplyAudioClockLock()
     {
-        var lastAudio = Volatile.Read(ref _lastAudioInputTimestamp);
-        if (lastAudio == 0 ||
-            Stopwatch.GetElapsedTime(lastAudio).TotalMilliseconds > AudioClockStaleMs ||
-            _nextVideoPts < MinimumAvSyncVideoFrames)
-        {
-            // No audio clock to follow (not started yet, or stalled): a lead measured now
-            // would say nothing about frame loss.
-            ResetAudioClockLockWindow();
-            return;
-        }
-
         var vtb = _cachedVideoTimeBase;
         var atb = _audio.CachedTimeBase;
         if (vtb.num <= 0 || vtb.den <= 0 || atb.num <= 0 || atb.den <= 0)
@@ -505,16 +502,33 @@ internal sealed unsafe partial class LibAvEncoder
             return;
         }
 
+        var frameSec = vtb.num / (double)vtb.den;
+        var warmupFrames = Math.Max(MinimumAvSyncVideoFrames, (long)Math.Ceiling(AudioClockLockWarmupSeconds / frameSec));
+        var lastAudio = Volatile.Read(ref _lastAudioInputTimestamp);
+        if (lastAudio == 0 ||
+            Stopwatch.GetElapsedTime(lastAudio).TotalMilliseconds > AudioClockStaleMs ||
+            _sessionEncodedVideoFrames < warmupFrames)
+        {
+            // No audio clock to follow (not started yet, warming up, or stalled): a lead
+            // measured now would say nothing about frame loss.
+            ResetAudioClockLockWindow();
+            return;
+        }
+
         var videoFrame = _nextVideoPts;
         var audioSamples = _audio.NextPts + _audio.BufferedSamples;
-        var frameSec = vtb.num / (double)vtb.den;
-        var videoTimeSec = videoFrame * frameSec;
         var audioTimeSec = audioSamples * atb.num / (double)atb.den;
-        var leadFrames = (audioTimeSec - videoTimeSec) / frameSec;
+        var encodedVideoTimeSec = videoFrame * frameSec;
+        var encodedLeadFrames = (audioTimeSec - encodedVideoTimeSec) / frameSec;
+        var pendingVideoFrames = Math.Max(0, _options?.PendingVideoFrameCount?.Invoke() ?? 0);
+        // Frames already queued in the sink have not been assigned a PTS yet; count them
+        // toward video progress so a transient encode backlog is not mistaken for dropped video.
+        var effectiveLeadFrames = encodedLeadFrames - pendingVideoFrames;
 
-        _audioLeadWindowMinFrames = Math.Min(_audioLeadWindowMinFrames, leadFrames);
-        _audioLeadWindowMaxFrames = Math.Max(_audioLeadWindowMaxFrames, leadFrames);
-        if (++_audioLeadWindowCount < AudioClockLockWindowFrames)
+        _audioLeadWindowMinFrames = Math.Min(_audioLeadWindowMinFrames, effectiveLeadFrames);
+        _audioLeadWindowMaxFrames = Math.Max(_audioLeadWindowMaxFrames, encodedLeadFrames);
+        var windowFrames = Math.Max(AudioClockLockWindowFrames, (int)Math.Ceiling(AudioClockLockWindowSeconds / frameSec));
+        if (++_audioLeadWindowCount < windowFrames)
         {
             return;
         }
@@ -537,8 +551,10 @@ internal sealed unsafe partial class LibAvEncoder
                 return;
             }
 
-            // Land one frame behind the audio clock so packet jitter does not re-trigger.
-            var skip = (long)Math.Floor(minLeadFrames) - 1;
+            // Land one frame behind the audio clock so packet jitter does not re-trigger,
+            // and cap each step so one outlier window cannot jump hundreds of ms at once.
+            var maxSkipFrames = Math.Max(2L, (long)Math.Round(AudioClockLockMaxSingleSkipSeconds / frameSec));
+            var skip = Math.Min((long)Math.Floor(minLeadFrames) - 1, maxSkipFrames);
             if (skip <= 0)
             {
                 return;
@@ -568,7 +584,7 @@ internal sealed unsafe partial class LibAvEncoder
         _audioLeadWindowCount = 0;
     }
 
-    private int GetDriftCorrectionSamples(long audioSamples, int sampleRate, out long correctionVideoFrame, out double driftMs,
+    private int GetDriftCorrectionSamples(ref AudioStreamState stream, long audioSamples, int sampleRate, out long correctionVideoFrame, out double driftMs,
         double thresholdMs = DriftCorrectionThresholdMs)
     {
         correctionVideoFrame = 0;
@@ -577,12 +593,12 @@ internal sealed unsafe partial class LibAvEncoder
         if (_options == null ||
             (!_options.AudioEnabled && !_options.MicrophoneEnabled) ||
             _nextVideoPts < MinimumAvSyncVideoFrames ||
-            _nextVideoPts - _lastDriftCorrectionVideoFrame < AvSyncLogCadenceFrames)
+            _nextVideoPts - stream.LastDriftCorrectionVideoFrame < AvSyncLogCadenceFrames)
         {
             return 0;
         }
 
-        if (!TryGetAvSyncState(audioSamples, out var videoFrame, out _, out _, out _, out driftMs))
+        if (!TryGetAvSyncState(ref stream, audioSamples, out var videoFrame, out _, out _, out _, out driftMs))
         {
             return 0;
         }
@@ -630,7 +646,7 @@ internal sealed unsafe partial class LibAvEncoder
             return;
         }
 
-        if (!TryGetAvSyncState(_audio.NextPts + _audio.BufferedSamples, out var videoFrame, out var videoTimeSec, out var audioSamples, out var audioTimeSec, out var driftMs))
+        if (!TryGetAvSyncState(ref _audio, _audio.NextPts + _audio.BufferedSamples, out var videoFrame, out var videoTimeSec, out var audioSamples, out var audioTimeSec, out var driftMs))
         {
             return;
         }
@@ -651,6 +667,7 @@ internal sealed unsafe partial class LibAvEncoder
     }
 
     private bool TryGetAvSyncState(
+        ref AudioStreamState stream,
         long audioSamples,
         out long videoFrame,
         out double videoTimeSec,
@@ -665,17 +682,17 @@ internal sealed unsafe partial class LibAvEncoder
         driftMs = 0.0;
 
         if (_videoCodecCtx == null ||
-            _audio.CodecCtx == null ||
+            stream.CodecCtx == null ||
             _videoCodecCtx->time_base.num <= 0 ||
             _videoCodecCtx->time_base.den <= 0 ||
-            _audio.CodecCtx->time_base.num <= 0 ||
-            _audio.CodecCtx->time_base.den <= 0)
+            stream.CodecCtx->time_base.num <= 0 ||
+            stream.CodecCtx->time_base.den <= 0)
         {
             return false;
         }
 
         videoTimeSec = videoFrame * _videoCodecCtx->time_base.num / (double)_videoCodecCtx->time_base.den;
-        audioTimeSec = reportedAudioSamples * _audio.CodecCtx->time_base.num / (double)_audio.CodecCtx->time_base.den;
+        audioTimeSec = reportedAudioSamples * stream.CodecCtx->time_base.num / (double)stream.CodecCtx->time_base.den;
         driftMs = (audioTimeSec - videoTimeSec) * 1000.0;
         return true;
     }

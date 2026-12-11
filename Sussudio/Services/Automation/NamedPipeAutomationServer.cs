@@ -28,8 +28,9 @@ public sealed class NamedPipeAutomationServer : IDisposable, IAsyncDisposable
     private readonly string _pipeName;
     private readonly JsonSerializerOptions _jsonOptions;
     private readonly int _requestTimeoutMs;
-    private readonly byte[]? _pipeSecurityDescriptor;
-    private readonly string _pipeSecurityMode;
+    private byte[]? _pipeSecurityDescriptor;
+    private string _pipeSecurityMode;
+    private bool _pipeSecurityInitialized;
     private readonly bool _authTokenRequired;
     private readonly Func<byte[], NamedPipeServerStream> _secureServerStreamFactory;
     private readonly Func<NamedPipeServerStream> _defaultServerStreamFactory;
@@ -42,14 +43,24 @@ public sealed class NamedPipeAutomationServer : IDisposable, IAsyncDisposable
         IAutomationCommandDispatcher commandDispatcher,
         string? pipeName = null,
         bool authTokenRequired = false)
-        : this(
-            commandDispatcher,
-            pipeName,
-            authTokenRequired,
-            CreatePipeSecurityDescriptor(),
-            secureServerStreamFactory: null,
-            defaultServerStreamFactory: null)
     {
+        _commandDispatcher = commandDispatcher ?? throw new ArgumentNullException(nameof(commandDispatcher));
+        _pipeName = string.IsNullOrWhiteSpace(pipeName) ? DefaultPipeName : pipeName;
+        _authTokenRequired = authTokenRequired;
+        _pipeSecurityMode = string.Empty;
+        _pipeSecurityInitialized = false;
+        _secureServerStreamFactory = CreateServerStreamWithSecurityDescriptor;
+        _defaultServerStreamFactory = CreateDefaultServerStream;
+        _jsonOptions = new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true
+        };
+        _jsonOptions.Converters.Add(new JsonStringEnumConverter());
+        _requestTimeoutMs = EnvironmentHelpers.GetIntFromEnv(
+            "SUSSUDIO_AUTOMATION_REQUEST_TIMEOUT_MS",
+            defaultValue: 300000,
+            minValue: 1000,
+            maxValue: 300000);
     }
 
     internal NamedPipeAutomationServer(
@@ -65,6 +76,7 @@ public sealed class NamedPipeAutomationServer : IDisposable, IAsyncDisposable
         _authTokenRequired = authTokenRequired;
         _pipeSecurityDescriptor = pipeSecurity.SecurityDescriptor;
         _pipeSecurityMode = pipeSecurity.Mode;
+        _pipeSecurityInitialized = true;
         _secureServerStreamFactory = secureServerStreamFactory ?? CreateServerStreamWithSecurityDescriptor;
         _defaultServerStreamFactory = defaultServerStreamFactory ?? CreateDefaultServerStream;
         _jsonOptions = new JsonSerializerOptions
@@ -79,6 +91,19 @@ public sealed class NamedPipeAutomationServer : IDisposable, IAsyncDisposable
             maxValue: 300000);
     }
 
+    private void EnsurePipeSecurityInitialized()
+    {
+        if (_pipeSecurityInitialized)
+        {
+            return;
+        }
+
+        var pipeSecurity = CreatePipeSecurityDescriptor();
+        _pipeSecurityDescriptor = pipeSecurity.SecurityDescriptor;
+        _pipeSecurityMode = pipeSecurity.Mode;
+        _pipeSecurityInitialized = true;
+    }
+
     public bool Start()
     {
         if (_disposed)
@@ -90,6 +115,8 @@ public sealed class NamedPipeAutomationServer : IDisposable, IAsyncDisposable
         {
             return true;
         }
+
+        EnsurePipeSecurityInitialized();
 
         if (IsDefaultSecurityDisallowed())
         {
@@ -598,7 +625,7 @@ public sealed class NamedPipeAutomationServer : IDisposable, IAsyncDisposable
 
         try
         {
-            var currentIdentity = WindowsIdentity.GetCurrent();
+            using var currentIdentity = WindowsIdentity.GetCurrent();
             var currentUserSid = currentIdentity.User;
             if (currentUserSid == null)
             {

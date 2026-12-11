@@ -272,11 +272,23 @@ internal sealed unsafe partial class LibAvEncoder
         _hwFrame->width = options.Width;
         _hwFrame->height = options.Height;
         _hwFrame->hw_frames_ctx = ffmpeg.av_buffer_ref(_hwFramesCtx);
+        if (_hwFrame->hw_frames_ctx == null)
+        {
+            _droppedFrameCount++;
+            throw CreateLibAvException("LIBAV_ENCODER_ERROR operation=av_buffer_ref(hw_frames_ctx) msg=Hardware frames reference allocation returned null.");
+        }
+
         _hwFrame->data[0] = (byte*)poolTexture;
         _hwFrame->data[1] = (byte*)(nint)0; // subresource index = 0
         // Attach a buffer ref with a no-op free callback so av_frame_unref preserves our pool texture.
         _hwFrame->buf[0] = ffmpeg.av_buffer_create(
             (byte*)poolTexture, 0, HwPoolTextureFree, null, 0);
+        if (_hwFrame->buf[0] == null)
+        {
+            ffmpeg.av_frame_unref(_hwFrame);
+            _droppedFrameCount++;
+            throw CreateLibAvException("LIBAV_ENCODER_ERROR operation=av_buffer_create(hw_pool) msg=Hardware frame buffer wrapper allocation returned null.");
+        }
 
         if (_forceNextKeyframe)
         {
@@ -329,6 +341,13 @@ internal sealed unsafe partial class LibAvEncoder
     {
         EnsureOpen();
 
+        if (_useHardwareFrames)
+        {
+            _droppedFrameCount++;
+            throw CreateLibAvException(
+                "LIBAV_ENCODER_ERROR operation=SendVideoFrame msg=CPU video frame rejected while D3D11 hardware frames mode is active.");
+        }
+
         var options = _options ?? throw new InvalidOperationException("Encoder options are not initialized.");
         if (width != options.Width || height != options.Height)
         {
@@ -343,6 +362,11 @@ internal sealed unsafe partial class LibAvEncoder
             _droppedFrameCount++;
             throw CreateLibAvException(
                 $"LIBAV_ENCODER_ERROR operation=SendVideoFrame msg=Frame payload too small actual={frameData.Length} expected={expectedSize}");
+        }
+
+        if (_videoFrame->buf[0] == null)
+        {
+            ThrowIfError(ffmpeg.av_frame_get_buffer(_videoFrame, 32), "av_frame_get_buffer(sw)");
         }
 
         ThrowIfError(ffmpeg.av_frame_make_writable(_videoFrame), "av_frame_make_writable");
@@ -400,47 +424,21 @@ internal sealed unsafe partial class LibAvEncoder
     }
 
     private bool AttachHdrFrameSideDataIfNeeded(LibAvEncoderOptions options)
-    {
-        var attached = false;
-
-        if (!string.IsNullOrWhiteSpace(options.HdrMasterDisplayMetadata))
-        {
-            var masteringMetadata = ffmpeg.av_mastering_display_metadata_create_side_data(_videoFrame);
-            if (masteringMetadata == null)
-            {
-                throw CreateLibAvException("LIBAV_ENCODER_ERROR operation=av_mastering_display_metadata_create_side_data msg=Allocation returned null.");
-            }
-
-            HdrMasterDisplayMetadata.Apply(masteringMetadata, options.HdrMasterDisplayMetadata);
-            attached = true;
-        }
-
-        if (options.HdrMaxCll > 0 && options.HdrMaxFall > 0)
-        {
-            var lightMetadata = ffmpeg.av_content_light_metadata_create_side_data(_videoFrame);
-            if (lightMetadata == null)
-            {
-                throw CreateLibAvException("LIBAV_ENCODER_ERROR operation=av_content_light_metadata_create_side_data msg=Allocation returned null.");
-            }
-
-            lightMetadata->MaxCLL = (uint)options.HdrMaxCll;
-            lightMetadata->MaxFALL = (uint)options.HdrMaxFall;
-            attached = true;
-        }
-
-        return attached;
-    }
+        => AttachHdrFrameSideData(_videoFrame, options, suffix: string.Empty);
 
     private bool AttachHdrFrameSideDataToHwFrame(LibAvEncoderOptions options)
+        => AttachHdrFrameSideData(_hwFrame, options, suffix: "(hw)");
+
+    private static bool AttachHdrFrameSideData(AVFrame* frame, LibAvEncoderOptions options, string suffix)
     {
         var attached = false;
 
         if (!string.IsNullOrWhiteSpace(options.HdrMasterDisplayMetadata))
         {
-            var masteringMetadata = ffmpeg.av_mastering_display_metadata_create_side_data(_hwFrame);
+            var masteringMetadata = ffmpeg.av_mastering_display_metadata_create_side_data(frame);
             if (masteringMetadata == null)
             {
-                throw CreateLibAvException("LIBAV_ENCODER_ERROR operation=av_mastering_display_metadata_create_side_data(hw) msg=Allocation returned null.");
+                throw CreateLibAvException($"LIBAV_ENCODER_ERROR operation=av_mastering_display_metadata_create_side_data{suffix} msg=Allocation returned null.");
             }
 
             HdrMasterDisplayMetadata.Apply(masteringMetadata, options.HdrMasterDisplayMetadata);
@@ -449,10 +447,10 @@ internal sealed unsafe partial class LibAvEncoder
 
         if (options.HdrMaxCll > 0 && options.HdrMaxFall > 0)
         {
-            var lightMetadata = ffmpeg.av_content_light_metadata_create_side_data(_hwFrame);
+            var lightMetadata = ffmpeg.av_content_light_metadata_create_side_data(frame);
             if (lightMetadata == null)
             {
-                throw CreateLibAvException("LIBAV_ENCODER_ERROR operation=av_content_light_metadata_create_side_data(hw) msg=Allocation returned null.");
+                throw CreateLibAvException($"LIBAV_ENCODER_ERROR operation=av_content_light_metadata_create_side_data{suffix} msg=Allocation returned null.");
             }
 
             lightMetadata->MaxCLL = (uint)options.HdrMaxCll;

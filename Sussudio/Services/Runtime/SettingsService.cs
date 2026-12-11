@@ -2,6 +2,8 @@ using System;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace Sussudio.Services.Runtime;
 
@@ -42,6 +44,47 @@ internal partial class SettingsJsonContext : JsonSerializerContext;
 public static class SettingsService
 {
     private static readonly object _lock = new();
+    private static int _startupPrewarmStarted;
+    private static Task<(UserSettings Settings, bool LoadedFromFile)>? _prewarmedLoadTask;
+
+    internal static void BeginStartupPrewarm()
+    {
+        if (Interlocked.Exchange(ref _startupPrewarmStarted, 1) != 0)
+        {
+            return;
+        }
+
+        _prewarmedLoadTask = Task.Run(() =>
+        {
+            var loaded = LoadWithPresence();
+            StartupTiming.MarkOnce("prewarm_settings_done");
+            return loaded;
+        });
+    }
+
+    internal static string? TryPeekPrewarmedSelectedDeviceId()
+    {
+        var task = Volatile.Read(ref _prewarmedLoadTask);
+        return task is { IsCompletedSuccessfully: true }
+            ? task.Result.Settings.SelectedDeviceId
+            : null;
+    }
+
+    internal static bool TryTakePrewarmedLoad(out UserSettings settings, out bool loadedFromFile)
+    {
+        var task = Interlocked.Exchange(ref _prewarmedLoadTask, null);
+        if (task == null)
+        {
+            settings = null!;
+            loadedFromFile = false;
+            return false;
+        }
+
+        var loaded = task.GetAwaiter().GetResult();
+        settings = loaded.Settings;
+        loadedFromFile = loaded.LoadedFromFile;
+        return true;
+    }
 
     private static string GetSettingsDirectory()
         => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Sussudio");
@@ -50,22 +93,31 @@ public static class SettingsService
         => Path.Combine(GetSettingsDirectory(), "settings.json");
 
     public static UserSettings Load()
+        => LoadWithPresence().Settings;
+
+    internal static (UserSettings Settings, bool LoadedFromFile) LoadWithPresence()
     {
         var settingsFilePath = GetSettingsFilePath();
         lock (_lock)
         {
-            return LoadFromFile(settingsFilePath);
+            return LoadFromFileWithPresence(settingsFilePath);
         }
     }
 
     internal static UserSettings LoadFromFile(string settingsFilePath)
+        => LoadFromFileWithPresence(settingsFilePath).Settings;
+
+    internal static string Serialize(UserSettings settings)
+        => JsonSerializer.Serialize(settings, SettingsJsonContext.Default.UserSettings);
+
+    private static (UserSettings Settings, bool LoadedFromFile) LoadFromFileWithPresence(string settingsFilePath)
     {
         try
         {
             if (!File.Exists(settingsFilePath))
             {
                 Logger.Log("SETTINGS_LOAD: no settings file found, using defaults.");
-                return new UserSettings();
+                return (new UserSettings(), false);
             }
 
             var json = File.ReadAllText(settingsFilePath);
@@ -73,16 +125,16 @@ public static class SettingsService
             if (settings == null)
             {
                 Logger.Log("SETTINGS_LOAD: deserialization returned null, using defaults.");
-                return new UserSettings();
+                return (new UserSettings(), false);
             }
 
             Logger.Log($"SETTINGS_LOAD: loaded from {settingsFilePath}");
-            return settings;
+            return (settings, true);
         }
         catch (Exception ex)
         {
             Logger.Log($"SETTINGS_LOAD: failed to load ({ex.GetType().Name}: {ex.Message}), using defaults.");
-            return new UserSettings();
+            return (new UserSettings(), false);
         }
     }
 

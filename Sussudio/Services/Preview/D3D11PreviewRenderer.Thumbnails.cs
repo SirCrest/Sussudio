@@ -1,7 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Threading;
-using Sussudio.Services.Flashback;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -11,8 +10,8 @@ namespace Sussudio.Services.Preview;
 
 internal sealed partial class D3D11PreviewRenderer
 {
-    private const int ThumbnailWidth = FlashbackThumbnailStripStore.ThumbnailWidth;
-    private const int ThumbnailHeight = FlashbackThumbnailStripStore.ThumbnailHeight;
+    private const int ThumbnailWidth = 160;
+    private const int ThumbnailHeight = 90;
     private const int ThumbnailStagingSlotCount = 2;
 
     private Func<int>? _thumbnailIntervalMsProvider;

@@ -652,9 +652,6 @@ internal sealed unsafe class FlashbackExporter : IDisposable
     [ThreadStatic]
     private static Func<int>? s_adaptiveThrottleDelayMsProvider;
 
-    private readonly object _adaptiveThrottleSync = new();
-    private Func<int>? _nextAdaptiveThrottleDelayMsProvider;
-
     /// <summary>
     /// Exports a flashback range to .mp4 based on the request parameters.
     /// Uses multi-segment export when <see cref="FlashbackExportRequest.Segments"/> is set,
@@ -683,14 +680,12 @@ internal sealed unsafe class FlashbackExporter : IDisposable
 
         if (request.Segments is { Count: > 0 })
         {
-            SetNextAdaptiveThrottleDelayProvider(request.AdaptiveThrottleDelayMsProvider);
-            return ExportSegmentsAsync(request.Segments, request.InPoint, request.OutPoint,
-                request.OutputPath, request.FastStart, progress, ct);
+            return ExportSegmentsWithThrottleAsync(request.Segments, request.InPoint, request.OutPoint,
+                request.OutputPath, request.FastStart, progress, request.AdaptiveThrottleDelayMsProvider, ct);
         }
 
-        SetNextAdaptiveThrottleDelayProvider(request.AdaptiveThrottleDelayMsProvider);
         return ExportSingleAsync(request.InputPath!, request.InPoint, request.OutPoint,
-            request.OutputPath, request.FastStart, progress, ct);
+            request.OutputPath, request.FastStart, progress, request.AdaptiveThrottleDelayMsProvider, ct);
     }
 
     /// <summary>
@@ -705,6 +700,7 @@ internal sealed unsafe class FlashbackExporter : IDisposable
         string outputPath,
         bool fastStart,
         IProgress<ExportProgress>? progress,
+        Func<int>? adaptiveThrottleDelayMsProvider,
         CancellationToken ct)
     {
         CancellationTokenSource linkedCts;
@@ -717,7 +713,6 @@ internal sealed unsafe class FlashbackExporter : IDisposable
             return Task.FromResult(CreateDisposedExportResult(outputPath));
         }
 
-        var adaptiveThrottleDelayMsProvider = ConsumeNextAdaptiveThrottleDelayProvider();
         return Task.Run(() =>
         {
             return RunWithBackgroundPriority(
@@ -1214,7 +1209,7 @@ internal sealed unsafe class FlashbackExporter : IDisposable
 
     /// <summary>
     /// Exports a time range spanning multiple segment files to a single .mp4 file.
-    /// Opens segments sequentially, remapping PTS for continuous output.
+    /// Retained with its 7-parameter signature for direct reflection tests.
     /// </summary>
     private Task<FinalizeResult> ExportSegmentsAsync(
         IReadOnlyList<FlashbackExportSegment> segments,
@@ -1223,6 +1218,17 @@ internal sealed unsafe class FlashbackExporter : IDisposable
         string outputPath,
         bool fastStart,
         IProgress<ExportProgress>? progress,
+        CancellationToken ct)
+        => ExportSegmentsWithThrottleAsync(segments, inPoint, outPoint, outputPath, fastStart, progress, adaptiveThrottleDelayMsProvider: null, ct);
+
+    private Task<FinalizeResult> ExportSegmentsWithThrottleAsync(
+        IReadOnlyList<FlashbackExportSegment> segments,
+        TimeSpan inPoint,
+        TimeSpan outPoint,
+        string outputPath,
+        bool fastStart,
+        IProgress<ExportProgress>? progress,
+        Func<int>? adaptiveThrottleDelayMsProvider,
         CancellationToken ct)
     {
         var segmentSnapshot = SnapshotSegments(segments);
@@ -1236,7 +1242,6 @@ internal sealed unsafe class FlashbackExporter : IDisposable
             return Task.FromResult(CreateDisposedExportResult(outputPath));
         }
 
-        var adaptiveThrottleDelayMsProvider = ConsumeNextAdaptiveThrottleDelayProvider();
         return Task.Run(() =>
         {
             return RunWithBackgroundPriority(
@@ -1346,24 +1351,6 @@ internal sealed unsafe class FlashbackExporter : IDisposable
 
         lastHeartbeatTick = now;
         return true;
-    }
-
-    private void SetNextAdaptiveThrottleDelayProvider(Func<int>? adaptiveThrottleDelayMsProvider)
-    {
-        lock (_adaptiveThrottleSync)
-        {
-            _nextAdaptiveThrottleDelayMsProvider = adaptiveThrottleDelayMsProvider;
-        }
-    }
-
-    private Func<int>? ConsumeNextAdaptiveThrottleDelayProvider()
-    {
-        lock (_adaptiveThrottleSync)
-        {
-            var provider = _nextAdaptiveThrottleDelayMsProvider;
-            _nextAdaptiveThrottleDelayMsProvider = null;
-            return provider;
-        }
     }
 
     private static FinalizeResult RunWithAdaptiveThrottle(
@@ -1877,6 +1864,24 @@ internal sealed unsafe class FlashbackExporter : IDisposable
 
                 var candidateMappedStreamCount = CountUsableTemplateStreams(_activeInputContext, candidateStreamCount);
                 Logger.Log($"FLASHBACK_EXPORT_TEMPLATE_CANDIDATE seg={templateSegIdx} path='{Path.GetFileName(templatePath)}' mapped_streams={candidateMappedStreamCount} video_idx={candidateVideoStreamIndex}");
+                if (candidateMappedStreamCount == candidateStreamCount &&
+                    (segments.Count == 1 || candidateStreamCount >= 2))
+                {
+                    // Every declared stream in this segment already has complete parameters;
+                    // initialize the output directly from the open input instead of probing
+                    // every remaining segment and reopening the file a second time.
+                    CreateOutputContext(tmpPath, fastStart);
+                    selectedStreamMap = CopyTemplateStreams(_activeInputContext, _activeOutputContext, candidateStreamCount);
+                    Logger.Log($"FLASHBACK_EXPORT_STREAM_MAP video_idx={candidateVideoStreamIndex} map=[{string.Join(",", selectedStreamMap)}]");
+                    OpenOutputIoAndWriteHeader(_activeOutputContext, tmpPath, fastStart);
+                    selectedStreamCount = candidateStreamCount;
+                    selectedVideoStreamIndex = candidateVideoStreamIndex;
+                    Logger.Log($"FLASHBACK_EXPORT_TEMPLATE_SELECTED seg={templateSegIdx} path='{Path.GetFileName(templatePath)}' mapped_streams={candidateMappedStreamCount}");
+                    failureMessage = string.Empty;
+                    failureCode = string.Empty;
+                    return true;
+                }
+
                 if (candidateMappedStreamCount > bestMappedStreamCount)
                 {
                     bestTemplateSegIdx = templateSegIdx;
@@ -2378,6 +2383,7 @@ internal sealed unsafe class FlashbackExporter : IDisposable
             outputPtsOffsetUs,
             videoStreamIndex,
             segmentVideoFrameDurUs);
+        segmentPacketState.IsZeroBasedContainer = IsZeroBasedSegmentContainer(_activeInputContext);
 
         try
         {
@@ -2563,13 +2569,71 @@ internal sealed unsafe class FlashbackExporter : IDisposable
                 }
 
                 if (localSeekUs == 0)
+                {
+                    if (state.SegmentInOffsetUs <= 250_000 &&
+                        TrySeekFirstSegmentKeyframeForward(videoStream, in state, streamMap, packet, ct))
+                    {
+                        return;
+                    }
+
                     throw new FlashbackExportException("Flashback export failed: no decodable keyframe precedes the requested start.", FlashbackExportFailureCodes.InputReadFailed);
+                }
                 searchLeadUs = Math.Min(state.SegmentInOffsetUs, searchLeadUs > long.MaxValue / 2 ? long.MaxValue : searchLeadUs * 2);
             }
         }
         finally
         {
             ffmpeg.av_packet_free(&packet);
+        }
+    }
+
+    private bool TrySeekFirstSegmentKeyframeForward(
+        AVStream* videoStream,
+        in SegmentPacketWriteState state,
+        int[] streamMap,
+        AVPacket* packet,
+        CancellationToken ct)
+    {
+        var seekTimestamp = ffmpeg.av_rescale_q(state.TimestampOriginUs, SegmentPacketUsTimeBase, videoStream->time_base);
+        var seekResult = ffmpeg.av_seek_frame(_activeInputContext, state.VideoStreamIndex, seekTimestamp, ffmpeg.AVSEEK_FLAG_BACKWARD);
+        if (seekResult < 0)
+        {
+            return false;
+        }
+
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            ffmpeg.av_packet_unref(packet);
+            var readResult = ffmpeg.av_read_frame(_activeInputContext, packet);
+            if (readResult == ffmpeg.AVERROR_EOF || readResult < 0)
+            {
+                return false;
+            }
+
+            if (packet->stream_index != state.VideoStreamIndex || packet->pts == ffmpeg.AV_NOPTS_VALUE)
+            {
+                continue;
+            }
+
+            var ptsUs = ffmpeg.av_rescale_q(packet->pts, videoStream->time_base, SegmentPacketUsTimeBase);
+            var relativePtsUs = ptsUs - state.TimestampOriginUs;
+            if (state.SegmentOutOffsetUs < long.MaxValue && relativePtsUs > state.SegmentOutOffsetUs)
+            {
+                return false;
+            }
+
+            if ((packet->flags & ffmpeg.AV_PKT_FLAG_KEY) == 0)
+            {
+                continue;
+            }
+
+            var outputStream = _activeOutputContext->streams[streamMap[state.VideoStreamIndex]];
+            ffmpeg.av_packet_rescale_ts(packet, videoStream->time_base, outputStream->time_base);
+            state.BufferedPackets.Add((IntPtr)ClonePacketOrThrow(packet, "segment_preroll_forward"));
+            state.BufferedStreamIndices.Add(state.VideoStreamIndex);
+            Logger.Log($"FLASHBACK_EXPORT_PREROLL_SEEK_FIRST_KEYFRAME seg={state.SegmentIndex} keyframe_us={ptsUs} local_in_us={state.SegmentInOffsetUs}");
+            return true;
         }
     }
 
@@ -2596,17 +2660,41 @@ internal sealed unsafe class FlashbackExporter : IDisposable
         AVStream* outputStream,
         long[] lastDtsPerOutputStream)
     {
+        long pendingVideoRepairUs = 0;
         // Check outPoint against absolute PTS before remapping. At this point
         // packet->pts is in the output time base but still absolute encoder PTS.
         if (packet->pts != ffmpeg.AV_NOPTS_VALUE)
         {
             var absolutePtsUs = ffmpeg.av_rescale_q(packet->pts, outputStream->time_base, SegmentPacketUsTimeBase);
-            var comparePtsUs = state.UseSegmentTimeline
+            var rawComparePtsUs = state.UseSegmentTimeline
                 ? absolutePtsUs - state.TimestampOriginUs
                 : absolutePtsUs;
-            if (sourceStreamIndex == state.VideoStreamIndex && absolutePtsUs > state.AbsMaxPtsUs)
+
+            // Rotated fMP4 segments can exhibit a packet-0 -> packet-1 timestamp jump
+            // equal to the A/V skew at rotation time. Evaluate the repair once BEFORE
+            // checking SegmentOutOffsetUs so short rotated segments do not prematurely
+            // trigger StopAtVideoOutPoint on packet 1.
+            if (state.UseSegmentTimeline && sourceStreamIndex == state.VideoStreamIndex)
             {
-                state.AbsMaxPtsUs = absolutePtsUs;
+                var unrepairedOutputPtsUs = rawComparePtsUs - Math.Max(0, state.SegmentInOffsetUs) + state.OutputPtsOffsetUs;
+                pendingVideoRepairUs = ResolveSegmentBoundaryTimestampRepairUs(
+                    unrepairedOutputPtsUs,
+                    state.OutputPtsOffsetUs,
+                    state.VideoFrameDurationUs,
+                    state.VideoPacketsSeen,
+                    state.VideoTimestampRepairUs);
+            }
+
+            var effectiveVideoRepairUs = state.UseSegmentTimeline && sourceStreamIndex == state.VideoStreamIndex
+                ? state.VideoTimestampRepairUs + pendingVideoRepairUs
+                : 0L;
+            var comparePtsUs = rawComparePtsUs - effectiveVideoRepairUs;
+            var sessionAbsolutePtsUs = state.UseSegmentTimeline
+                ? state.SegmentTimelineStartUs + comparePtsUs
+                : absolutePtsUs;
+            if (sourceStreamIndex == state.VideoStreamIndex && sessionAbsolutePtsUs > state.AbsMaxPtsUs)
+            {
+                state.AbsMaxPtsUs = sessionAbsolutePtsUs;
             }
 
             if (state.SegmentOutOffsetUs < long.MaxValue && comparePtsUs > state.SegmentOutOffsetUs)
@@ -2633,16 +2721,10 @@ internal sealed unsafe class FlashbackExporter : IDisposable
             var ptsUs = ffmpeg.av_rescale_q(packet->pts, outputStream->time_base, SegmentPacketUsTimeBase);
             if (state.UseSegmentTimeline && sourceStreamIndex == state.VideoStreamIndex)
             {
-                var repairUs = ResolveSegmentBoundaryTimestampRepairUs(
-                    ptsUs,
-                    state.OutputPtsOffsetUs,
-                    state.VideoFrameDurationUs,
-                    state.VideoPacketsSeen,
-                    state.VideoTimestampRepairUs);
-                if (repairUs > 0)
+                if (pendingVideoRepairUs > 0)
                 {
-                    state.VideoTimestampRepairUs += repairUs;
-                    Logger.Log($"FLASHBACK_EXPORT_SEGMENT_PTS_REPAIR seg={state.SegmentIndex} stream={sourceStreamIndex} repair_us={repairUs} total_repair_us={state.VideoTimestampRepairUs}");
+                    state.VideoTimestampRepairUs += pendingVideoRepairUs;
+                    Logger.Log($"FLASHBACK_EXPORT_SEGMENT_PTS_REPAIR seg={state.SegmentIndex} stream={sourceStreamIndex} repair_us={pendingVideoRepairUs} total_repair_us={state.VideoTimestampRepairUs}");
                 }
 
                 if (state.VideoTimestampRepairUs > 0)
@@ -2740,7 +2822,9 @@ internal sealed unsafe class FlashbackExporter : IDisposable
         public int SegmentIndex { get; }
         public bool UseSegmentTimeline { get; }
         public long SegmentTimelineStartUs { get; }
-        public long TimestampOriginUs => UseSegmentTimeline ? SegmentTimelineStartUs : MinBaseUs!.Value;
+        public bool IsZeroBasedContainer { get; set; }
+        public long TimestampOriginUs =>
+            ResolveSegmentTimestampOriginUs(UseSegmentTimeline, SegmentTimelineStartUs, MinBaseUs, IsZeroBasedContainer);
         public long SegmentInOffsetUs { get; }
         public long SegmentOutOffsetUs { get; }
         public long OutputPtsOffsetUs { get; }
@@ -2756,6 +2840,61 @@ internal sealed unsafe class FlashbackExporter : IDisposable
         public long AbsMaxPtsUs { get; set; }
         public long VideoTimestampRepairUs { get; set; }
         public int VideoPacketsSeen { get; set; }
+    }
+
+    private static long ResolveSegmentTimestampOriginUs(
+        bool useSegmentTimeline,
+        long segmentTimelineStartUs,
+        long? minBaseUs,
+        bool isZeroBasedContainer)
+    {
+        if (!useSegmentTimeline)
+        {
+            return minBaseUs!.Value;
+        }
+
+        if (IsZeroBasedSegmentTimeline(segmentTimelineStartUs, minBaseUs, isZeroBasedContainer))
+        {
+            return Math.Max(0, minBaseUs!.Value);
+        }
+
+        return segmentTimelineStartUs;
+    }
+
+    private static bool IsZeroBasedSegmentTimeline(
+        long segmentTimelineStartUs,
+        long? minBaseUs,
+        bool isZeroBasedContainer)
+    {
+        if (segmentTimelineStartUs <= 0 || !minBaseUs.HasValue)
+        {
+            return false;
+        }
+
+        var fileBaseUs = minBaseUs.Value;
+        if (isZeroBasedContainer)
+        {
+            return Math.Abs(fileBaseUs) < Math.Abs(fileBaseUs - segmentTimelineStartUs);
+        }
+
+        return segmentTimelineStartUs >= 500_000 && Math.Abs(fileBaseUs) < 50_000;
+    }
+
+    private static bool IsZeroBasedSegmentContainer(AVFormatContext* formatContext)
+    {
+        if (formatContext == null || formatContext->iformat == null || formatContext->iformat->name == null)
+        {
+            return false;
+        }
+
+        var name = Marshal.PtrToStringAnsi((IntPtr)formatContext->iformat->name);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        return name.Contains("mp4", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("mov", StringComparison.OrdinalIgnoreCase);
     }
 
     private static long AddNonNegativeSaturated(long left, long right)

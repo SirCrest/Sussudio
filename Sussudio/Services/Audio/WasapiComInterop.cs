@@ -797,6 +797,8 @@ internal static class WasapiComInterop
             return client3;
         }
 
+        ReleaseComObjectSafe(client3Object);
+
         var iidAudioClient = typeof(IAudioClient).GUID;
         ThrowIfFailed(
             device.Activate(ref iidAudioClient, CLSCTX_ALL, IntPtr.Zero, out var clientObject),
@@ -871,6 +873,7 @@ internal sealed class AudioDeviceWatcher : IMMNotificationClient, IDisposable
 {
     private const int DebounceMs = 500;
 
+    private readonly object _registrationLock = new();
     private IMMDeviceEnumerator? _enumerator;
     private Timer? _debounceTimer;
     private int _disposed;
@@ -879,19 +882,72 @@ internal sealed class AudioDeviceWatcher : IMMNotificationClient, IDisposable
 
     public AudioDeviceWatcher()
     {
+        // Register Core Audio endpoint notifications off the UI thread so MainWindow
+        // construction does not block on synchronous COM CoCreateInstance/RPC calls.
+        ThreadPool.QueueUserWorkItem(static state => ((AudioDeviceWatcher)state!).RegisterOnBackgroundThread(), this);
+    }
+
+    private void RegisterOnBackgroundThread()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        IMMDeviceEnumerator? enumerator = null;
         try
         {
-            _enumerator = WasapiComInterop.CreateDeviceEnumerator();
+            enumerator = WasapiComInterop.CreateDeviceEnumerator();
             WasapiComInterop.ThrowIfFailed(
-                _enumerator.RegisterEndpointNotificationCallback(this),
+                enumerator.RegisterEndpointNotificationCallback(this),
                 "IMMDeviceEnumerator.RegisterEndpointNotificationCallback");
+
+            var disposedBeforeStore = false;
+            lock (_registrationLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    disposedBeforeStore = true;
+                }
+                else
+                {
+                    _enumerator = enumerator;
+                    enumerator = null;
+                }
+            }
+
+            if (disposedBeforeStore)
+            {
+                UnregisterAndRelease(ref enumerator);
+                return;
+            }
+
             Logger.Log("AudioDeviceWatcher: registered for endpoint notifications.");
         }
         catch (Exception ex)
         {
             Logger.Log($"AudioDeviceWatcher: failed to register - {ex.Message}");
-            WasapiComInterop.ReleaseComObject(ref _enumerator);
+            WasapiComInterop.ReleaseComObject(ref enumerator);
         }
+    }
+
+    private void UnregisterAndRelease(ref IMMDeviceEnumerator? enumerator)
+    {
+        if (enumerator == null)
+        {
+            return;
+        }
+
+        try
+        {
+            enumerator.UnregisterEndpointNotificationCallback(this);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"AudioDeviceWatcher: unregister warning - {ex.Message}");
+        }
+
+        WasapiComInterop.ReleaseComObject(ref enumerator);
     }
 
     private void ScheduleNotification()
@@ -954,23 +1010,16 @@ internal sealed class AudioDeviceWatcher : IMMNotificationClient, IDisposable
             return;
         }
 
-        _debounceTimer?.Dispose();
-        _debounceTimer = null;
+        Interlocked.Exchange(ref _debounceTimer, null)?.Dispose();
 
-        if (_enumerator != null)
+        IMMDeviceEnumerator? enumerator;
+        lock (_registrationLock)
         {
-            try
-            {
-                _enumerator.UnregisterEndpointNotificationCallback(this);
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"AudioDeviceWatcher: unregister warning - {ex.Message}");
-            }
-
-            WasapiComInterop.ReleaseComObject(ref _enumerator);
+            enumerator = _enumerator;
+            _enumerator = null;
         }
 
+        UnregisterAndRelease(ref enumerator);
         Logger.Log("AudioDeviceWatcher: disposed.");
     }
 }

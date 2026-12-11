@@ -9,7 +9,7 @@
       xUnit owns regression execution. Program.Main in HarnessCore.cs remains only as
       the assembly-load smoke entry point used by offline validation. Migration now
       removes test implementations from the shared Program helper namespace one area
-      at a time; see tests/Sussudio.Tests/MIGRATION.md.
+      at a time.
     -->
     <IsTestProject>true</IsTestProject>
     <GenerateProgramFile>false</GenerateProgramFile>

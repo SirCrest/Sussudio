@@ -26,6 +26,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
     private readonly object _sync = new();
     private MfSourceReaderVideoCapture? _capture;
     private SharedD3DDeviceManager? _d3dManager;
+    private bool _ownsD3DManager = true;
     private CancellationTokenSource? _readCts;
     private IPreviewFrameSink? _previewSink;
     private IRawVideoFrameTryEncoder? _recordingEncoder;
@@ -63,6 +64,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
     private string _nativeInputFormat = "unknown";
     private string _negotiatedFormat = "unknown";
     private long _videoFramesArrived;
+    private long _validVideoFramesDelivered;
     private long _videoFramesDropped;
     private long _livePreviewPresentId;
     private long _videoFramesWrittenToSink;
@@ -91,9 +93,12 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
     public bool IsHighFrameRateMjpegMode => Volatile.Read(ref _isHighFrameRateMjpegMode);
     public bool IsGpuNativeMjpegDecodeActive => Volatile.Read(ref _isGpuNativeMjpegDecodeActive);
     public bool IsSoftwareMjpegPipelineActive => Volatile.Read(ref _mjpegPipeline) != null;
+    public bool IsD3DOutputEnabled => Volatile.Read(ref _capture)?.IsD3DOutputEnabled == true;
     public string NativeInputFormat => Volatile.Read(ref _nativeInputFormat);
     public string NegotiatedFormat => Volatile.Read(ref _negotiatedFormat);
     public long VideoFramesArrived => Interlocked.Read(ref _videoFramesArrived);
+    public long ValidVideoFramesDelivered => Interlocked.Read(ref _validVideoFramesDelivered);
+    public bool HasDeliveredValidVideoFrame => ValidVideoFramesDelivered > 0;
     public long VideoFramesDropped
     {
         get
@@ -289,7 +294,8 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
     public async Task InitializeAsync(
         string deviceSymbolicLink,
         VideoCaptureNegotiationOptions options,
-        int mjpegDecoderCount = 4)
+        int mjpegDecoderCount = 4,
+        SharedD3DDeviceManager? sharedD3DManager = null)
     {
         ThrowIfDisposed();
 
@@ -301,7 +307,8 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
             }
         }
 
-        var d3dManager = new SharedD3DDeviceManager();
+        var ownsD3DManager = sharedD3DManager == null;
+        var d3dManager = sharedD3DManager ?? new SharedD3DDeviceManager();
         var dxgiDeviceManagerPtr = d3dManager.DxgiDeviceManagerPtr;
         var negotiationMode = ResolveSourceNegotiationMode(
             options.Mode,
@@ -338,17 +345,30 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
                 options.Width,
                 options.Height,
                 options.Fps);
+
+            if (mjpegPipeline != null)
+            {
+                InstallMjpegPreviewJitterBuffer(capture.Fps > 0 ? capture.Fps : options.Fps);
+            }
         }
         catch
         {
+            Interlocked.Exchange(ref _mjpegPreviewJitterBuffer, null)?.Dispose();
             mjpegPipeline?.Dispose();
-            d3dManager.Dispose();
-            throw;
-        }
+            try
+            {
+                await capture.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception disposeEx)
+            {
+                Logger.Log($"UNIFIED_VIDEO_INIT_CAPTURE_DISPOSE_WARN type={disposeEx.GetType().Name} msg='{disposeEx.Message}'");
+            }
 
-        if (mjpegPipeline != null)
-        {
-            InstallMjpegPreviewJitterBuffer(capture.Fps > 0 ? capture.Fps : options.Fps);
+            if (ownsD3DManager)
+            {
+                d3dManager.Dispose();
+            }
+            throw;
         }
 
         if (!capture.IsD3DOutputEnabled)
@@ -360,6 +380,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         {
             _capture = capture;
             _d3dManager = d3dManager;
+            _ownsD3DManager = ownsD3DManager;
             _mjpegPipeline = mjpegPipeline;
             _isP010 = capture.IsP010;
             _isHighFrameRateMjpegMode = capture.IsHighFrameRateMjpegMode;
@@ -528,6 +549,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
 
         MfSourceReaderVideoCapture? capture;
         SharedD3DDeviceManager? d3dManager;
+        bool ownsD3DManager;
         ParallelMjpegDecodePipeline? mjpegPipeline;
         MjpegPreviewJitterBuffer? jitterBuffer;
         lock (_sync)
@@ -536,6 +558,8 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
             _capture = null;
             d3dManager = _d3dManager;
             _d3dManager = null;
+            ownsD3DManager = _ownsD3DManager;
+            _ownsD3DManager = true;
             mjpegPipeline = _mjpegPipeline;
             _mjpegPipeline = null;
             jitterBuffer = _mjpegPreviewJitterBuffer;
@@ -555,13 +579,16 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         }
 
         DisposeMjpegPipelineResources(mjpegPipeline, jitterBuffer);
-        if (disposeSharedD3DDeviceManager)
+        if (ownsD3DManager)
         {
-            d3dManager?.Dispose();
-        }
-        else if (d3dManager != null)
-        {
-            Logger.Log("UNIFIED_VIDEO_REINIT_RETIRE_SHARED_D3D_MANAGER skip_dispose=true");
+            if (disposeSharedD3DDeviceManager)
+            {
+                d3dManager?.Dispose();
+            }
+            else if (d3dManager != null)
+            {
+                Logger.Log("UNIFIED_VIDEO_REINIT_RETIRE_SHARED_D3D_MANAGER skip_dispose=true");
+            }
         }
 
         if (stopException != null)
@@ -758,6 +785,10 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         }
 
         var isP010 = Volatile.Read(ref _isP010);
+        if (!frameData.IsEmpty)
+        {
+            Interlocked.Increment(ref _validVideoFramesDelivered);
+        }
         FirePixelFormatObserverOnce(isP010 ? "P010" : "NV12");
 
         var previewSink = Volatile.Read(ref _previewSink);
@@ -873,6 +904,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
 
     private void OnMjpegPipelineFrameEmitted(PooledVideoFrame frame)
     {
+        Interlocked.Increment(ref _validVideoFramesDelivered);
         FirePixelFormatObserverOnce("NV12");
         _frameLedger.RecordEvent(
             frame.SequenceNumber,
@@ -907,8 +939,16 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         var sourceSequence = Interlocked.Increment(ref _videoFramesArrived) - 1;
         Interlocked.Exchange(ref _lastVideoFrameArrivedTick, Environment.TickCount64);
         RecordCaptureArrived(sourceSequence, arrivalTick, width, height, frameData.Length);
+        if (gpuTexture != IntPtr.Zero || !frameData.IsEmpty)
+        {
+            Interlocked.Increment(ref _validVideoFramesDelivered);
+        }
 
         var isP010 = Volatile.Read(ref _isP010);
+        if (!frameData.IsEmpty)
+        {
+            Interlocked.Increment(ref _validVideoFramesDelivered);
+        }
         FirePixelFormatObserverOnce(isP010 ? "P010" : "NV12");
 
         // A CPU-backed sample on the D3D-manager path (no DXGI buffer) would
@@ -1015,7 +1055,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         }
 
         var gpuEncoder = Volatile.Read(ref _gpuRecordingEncoder);
-        if (gpuEncoder != null && gpuTexture != IntPtr.Zero)
+        if (Volatile.Read(ref _recordingActive) && gpuEncoder != null && gpuTexture != IntPtr.Zero)
         {
             EnqueueGpuRecordingFrame(gpuEncoder, gpuTexture, gpuSubresource, sourceSequence, arrivalTick);
         }

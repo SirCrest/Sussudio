@@ -229,11 +229,14 @@ internal sealed class CaptureOptionBindingControllerContext
     public required Action EnsurePresetSelection { get; init; }
     public required Action EnsureSplitEncodeModeSelection { get; init; }
     public required Action SaveSettings { get; init; }
+    public DispatcherQueue? DispatcherQueue { get; init; }
 }
 
 internal sealed class CaptureOptionBindingController
 {
     private readonly CaptureOptionBindingControllerContext _context;
+    private int _videoFormatSyncQueued;
+    private bool _syncingVideoFormatSelection;
 
     public CaptureOptionBindingController(CaptureOptionBindingControllerContext context)
     {
@@ -243,6 +246,15 @@ internal sealed class CaptureOptionBindingController
     public void InitializeCollections()
     {
         _context.VideoFormatComboBox.ItemsSource = _context.ViewModel.AvailableVideoFormats;
+        _context.ViewModel.AvailableVideoFormats.CollectionChanged += (_, e) =>
+        {
+            if (e.Action is NotifyCollectionChangedAction.Add
+                or NotifyCollectionChangedAction.Reset
+                or NotifyCollectionChangedAction.Remove)
+            {
+                QueueVideoFormatSelectionSync();
+            }
+        };
         _context.DecoderCountComboBox.Items.Clear();
         for (var i = 1; i <= 8; i++)
         {
@@ -273,6 +285,7 @@ internal sealed class CaptureOptionBindingController
         _context.EnsureQualitySelection();
         _context.EnsurePresetSelection();
         _context.EnsureSplitEncodeModeSelection();
+        EnsureVideoFormatSelection();
         _context.UpdateDecoderCountVisibility();
     }
 
@@ -319,7 +332,9 @@ internal sealed class CaptureOptionBindingController
 
         _context.VideoFormatComboBox.SelectionChanged += (s, e) =>
         {
-            if (_context.VideoFormatComboBox.SelectedItem is string videoFormat)
+            if (!_syncingVideoFormatSelection &&
+                _context.VideoFormatComboBox.SelectedItem is string videoFormat &&
+                !string.Equals(videoFormat, _context.ViewModel.SelectedVideoFormat, StringComparison.OrdinalIgnoreCase))
             {
                 _context.ViewModel.SelectedVideoFormat = videoFormat;
                 _context.SaveSettings();
@@ -383,8 +398,79 @@ internal sealed class CaptureOptionBindingController
                 HandleCustomBitratePropertyChanged();
                 return true;
 
+            case nameof(MainViewModel.SelectedVideoFormat):
+                EnsureVideoFormatSelection();
+                _context.UpdateDecoderCountVisibility();
+                return true;
+
             default:
                 return false;
+        }
+    }
+
+    private void QueueVideoFormatSelectionSync()
+    {
+        if (Interlocked.Exchange(ref _videoFormatSyncQueued, 1) != 0)
+        {
+            return;
+        }
+
+        var dispatcher = _context.DispatcherQueue;
+        if (dispatcher != null)
+        {
+            if (!dispatcher.TryEnqueue(() =>
+            {
+                try
+                {
+                    EnsureVideoFormatSelection();
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _videoFormatSyncQueued, 0);
+                }
+            }))
+            {
+                Interlocked.Exchange(ref _videoFormatSyncQueued, 0);
+            }
+            return;
+        }
+
+        try
+        {
+            EnsureVideoFormatSelection();
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _videoFormatSyncQueued, 0);
+        }
+    }
+
+    private void EnsureVideoFormatSelection()
+    {
+        var items = _context.ViewModel.AvailableVideoFormats;
+        if (items.Count == 0)
+        {
+            _context.VideoFormatComboBox.SelectedItem = null;
+            return;
+        }
+
+        var match = CaptureComboBoxSelectionNormalizer.ResolveStringSelection(items, _context.ViewModel.SelectedVideoFormat);
+        if (match == null)
+        {
+            return;
+        }
+
+        if (!string.Equals(_context.VideoFormatComboBox.SelectedItem as string, match, StringComparison.Ordinal))
+        {
+            _syncingVideoFormatSelection = true;
+            try
+            {
+                _context.VideoFormatComboBox.SelectedItem = match;
+            }
+            finally
+            {
+                _syncingVideoFormatSelection = false;
+            }
         }
     }
 

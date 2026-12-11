@@ -49,12 +49,13 @@ internal static class MfDeviceEnumerator
                         _ = Marshal.Release(activatePtr);
                         rawReleased = true;
 
+                        var activateAttributes = (IMFAttributes)activate;
                         MfInteropHelpers.TryReadAllocatedString(
-                            activate,
+                            activateAttributes,
                             ref MfGuids.MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
                             out var friendlyName);
                         MfInteropHelpers.TryReadAllocatedString(
-                            activate,
+                            activateAttributes,
                             ref MfGuids.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
                             out var symbolicLink);
                         if (string.IsNullOrWhiteSpace(symbolicLink))
@@ -225,7 +226,8 @@ internal static class MfDeviceEnumerator
                         continue;
                     }
 
-                    if (!MfInteropHelpers.TryGetUInt64(mediaType, ref MfGuids.MF_MT_FRAME_SIZE, out var packedFrameSize))
+                    var mediaAttributes = (IMFAttributes)mediaType;
+                    if (!MfInteropHelpers.TryGetUInt64(mediaAttributes, ref MfGuids.MF_MT_FRAME_SIZE, out var packedFrameSize))
                     {
                         continue;
                     }
@@ -237,14 +239,14 @@ internal static class MfDeviceEnumerator
                         continue;
                     }
 
-                    if (!MfInteropHelpers.TryGetGuid(mediaType, ref MfGuids.MF_MT_SUBTYPE, out var subtype))
+                    if (!MfInteropHelpers.TryGetGuid(mediaAttributes, ref MfGuids.MF_MT_SUBTYPE, out var subtype))
                     {
                         continue;
                     }
 
                     uint frameRateNumerator = 0;
                     uint frameRateDenominator = 0;
-                    if (MfInteropHelpers.TryGetUInt64(mediaType, ref MfGuids.MF_MT_FRAME_RATE, out var packedFrameRate))
+                    if (MfInteropHelpers.TryGetUInt64(mediaAttributes, ref MfGuids.MF_MT_FRAME_RATE, out var packedFrameRate))
                     {
                         frameRateNumerator = (uint)(packedFrameRate >> 32);
                         frameRateDenominator = (uint)(packedFrameRate & 0xFFFFFFFFu);
@@ -374,79 +376,88 @@ internal static class MfDeviceEnumerator
                 MFEnumDeviceSources(attributes, out activateArray, out var activateCount),
                 "MFEnumDeviceSources(device_enum_fallback)");
 
-            for (var i = 0; i < activateCount; i++)
+            var nextUnreleasedIndex = 0;
+            try
             {
-                var activatePtr = Marshal.ReadIntPtr(activateArray, i * IntPtr.Size);
-                if (activatePtr == IntPtr.Zero)
+                for (var i = 0; i < activateCount; i++)
                 {
-                    continue;
-                }
-
-                IMFActivate? activate = null;
-                var rawReleased = false;
-                try
-                {
-                    activate = (IMFActivate)Marshal.GetObjectForIUnknown(activatePtr);
-                    _ = Marshal.Release(activatePtr);
-                    rawReleased = true;
-
-                    MfInteropHelpers.TryReadAllocatedString(
-                        activate,
-                        ref MfGuids.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
-                        out var candidateLink);
-                    if (!MfInteropHelpers.MatchesSymbolicLink(targetSymbolicLink, candidateLink))
+                    var activatePtr = Marshal.ReadIntPtr(activateArray, i * IntPtr.Size);
+                    if (activatePtr == IntPtr.Zero)
                     {
+                        nextUnreleasedIndex = i + 1;
                         continue;
                     }
 
-                    var mediaSourceIid = typeof(IMFMediaSource).GUID;
-                    MfInteropHelpers.ThrowIfFailed(
-                        activate.ActivateObject(ref mediaSourceIid, out var activatedObject),
-                        "IMFActivate.ActivateObject(IMFMediaSource)");
-                    if (activatedObject is IMFMediaSource mediaSource)
+                    IMFActivate? activate = null;
+                    var rawReleased = false;
+                    try
                     {
-                        // Release remaining activate objects that we won't visit.
-                        for (var j = i + 1; j < activateCount; j++)
+                        activate = (IMFActivate)Marshal.GetObjectForIUnknown(activatePtr);
+                        _ = Marshal.Release(activatePtr);
+                        rawReleased = true;
+                        nextUnreleasedIndex = i + 1;
+
+                        MfInteropHelpers.TryReadAllocatedString(
+                            (IMFAttributes)activate,
+                            ref MfGuids.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                            out var candidateLink);
+                        if (!MfInteropHelpers.MatchesSymbolicLink(targetSymbolicLink, candidateLink))
                         {
-                            var remainingPtr = Marshal.ReadIntPtr(activateArray, j * IntPtr.Size);
-                            if (remainingPtr != IntPtr.Zero)
-                            {
-                                try { Marshal.Release(remainingPtr); }
-                                catch (Exception releaseEx)
-                                {
-                                    Logger.Log(
-                                        $"MF_ACTIVATE_RELEASE_FAIL stage=skip_remaining index={j} " +
-                                        $"type={releaseEx.GetType().Name} hr=0x{releaseEx.HResult:X8}");
-                                }
-                            }
+                            continue;
                         }
 
-                        return mediaSource;
-                    }
+                        var mediaSourceIid = typeof(IMFMediaSource).GUID;
+                        MfInteropHelpers.ThrowIfFailed(
+                            activate.ActivateObject(ref mediaSourceIid, out var activatedObject),
+                            "IMFActivate.ActivateObject(IMFMediaSource)");
+                        if (activatedObject is IMFMediaSource mediaSource)
+                        {
+                            return mediaSource;
+                        }
 
-                    if (activatedObject != null && Marshal.IsComObject(activatedObject))
+                        if (activatedObject != null && Marshal.IsComObject(activatedObject))
+                        {
+                            _ = Marshal.ReleaseComObject(activatedObject);
+                        }
+                    }
+                    finally
                     {
-                        _ = Marshal.ReleaseComObject(activatedObject);
+                        if (!rawReleased)
+                        {
+                            try
+                            {
+                                _ = Marshal.Release(activatePtr);
+                            }
+                            catch (Exception releaseEx)
+                            {
+                                // The activation leaks either way; record why.
+                                Logger.Log(
+                                    $"MF_ACTIVATE_RELEASE_FAIL stage=source_cleanup type={releaseEx.GetType().Name} " +
+                                    $"hr=0x{releaseEx.HResult:X8} msg='{releaseEx.Message}'");
+                            }
+
+                            nextUnreleasedIndex = i + 1;
+                        }
+
+                        MfInteropHelpers.ReleaseComObject(ref activate);
                     }
                 }
-                finally
+            }
+            finally
+            {
+                for (var j = nextUnreleasedIndex; j < activateCount; j++)
                 {
-                    if (!rawReleased)
+                    var remainingPtr = Marshal.ReadIntPtr(activateArray, j * IntPtr.Size);
+                    if (remainingPtr != IntPtr.Zero)
                     {
-                        try
-                        {
-                            _ = Marshal.Release(activatePtr);
-                        }
+                        try { Marshal.Release(remainingPtr); }
                         catch (Exception releaseEx)
                         {
-                            // The activation leaks either way; record why.
                             Logger.Log(
-                                $"MF_ACTIVATE_RELEASE_FAIL stage=source_cleanup type={releaseEx.GetType().Name} " +
-                                $"hr=0x{releaseEx.HResult:X8} msg='{releaseEx.Message}'");
+                                $"MF_ACTIVATE_RELEASE_FAIL stage=skip_remaining index={j} " +
+                                $"type={releaseEx.GetType().Name} hr=0x{releaseEx.HResult:X8}");
                         }
                     }
-
-                    MfInteropHelpers.ReleaseComObject(ref activate);
                 }
             }
         }

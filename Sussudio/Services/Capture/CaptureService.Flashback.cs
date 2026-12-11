@@ -71,6 +71,7 @@ public partial class CaptureService
             }
 
             _flashbackEnabled = enabled;
+            CancelDeferredFlashbackStartup();
             if (!enabled)
             {
                 _pendingFlashbackEnableAfterRecording = false;
@@ -157,6 +158,7 @@ public partial class CaptureService
 
     private async Task RestartFlashbackCoreAsync(CancellationToken cancellationToken)
     {
+        CancelDeferredFlashbackStartup();
         await DisposeFlashbackPreviewBackendAsync(cancellationToken, purgeSegments: false).ConfigureAwait(false);
 
         var committedRestartToken = CancellationToken.None;
@@ -247,6 +249,157 @@ public partial class CaptureService
         });
     }
 
+    private readonly object _deferredFlashbackStartLock = new();
+    private CancellationTokenSource? _deferredFlashbackStartCts;
+
+    private void CancelDeferredFlashbackStartup()
+    {
+        CancellationTokenSource? cts;
+        lock (_deferredFlashbackStartLock)
+        {
+            cts = _deferredFlashbackStartCts;
+            _deferredFlashbackStartCts = null;
+        }
+
+        if (cts == null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already completed and disposed on its worker.
+        }
+    }
+
+    private void ScheduleDeferredFlashbackPreviewBackendStart(
+        UnifiedVideoCapture unifiedVideoCapture,
+        CaptureSettings settings)
+    {
+        if (!_flashbackEnabled || _flashbackBackend.Sink != null)
+        {
+            return;
+        }
+
+        CancelDeferredFlashbackStartup();
+        var cts = new CancellationTokenSource();
+        var token = cts.Token;
+        lock (_deferredFlashbackStartLock)
+        {
+            _deferredFlashbackStartCts = cts;
+        }
+
+        var settingsSnapshot = CloneCaptureSettings(settings);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await WaitForFlashbackStartupReadinessAsync(unifiedVideoCapture, token).ConfigureAwait(false);
+                if (token.IsCancellationRequested ||
+                    Volatile.Read(ref _isDisposed) != 0 ||
+                    Volatile.Read(ref _disposeRequested) != 0 ||
+                    !_flashbackEnabled ||
+                    _isRecording ||
+                    !_isVideoPreviewActive ||
+                    !ReferenceEquals(_videoPipeline.Capture, unifiedVideoCapture))
+                {
+                    return;
+                }
+
+                await RunTransitionAsync(CurrentSessionState, async transitionToken =>
+                {
+                    if (token.IsCancellationRequested ||
+                        !_flashbackEnabled ||
+                        _isRecording ||
+                        !_isVideoPreviewActive ||
+                        _flashbackBackend.Sink != null ||
+                        !ReferenceEquals(_videoPipeline.Capture, unifiedVideoCapture))
+                    {
+                        return;
+                    }
+
+                    var effectiveSettings = _currentSettings ?? settingsSnapshot;
+                    await EnsureFlashbackPreviewBackendAsync(unifiedVideoCapture, effectiveSettings, transitionToken)
+                        .ConfigureAwait(false);
+                    StartupTiming.MarkOnce("flashback_ready");
+                }, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                Logger.Log("FLASHBACK_DEFERRED_START_CANCELLED");
+            }
+            catch (ObjectDisposedException)
+            {
+                // CaptureService disposed while deferred Flashback startup was pending.
+            }
+            catch (Exception ex)
+            {
+                RecordLastFlashbackFailure(ex);
+                Logger.Log($"FLASHBACK_DEFERRED_START_FAIL type={ex.GetType().Name} msg='{ex.Message}'");
+                StatusChanged?.Invoke(this, StatusMessages.FlashbackRestartFailed(ex.Message));
+            }
+            finally
+            {
+                lock (_deferredFlashbackStartLock)
+                {
+                    if (ReferenceEquals(_deferredFlashbackStartCts, cts))
+                    {
+                        _deferredFlashbackStartCts = null;
+                    }
+                }
+
+                cts.Dispose();
+            }
+        });
+    }
+
+    private async Task WaitForFlashbackStartupReadinessAsync(
+        UnifiedVideoCapture unifiedVideoCapture,
+        CancellationToken cancellationToken)
+    {
+        // Pre-warm encoder support check while waiting for the first live video/audio frames.
+        if (!_hasAv1Nvenc)
+        {
+            try
+            {
+                var support = await FfmpegRuntimeLocator.GetEncoderSupportAsync().ConfigureAwait(false);
+                _hasAv1Nvenc = support.HasAv1Nvenc;
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"FLASHBACK_ENCODER_SUPPORT_PROBE_WARN type={ex.GetType().Name} msg={ex.Message}");
+            }
+        }
+
+        // Wait outside _sessionTransitionLock so preview renderer attach, audio monitor start,
+        // and user commands never stall behind USB frame lock-in.
+        var deadline = Environment.TickCount64 + 5000;
+        while (Environment.TickCount64 < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!_flashbackEnabled ||
+                _isRecording ||
+                !_isVideoPreviewActive ||
+                !ReferenceEquals(_videoPipeline.Capture, unifiedVideoCapture))
+            {
+                return;
+            }
+
+            var videoReady = unifiedVideoCapture.HasDeliveredValidVideoFrame;
+            var audioReady = _previewAudioGraph.ProgramCapture == null || _previewAudioGraph.ProgramCapture.CaptureCallbackCount > 0;
+            if (videoReady && audioReady)
+            {
+                return;
+            }
+
+            await Task.Delay(15, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private async Task EnsureFlashbackPreviewBackendAsync(
         UnifiedVideoCapture unifiedVideoCapture,
         CaptureSettings settings,
@@ -279,14 +432,15 @@ public partial class CaptureService
             while (Environment.TickCount64 < deadline)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var videoReady = unifiedVideoCapture.VideoFramesArrived > 0;
+                var videoReady = unifiedVideoCapture.HasDeliveredValidVideoFrame;
                 var audioReady = _previewAudioGraph.ProgramCapture == null || _previewAudioGraph.ProgramCapture.CaptureCallbackCount > 0;
                 if (videoReady && audioReady)
                     break;
-                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+                await Task.Delay(15, cancellationToken).ConfigureAwait(false);
             }
             Logger.Log(
                 $"FLASHBACK_PREVIEW_READINESS video_frames={unifiedVideoCapture.VideoFramesArrived} " +
+                $"valid_video_frames={unifiedVideoCapture.ValidVideoFramesDelivered} " +
                 $"audio_callbacks={_previewAudioGraph.ProgramCapture?.CaptureCallbackCount ?? -1}");
 
             await _flashbackBackend.StartPreviewBackendAsync(
@@ -320,6 +474,7 @@ public partial class CaptureService
         bool purgeSegments = true,
         bool detachMicrophoneWriter = true)
     {
+        CancelDeferredFlashbackStartup();
         await _flashbackBackendLeaseLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         var exportOperationLockHeld = false;
         try
@@ -1019,10 +1174,10 @@ public partial class CaptureService
             ? (settings.UseCustomAudioInput ? settings.AudioDeviceId : (_audioDeviceId ?? _currentDevice?.AudioDeviceId))
             : null;
         var d3dManager = unifiedVideoCapture.D3DManager;
-        // When the software MJPEG decode pipeline is active, frames arrive as CPU NV12
-        // buffers (not D3D11 textures). Do not initialize hw_frames for software
-        // packets; nvenc would expect D3D11 textures and can crash in the driver.
-        var useGpuEncoding = !unifiedVideoCapture.IsSoftwareMjpegPipelineActive;
+        // When the software MJPEG decode pipeline is active or MF SourceReader fell back
+        // to CPU-only output, frames arrive as CPU NV12/P010 buffers (not D3D11 textures).
+        // Do not initialize hw_frames for CPU packets; nvenc would expect D3D11 textures.
+        var useGpuEncoding = !unifiedVideoCapture.IsSoftwareMjpegPipelineActive && unifiedVideoCapture.IsD3DOutputEnabled;
 
         var frameRateParts = ResolveCaptureDeliveryFrameRateParts(settings, frameRate);
         frameRate = frameRateParts.EffectiveFrameRate;

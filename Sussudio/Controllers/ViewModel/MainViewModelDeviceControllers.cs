@@ -887,10 +887,19 @@ internal sealed class MainViewModelCaptureModeOptionRebuildController
         var formats = GetFormatsForSelectedModeTuple();
         var nextFormats = CaptureModeOptionsBuilder.BuildVideoFormatOptions(formats);
 
-        _context.AvailableVideoFormats.Clear();
-        foreach (var format in nextFormats)
+        var sameFormats = _context.AvailableVideoFormats.Count == nextFormats.Count;
+        for (var i = 0; sameFormats && i < nextFormats.Count; i++)
         {
-            _context.AvailableVideoFormats.Add(format);
+            sameFormats = string.Equals(_context.AvailableVideoFormats[i], nextFormats[i], StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (!sameFormats)
+        {
+            _context.AvailableVideoFormats.Clear();
+            foreach (var format in nextFormats)
+            {
+                _context.AvailableVideoFormats.Add(format);
+            }
         }
 
         var pendingSaved = _context.GetPendingSavedVideoFormat();

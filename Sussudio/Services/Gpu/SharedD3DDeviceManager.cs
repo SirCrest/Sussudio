@@ -71,6 +71,22 @@ internal sealed class SharedD3DDeviceManager : IDisposable
 
     public uint ResetToken { get; private set; }
 
+    public bool IsDeviceRemoved
+    {
+        get
+        {
+            if (!TryCreateDeviceReference(out var device, out _))
+            {
+                return true;
+            }
+
+            using (device)
+            {
+                return device.DeviceRemovedReason.Failure;
+            }
+        }
+    }
+
     public bool TryCreateDeviceReference([NotNullWhen(true)] out ID3D11Device? device, out string reason)
     {
         lock (_sync)

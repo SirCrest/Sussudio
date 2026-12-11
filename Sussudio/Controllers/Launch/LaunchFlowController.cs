@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
+using Sussudio.Services.Runtime;
 
 namespace Sussudio.Controllers;
 
@@ -25,6 +26,7 @@ internal sealed class LaunchStartupControllerContext
     public required Func<bool> IsPreviewing { get; init; }
     public required Func<bool> IsPreviewFirstVisualConfirmed { get; init; }
     public required Action RevealPreviewUnavailablePlaceholder { get; init; }
+    public required Action<string> DismissSplash { get; init; }
     public required Action StartAutomationHost { get; init; }
     public required Action PlaySplashAndEntrance { get; init; }
     public required Action<string> Log { get; init; }
@@ -41,6 +43,7 @@ internal sealed class LaunchStartupController
 
     public void HandleLoaded(string operationName)
     {
+        StartupTiming.MarkOnce("main_window_loaded");
         _context.MainContent.Loaded -= _context.LoadedHandler;
         _context.ScheduleNativeShellRevealAfterFirstFrame();
 
@@ -51,13 +54,24 @@ internal sealed class LaunchStartupController
             // LoadSettings just pushed saved volume to CaptureService; re-prime it
             // so WASAPI playback starts silent and fades in only after live frames render.
             _context.PrimePreviewAudioFadeIn();
-            await _context.RefreshDevicesAsync();
-            if (!_context.IsPreviewing() && !_context.IsPreviewFirstVisualConfirmed())
-            {
-                _context.RevealPreviewUnavailablePlaceholder();
-            }
-
+            // Start automation as soon as the view model is initialized rather than
+            // waiting for device discovery and preview startup to settle.
             _context.StartAutomationHost();
+            try
+            {
+                await _context.RefreshDevicesAsync();
+                if (!_context.IsPreviewing() && !_context.IsPreviewFirstVisualConfirmed())
+                {
+                    _context.RevealPreviewUnavailablePlaceholder();
+                }
+            }
+            finally
+            {
+                if (!_context.IsPreviewing() && !_context.IsPreviewFirstVisualConfirmed())
+                {
+                    _context.DismissSplash("startup-settled-without-preview");
+                }
+            }
         }, operationName);
 
         _context.PlaySplashAndEntrance();
@@ -70,197 +84,115 @@ internal sealed class LaunchEntranceAnimationControllerContext
     public required UIElement SplashContent { get; init; }
     public required UIElement SplashOverlay { get; init; }
     public required ScaleTransform SplashScale { get; init; }
-    public required FrameworkElement ControlBarBorder { get; init; }
-    public required FrameworkElement StatsRow { get; init; }
-    public required FrameworkElement PreviewBorder { get; init; }
-    public required ScaleTransform PreviewBorderScale { get; init; }
-    public required Func<IReadOnlyList<FrameworkElement>> GetEntranceButtons { get; init; }
-    public required Func<bool> IsPreviewFirstVisualConfirmed { get; init; }
     public required Action StartSplashLoadingPhrases { get; init; }
     public required Action StopSplashLoadingPhrases { get; init; }
-    public required Action<int, int> AnimatePreviewShellEntrance { get; init; }
     public required Action FadeInControlBarShadow { get; init; }
 }
 
 internal sealed class LaunchEntranceAnimationController
 {
+    private const int SplashDismissDurationMs = 140;
+
     private readonly LaunchEntranceAnimationControllerContext _context;
-    private DispatcherQueueTimer? _splashFailsafeTimer;
-    private bool _played;
-    private bool _splashDismissed;
+    private DispatcherQueueTimer? _dismissFailsafeTimer;
+    private bool _started;
+    private bool _dismissed;
 
     public LaunchEntranceAnimationController(LaunchEntranceAnimationControllerContext context)
     {
         _context = context;
     }
 
+    public bool IsSplashActive => !_dismissed;
+
     public void PrepareInitialState()
     {
-        PrepareCompositedElement(_context.ControlBarBorder, initialOpacity: 0f, initialTranslateY: 8f);
-
-        _context.PreviewBorderScale.ScaleX = 1.0;
-        _context.PreviewBorderScale.ScaleY = 1.0;
-        var previewVisual = ElementCompositionPreview.GetElementVisual(_context.PreviewBorder);
-        previewVisual.Opacity = 0f;
-        previewVisual.Scale = new Vector3(0.985f, 0.985f, 1f);
-        BindCenteredPoint(previewVisual);
-
+        // Keep the shell chrome and preview surface composed at full opacity underneath
+        // SplashOverlay so dismissing the splash reveals live video and interactive controls
+        // immediately without an artificial staggered entrance delay.
+        _context.SplashContent.Opacity = 1.0;
+        _context.SplashOverlay.Opacity = 1.0;
+        _context.SplashOverlay.Visibility = Visibility.Visible;
+        _context.SplashOverlay.IsHitTestVisible = true;
         _context.SplashScale.ScaleX = 1.0;
         _context.SplashScale.ScaleY = 1.0;
-        _context.SplashContent.Opacity = 1.0;
-        _context.SplashOverlay.IsHitTestVisible = false;
-        var splashContentVisual = ElementCompositionPreview.GetElementVisual(_context.SplashContent);
-        ElementCompositionPreview.SetIsTranslationEnabled(_context.SplashContent, true);
-        splashContentVisual.Opacity = 0f;
-        splashContentVisual.Properties.InsertVector3("Translation", new Vector3(0f, 6f, 0f));
     }
 
     public void PlaySplashAndEntrance()
     {
-        if (_played)
+        if (_started || _dismissed)
         {
             return;
         }
 
-        _played = true;
+        _started = true;
+        _context.StartSplashLoadingPhrases();
+    }
+
+    /// <summary>
+    /// Dismisses the startup splash as soon as capture initialization settles (first live
+    /// frame rendered, no device detected, or preview start failure) instead of waiting on
+    /// a fixed timer.
+    /// </summary>
+    public void DismissSplash(string reason)
+    {
+        if (_dismissed)
+        {
+            return;
+        }
+
+        _dismissed = true;
+        _context.StopSplashLoadingPhrases();
+        // Let clicks pass through immediately while the brief crossfade finishes.
         _context.SplashOverlay.IsHitTestVisible = false;
-
-        // Failsafe guarantees the splash overlay never stays stuck above interactive chrome
-        // even if a Composition batch callback is deferred while cloaked or occluded.
-        _splashFailsafeTimer = _context.DispatcherQueue.CreateTimer();
-        _splashFailsafeTimer.Interval = TimeSpan.FromMilliseconds(900);
-        _splashFailsafeTimer.IsRepeating = false;
-        _splashFailsafeTimer.Tick += (_, _) => DismissSplashAndPlayEntrance();
-        _splashFailsafeTimer.Start();
-
-        var contentVisual = ElementCompositionPreview.GetElementVisual(_context.SplashContent);
-        var overlayVisual = ElementCompositionPreview.GetElementVisual(_context.SplashOverlay);
-        var compositor = overlayVisual.Compositor;
-
-        using var easeOut = compositor.CreateCubicBezierEasingFunction(
-            PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2);
-        using var easeOutFast = compositor.CreateCubicBezierEasingFunction(
-            new Vector2(0.4f, 0f), new Vector2(1f, 1f));
-
-        // Brief composed emblem fade-in (120ms), followed immediately by a clean 160ms dissolve.
-        using var contentFade = compositor.CreateScalarKeyFrameAnimation();
-        contentFade.InsertKeyFrame(0f, 0f);
-        contentFade.InsertKeyFrame(1f, 1f, easeOut);
-        contentFade.Duration = TimeSpan.FromMilliseconds(120);
-
-        using var contentRise = compositor.CreateScalarKeyFrameAnimation();
-        contentRise.InsertKeyFrame(0f, 6f);
-        contentRise.InsertKeyFrame(1f, 0f, easeOut);
-        contentRise.Duration = TimeSpan.FromMilliseconds(120);
-
-        contentVisual.StartAnimation("Opacity", contentFade);
-        contentVisual.StartAnimation("Translation.Y", contentRise);
-
-        using var overlayFade = compositor.CreateScalarKeyFrameAnimation();
-        overlayFade.DelayTime = TimeSpan.FromMilliseconds(140);
-        overlayFade.InsertKeyFrame(0f, 1f);
-        overlayFade.InsertKeyFrame(1f, 0f, easeOutFast);
-        overlayFade.Duration = TimeSpan.FromMilliseconds(160);
-
-        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
-        batch.Completed += (_, _) => _context.DispatcherQueue.TryEnqueue(DismissSplashAndPlayEntrance);
-        overlayVisual.StartAnimation("Opacity", overlayFade);
-        batch.End();
-    }
-
-    private void DismissSplashAndPlayEntrance()
-    {
-        if (_splashDismissed)
-        {
-            return;
-        }
-
-        _splashDismissed = true;
-        _splashFailsafeTimer?.Stop();
-        _splashFailsafeTimer = null;
-
-        try
-        {
-            _context.StopSplashLoadingPhrases();
-        }
-        catch (Exception ex)
-        {
-            Sussudio.Logger.Log($"LAUNCH_SPLASH_PHRASE_STOP_FAIL type={ex.GetType().Name} msg='{ex.Message}'");
-        }
-        finally
-        {
-            _context.SplashOverlay.IsHitTestVisible = false;
-            _context.SplashOverlay.Visibility = Visibility.Collapsed;
-            var overlayVisual = ElementCompositionPreview.GetElementVisual(_context.SplashOverlay);
-            overlayVisual.StopAnimation("Opacity");
-            overlayVisual.Opacity = 1f;
-        }
-
-        PlayEntranceAnimation();
-    }
-
-    private void PlayEntranceAnimation()
-    {
-        var barVisual = ElementCompositionPreview.GetElementVisual(_context.ControlBarBorder);
-        var compositor = barVisual.Compositor;
-        using var easeOut = compositor.CreateCubicBezierEasingFunction(
-            PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2);
-
-        // Single calm deck reveal (no button popcorn stagger).
-        StartSlideFadeIn(barVisual, delayMs: 0, durationMs: 240, fromY: 8f, easeOut);
-
-        if (_context.IsPreviewFirstVisualConfirmed())
-        {
-            _context.AnimatePreviewShellEntrance(40, 260);
-        }
-        else
-        {
-            Sussudio.Logger.Log("LAUNCH_PREVIEW_REVEAL_DEFERRED reason=waiting-for-first-visual");
-        }
-
         _context.FadeInControlBarShadow();
-    }
+        StartupTiming.MarkOnce("splash_dismissed", $"reason={reason}");
+        Logger.Log($"LAUNCH_SPLASH_DISMISSED reason={reason}");
 
-    private static void PrepareCompositedElement(UIElement element, float initialOpacity, float initialTranslateY)
-    {
-        ElementCompositionPreview.SetIsTranslationEnabled(element, true);
-        var visual = ElementCompositionPreview.GetElementVisual(element);
-        visual.Opacity = initialOpacity;
-        visual.Properties.InsertVector3("Translation", new Vector3(0f, initialTranslateY, 0f));
-    }
+        var overlayVisual = ElementCompositionPreview.GetElementVisual(_context.SplashOverlay);
+        var contentVisual = ElementCompositionPreview.GetElementVisual(_context.SplashContent);
+        var compositor = overlayVisual.Compositor;
+        var duration = TimeSpan.FromMilliseconds(SplashDismissDurationMs);
 
-    private static void BindCenteredPoint(Visual visual)
-    {
-        var expr = visual.Compositor.CreateExpressionAnimation(
+        using var easeOut = compositor.CreateCubicBezierEasingFunction(
+            new Vector2(0.16f, 1f), new Vector2(0.3f, 1f));
+
+        var centerExpr = compositor.CreateExpressionAnimation(
             "Vector3(this.Target.Size.X * 0.5f, this.Target.Size.Y * 0.5f, 0.0f)");
-        visual.StartAnimation("CenterPoint", expr);
-    }
-
-    private static void StartSlideFadeIn(
-        Visual visual,
-        int delayMs,
-        int durationMs,
-        float fromY,
-        CompositionEasingFunction easing)
-    {
-        var compositor = visual.Compositor;
-        var delay = TimeSpan.FromMilliseconds(delayMs);
-        var duration = TimeSpan.FromMilliseconds(durationMs);
+        contentVisual.StartAnimation("CenterPoint", centerExpr);
 
         using var fade = compositor.CreateScalarKeyFrameAnimation();
-        fade.DelayTime = delay;
-        fade.InsertKeyFrame(0f, 0f);
-        fade.InsertKeyFrame(1f, 1f, easing);
+        fade.InsertKeyFrame(0f, overlayVisual.Opacity);
+        fade.InsertKeyFrame(1f, 0f, easeOut);
         fade.Duration = duration;
 
-        using var translate = compositor.CreateScalarKeyFrameAnimation();
-        translate.DelayTime = delay;
-        translate.InsertKeyFrame(0f, fromY);
-        translate.InsertKeyFrame(1f, 0f, easing);
-        translate.Duration = duration;
+        using var scale = compositor.CreateVector3KeyFrameAnimation();
+        scale.InsertKeyFrame(0f, Vector3.One);
+        scale.InsertKeyFrame(1f, new Vector3(0.975f, 0.975f, 1f), easeOut);
+        scale.Duration = duration;
 
-        visual.StartAnimation("Opacity", fade);
-        visual.StartAnimation("Translation.Y", translate);
+        void FinalizeCollapse()
+        {
+            _dismissFailsafeTimer?.Stop();
+            _dismissFailsafeTimer = null;
+            _context.SplashOverlay.Visibility = Visibility.Collapsed;
+            overlayVisual.StopAnimation("Opacity");
+            overlayVisual.Opacity = 1f;
+            contentVisual.StopAnimation("Scale");
+            contentVisual.Scale = Vector3.One;
+        }
+
+        _dismissFailsafeTimer = _context.DispatcherQueue.CreateTimer();
+        _dismissFailsafeTimer.Interval = TimeSpan.FromMilliseconds(SplashDismissDurationMs + 160);
+        _dismissFailsafeTimer.IsRepeating = false;
+        _dismissFailsafeTimer.Tick += (_, _) => FinalizeCollapse();
+        _dismissFailsafeTimer.Start();
+
+        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+        batch.Completed += (_, _) => _context.DispatcherQueue.TryEnqueue(FinalizeCollapse);
+        overlayVisual.StartAnimation("Opacity", fade);
+        contentVisual.StartAnimation("Scale", scale);
+        batch.End();
     }
 }
 

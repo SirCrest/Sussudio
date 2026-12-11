@@ -723,11 +723,13 @@ public sealed class RecordingVerifier
         double? expectedFrameRate,
         CancellationToken cancellationToken)
     {
+        // Use -show_packets instead of -show_frames so ffprobe reads container
+        // packet timestamps directly without software-decoding every 4K120 frame.
         var cadenceArgs =
             "-v error " +
             "-select_streams v:0 " +
-            "-show_frames " +
-            "-show_entries frame=best_effort_timestamp_time,pkt_dts_time,pkt_pts_time " +
+            "-show_packets " +
+            "-show_entries packet=pts_time,dts_time " +
             "-of json " +
             $"\"{outputPath}\"";
 
@@ -748,32 +750,56 @@ public sealed class RecordingVerifier
         try
         {
             using var document = JsonDocument.Parse(probe.StdOut);
-            if (!document.RootElement.TryGetProperty("frames", out var framesElement) ||
-                framesElement.ValueKind != JsonValueKind.Array)
+            JsonElement entriesElement;
+            if (document.RootElement.TryGetProperty("packets", out var packetsElement) &&
+                packetsElement.ValueKind == JsonValueKind.Array)
+            {
+                entriesElement = packetsElement;
+            }
+            else if (document.RootElement.TryGetProperty("frames", out var framesElement) &&
+                     framesElement.ValueKind == JsonValueKind.Array)
+            {
+                entriesElement = framesElement;
+            }
+            else
             {
                 return default;
             }
 
-            var intervalsMs = new List<double>(capacity: 4096);
-            double? previousTimestamp = null;
-            foreach (var frame in framesElement.EnumerateArray())
+            var timestamps = new List<double>(capacity: 4096);
+            var isSorted = true;
+            var lastRawTimestamp = double.NegativeInfinity;
+            foreach (var entry in entriesElement.EnumerateArray())
             {
-                var timestamp = TryGetFrameTimestampSeconds(frame);
+                var timestamp = TryGetFrameTimestampSeconds(entry);
                 if (!timestamp.HasValue)
                 {
                     continue;
                 }
 
-                if (previousTimestamp.HasValue)
+                if (timestamp.Value < lastRawTimestamp)
                 {
-                    var deltaMs = (timestamp.Value - previousTimestamp.Value) * 1000.0;
-                    if (deltaMs > 0 && deltaMs < 5000)
-                    {
-                        intervalsMs.Add(deltaMs);
-                    }
+                    isSorted = false;
                 }
 
-                previousTimestamp = timestamp;
+                lastRawTimestamp = timestamp.Value;
+                timestamps.Add(timestamp.Value);
+            }
+
+            if (!isSorted && timestamps.Count > 1)
+            {
+                // Packet stream order is DTS order; sort into presentation order so B-frames do not look like jitter.
+                timestamps.Sort();
+            }
+
+            var intervalsMs = new List<double>(capacity: Math.Max(0, timestamps.Count - 1));
+            for (var i = 1; i < timestamps.Count; i++)
+            {
+                var deltaMs = (timestamps[i] - timestamps[i - 1]) * 1000.0;
+                if (deltaMs > 0 && deltaMs < 5000)
+                {
+                    intervalsMs.Add(deltaMs);
+                }
             }
 
             if (intervalsMs.Count < 1)
@@ -863,9 +889,11 @@ public sealed class RecordingVerifier
 
     private static double? TryGetFrameTimestampSeconds(JsonElement frame)
     {
-        return TryGetJsonDouble(frame, "best_effort_timestamp_time")
-            ?? TryGetJsonDouble(frame, "pkt_dts_time")
-            ?? TryGetJsonDouble(frame, "pkt_pts_time");
+        return TryGetJsonDouble(frame, "pts_time")
+            ?? TryGetJsonDouble(frame, "best_effort_timestamp_time")
+            ?? TryGetJsonDouble(frame, "pkt_pts_time")
+            ?? TryGetJsonDouble(frame, "dts_time")
+            ?? TryGetJsonDouble(frame, "pkt_dts_time");
     }
 
     private static double? TryGetJsonDouble(JsonElement element, string propertyName)

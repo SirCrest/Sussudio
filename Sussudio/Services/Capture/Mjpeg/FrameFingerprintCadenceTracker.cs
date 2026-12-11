@@ -17,19 +17,15 @@ internal sealed class FrameFingerprintCadenceTracker
 
     private readonly object _sync = new();
     private readonly double[] _inputIntervalsMs = new double[WindowSize];
-    private readonly double[] _uniqueIntervalsMs = new double[WindowSize];
     private readonly int[] _duplicateFlags = new int[WindowSize];
 
     private int _inputIntervalCount;
     private int _inputIntervalIndex;
-    private int _uniqueIntervalCount;
-    private int _uniqueIntervalIndex;
     private int _duplicateFlagCount;
     private int _duplicateFlagIndex;
     private bool _hasLastHash;
     private ulong _lastHash;
     private long _lastInputTick;
-    private long _lastUniqueTick;
     private long _sampleCount;
     private long _uniqueFrameCount;
     private long _duplicateFrameCount;
@@ -72,18 +68,14 @@ internal sealed class FrameFingerprintCadenceTracker
         lock (_sync)
         {
             Array.Clear(_inputIntervalsMs, 0, _inputIntervalsMs.Length);
-            Array.Clear(_uniqueIntervalsMs, 0, _uniqueIntervalsMs.Length);
             Array.Clear(_duplicateFlags, 0, _duplicateFlags.Length);
             _inputIntervalCount = 0;
             _inputIntervalIndex = 0;
-            _uniqueIntervalCount = 0;
-            _uniqueIntervalIndex = 0;
             _duplicateFlagCount = 0;
             _duplicateFlagIndex = 0;
             _hasLastHash = false;
             _lastHash = 0;
             _lastInputTick = 0;
-            _lastUniqueTick = 0;
             _sampleCount = 0;
             _uniqueFrameCount = 0;
             _duplicateFrameCount = 0;
@@ -122,12 +114,6 @@ internal sealed class FrameFingerprintCadenceTracker
                 return;
             }
 
-            if (_lastUniqueTick > 0)
-            {
-                AddTimingSample(_uniqueIntervalsMs, ref _uniqueIntervalCount, ref _uniqueIntervalIndex, ElapsedMs(_lastUniqueTick, nowTick));
-            }
-
-            _lastUniqueTick = nowTick;
             _lastHash = hash;
             _hasLastHash = true;
             _uniqueFrameCount++;
@@ -176,6 +162,16 @@ internal sealed class FrameFingerprintCadenceTracker
 
     public Metrics GetMetrics(int maxRecentSamples = 180)
     {
+        long sampleCount;
+        long uniqueFrameCount;
+        long duplicateFrameCount;
+        long longestDuplicateRun;
+        bool hasLastHash;
+        ulong lastHash;
+        bool lastFrameDuplicate;
+        double[] inputIntervals;
+        int[] duplicateFlags;
+
         lock (_sync)
         {
             if (_sampleCount <= 0)
@@ -183,28 +179,36 @@ internal sealed class FrameFingerprintCadenceTracker
                 return Empty;
             }
 
-            var inputIntervals = RingBufferHelpers.Copy(_inputIntervalsMs, _inputIntervalCount, _inputIntervalIndex, maxRecentSamples);
-            var duplicateFlags = RingBufferHelpers.Copy(_duplicateFlags, _duplicateFlagCount, _duplicateFlagIndex, maxRecentSamples);
-            var uniqueIntervals = BuildRecentUniqueIntervals(inputIntervals, duplicateFlags);
-            var inputStats = ComputeStats(inputIntervals);
-            var uniqueStats = ComputeStats(uniqueIntervals);
-            var duplicatePercent = ComputeDuplicatePercent(duplicateFlags);
-
-            return new Metrics(
-                SampleCount: (int)Math.Min(int.MaxValue, _sampleCount),
-                UniqueFrameCount: _uniqueFrameCount,
-                DuplicateFrameCount: _duplicateFrameCount,
-                LongestDuplicateRun: _longestDuplicateRun,
-                InputObservedFps: inputStats.Average > 0 ? 1000.0 / inputStats.Average : 0,
-                UniqueObservedFps: uniqueStats.Average > 0 ? 1000.0 / uniqueStats.Average : 0,
-                DuplicateFramePercent: duplicatePercent,
-                LastHash: _hasLastHash ? _lastHash.ToString("X16") : string.Empty,
-                LastFrameDuplicate: _lastFrameDuplicate,
-                Pattern: ResolvePattern(_sampleCount, duplicatePercent, duplicateFlags),
-                RecentInputIntervalsMs: inputIntervals,
-                RecentUniqueIntervalsMs: uniqueIntervals,
-                RecentDuplicateFlags: duplicateFlags);
+            sampleCount = _sampleCount;
+            uniqueFrameCount = _uniqueFrameCount;
+            duplicateFrameCount = _duplicateFrameCount;
+            longestDuplicateRun = _longestDuplicateRun;
+            hasLastHash = _hasLastHash;
+            lastHash = _lastHash;
+            lastFrameDuplicate = _lastFrameDuplicate;
+            inputIntervals = RingBufferHelpers.Copy(_inputIntervalsMs, _inputIntervalCount, _inputIntervalIndex, maxRecentSamples);
+            duplicateFlags = RingBufferHelpers.Copy(_duplicateFlags, _duplicateFlagCount, _duplicateFlagIndex, maxRecentSamples);
         }
+
+        var uniqueIntervals = BuildRecentUniqueIntervals(inputIntervals, duplicateFlags);
+        var inputAverage = ComputeAverage(inputIntervals);
+        var uniqueAverage = ComputeAverage(uniqueIntervals);
+        var duplicatePercent = ComputeDuplicatePercent(duplicateFlags);
+
+        return new Metrics(
+            SampleCount: (int)Math.Min(int.MaxValue, sampleCount),
+            UniqueFrameCount: uniqueFrameCount,
+            DuplicateFrameCount: duplicateFrameCount,
+            LongestDuplicateRun: longestDuplicateRun,
+            InputObservedFps: inputAverage > 0 ? 1000.0 / inputAverage : 0,
+            UniqueObservedFps: uniqueAverage > 0 ? 1000.0 / uniqueAverage : 0,
+            DuplicateFramePercent: duplicatePercent,
+            LastHash: hasLastHash ? lastHash.ToString("X16") : string.Empty,
+            LastFrameDuplicate: lastFrameDuplicate,
+            Pattern: ResolvePattern(sampleCount, duplicatePercent, duplicateFlags),
+            RecentInputIntervalsMs: inputIntervals,
+            RecentUniqueIntervalsMs: uniqueIntervals,
+            RecentDuplicateFlags: duplicateFlags);
     }
 
     private static void AddTimingSample(double[] window, ref int count, ref int index, double value)
@@ -220,11 +224,11 @@ internal sealed class FrameFingerprintCadenceTracker
     private static double ElapsedMs(long startTick, long endTick)
         => (endTick - startTick) * 1000.0 / Stopwatch.Frequency;
 
-    private static (double Average, double P95) ComputeStats(double[] values)
+    private static double ComputeAverage(double[] values)
     {
         if (values.Length == 0)
         {
-            return (0, 0);
+            return 0;
         }
 
         var sum = 0.0;
@@ -233,9 +237,7 @@ internal sealed class FrameFingerprintCadenceTracker
             sum += values[i];
         }
 
-        var sorted = (double[])values.Clone();
-        Array.Sort(sorted);
-        return (sum / values.Length, PercentileHelpers.FromSorted(sorted, 0.95));
+        return sum / values.Length;
     }
 
     private static double ComputeDuplicatePercent(int[] duplicateFlags)

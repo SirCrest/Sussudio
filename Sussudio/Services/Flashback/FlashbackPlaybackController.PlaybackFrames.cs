@@ -908,23 +908,26 @@ internal sealed partial class FlashbackPlaybackController
             return false;
         }
 
+        // If the encoder has already rotated to a successor segment, switch
+        // immediately regardless of distance from the live edge instead of
+        // spinning in write-head waits until gapFromLive exceeds 2 s.
+        if (TrySwitchToNextSegment(
+                decoder,
+                commandChannel,
+                pacingStopwatch,
+                currentOpenFilePath,
+                lastFrameAbsPts,
+                pos,
+                frozenValidStart,
+                ref fileOpen,
+                cancellationToken,
+                out var segmentSwitchResult))
+        {
+            return segmentSwitchResult;
+        }
+
         if (gapFromLive > 2000)
         {
-            if (TrySwitchToNextSegment(
-                    decoder,
-                    commandChannel,
-                    pacingStopwatch,
-                    currentOpenFilePath,
-                    lastFrameAbsPts,
-                    pos,
-                    frozenValidStart,
-                    ref fileOpen,
-                    cancellationToken,
-                    out var segmentSwitchResult))
-            {
-                return segmentSwitchResult;
-            }
-
             // Active fMP4 segment: the demuxer cached the file structure at open
             // time and won't see new fragments without re-opening. Close and re-open
             // the same file, then seek to where playback left off.
@@ -1047,6 +1050,14 @@ internal sealed partial class FlashbackPlaybackController
             cancellationToken.ThrowIfCancellationRequested();
             if (!SeekToWithCapTelemetry(decoder, segSwitchTarget, "segment_switch", cancellationToken))
             {
+                if (TrySeekAdjacentSegmentStart(decoder, ref fileOpen, segSwitchTarget, "segment_switch", out _, cancellationToken))
+                {
+                    RestoreAudioCallback(decoder, audioGate, audioGate);
+                    pacingStopwatch.Restart();
+                    playbackContinues = true;
+                    return true;
+                }
+
                 SetReopenFailure("segment_switch", "seek_failed", segSwitchTarget);
                 Logger.Log($"FLASHBACK_PLAYBACK_SEGMENT_SWITCH_SEEK_FAIL path='{nextFile}' offset_ms={(long)segSwitchTarget.TotalMilliseconds}");
                 RestoreLiveAfterSeekDisplayFailure(decoder, ref fileOpen, "segment_switch_seek_failed");

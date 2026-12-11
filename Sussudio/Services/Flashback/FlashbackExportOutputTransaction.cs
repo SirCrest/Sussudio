@@ -377,14 +377,38 @@ internal sealed class FlashbackExportOutputTransaction : IDisposable
             return false;
         }
 
-        if (!TryOpenVerifiedHandle(out var handle, out var ownershipFailure, out var lastError))
+        const int MaxSharingRetries = 5;
+        const int SharingRetryDelayMs = 150;
+
+        SafeFileHandle? handle = null;
+        var ownershipFailure = string.Empty;
+        var lastError = 0;
+        for (var attempt = 0; attempt <= MaxSharingRetries; attempt++)
         {
+            if (TryOpenVerifiedHandle(out handle, out ownershipFailure, out lastError))
+            {
+                break;
+            }
+
+            if (lastError == ErrorSharingViolation && attempt < MaxSharingRetries)
+            {
+                Thread.Sleep(SharingRetryDelayMs);
+                continue;
+            }
+
             failureCode = string.IsNullOrWhiteSpace(ownershipFailure)
                 ? FlashbackExportFailureCodes.OutputWriteFailed
                 : FlashbackExportFailureCodes.Failed;
             failureMessage = string.IsNullOrWhiteSpace(ownershipFailure)
                 ? $"Temporary export file was not created: '{TemporaryPath}'."
                 : ownershipFailure;
+            return false;
+        }
+
+        if (handle == null)
+        {
+            failureCode = FlashbackExportFailureCodes.OutputWriteFailed;
+            failureMessage = $"Temporary export file was not created: '{TemporaryPath}'.";
             return false;
         }
 

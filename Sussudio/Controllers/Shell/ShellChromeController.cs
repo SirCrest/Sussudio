@@ -31,8 +31,6 @@ internal sealed class ControlBarAnimationController
         _context = context;
     }
 
-    public IReadOnlyList<FrameworkElement> EntranceButtons => _context.ControlBarButtons;
-
     public void AttachHoverAnimations()
     {
         // Standard buttons rely on crisp background-only visual states (no web-app hover scaling
@@ -532,6 +530,15 @@ internal sealed class StatusStripPresentationController
                 : Visibility.Collapsed;
         }
     }
+
+    public static bool HandlesProperty(string? propertyName)
+        => propertyName is nameof(MainViewModel.StatusText)
+            or nameof(MainViewModel.RecordingTime)
+            or nameof(MainViewModel.DiskSpaceInfo)
+            or nameof(MainViewModel.RecordingSizeInfo)
+            or nameof(MainViewModel.RecordingBitrateInfo)
+            or nameof(MainViewModel.FlashbackBitrateInfo)
+            or nameof(MainViewModel.IsDiskWarningActive);
 
     public bool TryHandlePropertyChanged(
         string? propertyName,

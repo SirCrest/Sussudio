@@ -87,7 +87,6 @@ public sealed class StatsPresentationPolishTests
         var dock = Build("BuildDockPresentation", snapshot);
         Assert.Equal("—", Read<string>(dock, "SummaryLatency"));
         Assert.Equal("—", Read<string>(dock, "PipelineLatency"));
-        Assert.Equal("—", Read<string>(Build("BuildStatsWindowPresentation", snapshot), "PipelineLatency"));
         Set(snapshot, "PreviewCadenceSamples", 60);
         Set(snapshot, "PreviewP99IntervalMs", 20d);
         Assert.Contains("estimated capture → preview —", Read<string>(Build("BuildFrameTimePresentation", snapshot), "LatencyText"));

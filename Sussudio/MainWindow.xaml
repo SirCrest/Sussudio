@@ -2079,7 +2079,7 @@
             <StackPanel x:Name="SplashContent"
                         HorizontalAlignment="Center" VerticalAlignment="Center"
                         Spacing="12"
-                        Opacity="0">
+                        Opacity="1">
                 <Viewbox Width="38" Height="38" HorizontalAlignment="Center">
                     <Canvas Width="64" Height="64">
                         <Border Width="60" Height="60" Canvas.Left="2" Canvas.Top="2"

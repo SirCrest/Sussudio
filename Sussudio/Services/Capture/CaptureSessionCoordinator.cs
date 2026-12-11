@@ -179,7 +179,7 @@ public sealed class CaptureSessionCoordinator : IDisposable, IAsyncDisposable
     private long _maxCommandQueueLatencyMs;
     private long _lastFlashbackCommandRejectionUtcUnixMs;
     private string _lastFlashbackCommandRejection = string.Empty;
-    private readonly Queue<DateTimeOffset> _pendingCommandEnqueuedAtUtc = new();
+    private readonly LinkedList<DateTimeOffset> _pendingCommandEnqueuedAtUtc = new();
     private DateTimeOffset _lastTransitionUtc = DateTimeOffset.UtcNow;
     private CaptureCommandKind? _lastCommand;
     private string? _lastCorrelationId;
@@ -225,7 +225,10 @@ public sealed class CaptureSessionCoordinator : IDisposable, IAsyncDisposable
         => EnqueueAsync(CaptureCommandKind.StopVideoPreview, ct => _captureService.StopVideoPreviewWithTeardownAsync(ct), cancellationToken);
 
     public Task StartRecordingAsync(CaptureSettings settings, CancellationToken cancellationToken = default)
-        => EnqueueAsync(CaptureCommandKind.StartRecording, ct => _captureService.StartRecordingAsync(settings, ct), cancellationToken);
+    {
+        _captureService.NotifyRecordingActivityStarted();
+        return EnqueueAsync(CaptureCommandKind.StartRecording, ct => _captureService.StartRecordingAsync(settings, ct), cancellationToken);
+    }
 
     public Task StopRecordingAsync(CancellationToken cancellationToken = default)
         => EnqueueAsync(CaptureCommandKind.StopRecording, ct => _captureService.StopRecordingAsync(ct), cancellationToken);
@@ -375,7 +378,7 @@ public sealed class CaptureSessionCoordinator : IDisposable, IAsyncDisposable
         var controller = _captureService.FlashbackPlaybackController;
         return controller == null || controller.IsDisposed
             ? FlashbackPlaybackSnapshot.Inactive(
-                _lastFlashbackCommandRejection,
+                Volatile.Read(ref _lastFlashbackCommandRejection),
                 Interlocked.Read(ref _lastFlashbackCommandRejectionUtcUnixMs))
             : new FlashbackPlaybackSnapshot(
                 true,
@@ -535,7 +538,7 @@ public sealed class CaptureSessionCoordinator : IDisposable, IAsyncDisposable
                 : !controller.IsInitialized
                 ? "not_initialized"
                 : $"state_{controller.State}";
-        _lastFlashbackCommandRejection = $"{reason}:{command}";
+        Volatile.Write(ref _lastFlashbackCommandRejection, $"{reason}:{command}");
         Interlocked.Exchange(ref _lastFlashbackCommandRejectionUtcUnixMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         Logger.Log($"FLASHBACK_COORD_COMMAND_REJECTED command={command} reason={reason}");
         return false;
@@ -547,8 +550,8 @@ public sealed class CaptureSessionCoordinator : IDisposable, IAsyncDisposable
         {
             lock (_snapshotLock)
             {
-                var oldestPendingCommandAgeMs = _pendingCommandEnqueuedAtUtc.Count > 0
-                    ? ElapsedMsSince(_pendingCommandEnqueuedAtUtc.Peek())
+                var oldestPendingCommandAgeMs = _pendingCommandEnqueuedAtUtc.First is { } firstPending
+                    ? ElapsedMsSince(firstPending.Value)
                     : 0L;
                 return new CaptureSessionSnapshot
                 {
@@ -590,21 +593,26 @@ public sealed class CaptureSessionCoordinator : IDisposable, IAsyncDisposable
         }
     }
 
-    private void TrackPendingCommandEnqueued(DateTimeOffset enqueuedAtUtc)
+    private LinkedListNode<DateTimeOffset> TrackPendingCommandEnqueued(DateTimeOffset enqueuedAtUtc)
     {
         lock (_snapshotLock)
         {
-            _pendingCommandEnqueuedAtUtc.Enqueue(enqueuedAtUtc);
+            return _pendingCommandEnqueuedAtUtc.AddLast(enqueuedAtUtc);
         }
     }
 
-    private void RemoveOldestPendingCommand()
+    private void RemovePendingCommandNode(LinkedListNode<DateTimeOffset>? node)
     {
+        if (node == null)
+        {
+            return;
+        }
+
         lock (_snapshotLock)
         {
-            if (_pendingCommandEnqueuedAtUtc.Count > 0)
+            if (node.List == _pendingCommandEnqueuedAtUtc)
             {
-                _pendingCommandEnqueuedAtUtc.Dequeue();
+                _pendingCommandEnqueuedAtUtc.Remove(node);
             }
         }
     }
@@ -628,6 +636,7 @@ public sealed class CaptureSessionCoordinator : IDisposable, IAsyncDisposable
         public required CancellationTokenRegistration CancellationRegistration { get; init; }
         public bool PropagateCancellationToOperation { get; init; }
         public int? CoalescingGeneration { get; init; }
+        public LinkedListNode<DateTimeOffset>? PendingTimestampNode { get; set; }
     }
 
     private Task EnqueueAsync(
@@ -672,10 +681,10 @@ public sealed class CaptureSessionCoordinator : IDisposable, IAsyncDisposable
         var pending = Interlocked.Increment(ref _pendingCommands);
         Interlocked.Increment(ref _commandsEnqueued);
         AtomicMax.Update(ref _maxPendingCommands, pending);
-        TrackPendingCommandEnqueued(command.EnqueuedAtUtc);
+        workItem.PendingTimestampNode = TrackPendingCommandEnqueued(command.EnqueuedAtUtc);
         if (!_queue.Writer.TryWrite(workItem))
         {
-            RemoveOldestPendingCommand();
+            RemovePendingCommandNode(workItem.PendingTimestampNode);
             DisposeCancellationRegistrationBestEffort(cancellationRegistration, "enqueue_failed");
             DecrementPendingCommands("enqueue_failed");
             Interlocked.Increment(ref _commandsFailed);
@@ -909,7 +918,7 @@ public sealed class CaptureSessionCoordinator : IDisposable, IAsyncDisposable
                 finally
                 {
                     sw.Stop();
-                    RemoveOldestPendingCommand();
+                    RemovePendingCommandNode(workItem.PendingTimestampNode);
                     DecrementPendingCommands("process_complete");
                 }
             }
@@ -935,7 +944,7 @@ public sealed class CaptureSessionCoordinator : IDisposable, IAsyncDisposable
     {
         while (_queue.Reader.TryRead(out var pending))
         {
-            RemoveOldestPendingCommand();
+            RemovePendingCommandNode(pending.PendingTimestampNode);
             DisposeCancellationRegistrationBestEffort(pending.CancellationRegistration, "fail_pending");
             if (pending.Completion.Task.IsCanceled)
             {

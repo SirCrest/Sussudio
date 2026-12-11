@@ -131,6 +131,7 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
     private const uint WaitObject0 = 0;
     private const uint WaitTimeout = 258;
     private SafeWaitHandle? _frameLatencyWaitHandle;
+    private bool _frameLatencyTokenAcquired;
     private int _stopRequested;
     private int _inNativeCall; // 1 while render thread is between guard-check and Present return
     private int _pendingFrameCount;
@@ -510,7 +511,7 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
             return;
         }
 
-        if (_nv12PS == null)
+        if (_nv12ShaderCompileFailed)
         {
             if (!_loggedNv12ShaderMissing)
             {
@@ -905,14 +906,15 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
     {
         skipFrameDispatch = false;
 
-        // Re-check stop flag: Stop() may have unbound the swap chain between
-        // the top-of-loop check and here. Accessing an unbound chain causes
-        // native stack corruption (BEX64 / 0xc0000409).
-        if (Volatile.Read(ref _stopRequested) != 0)
+        // Re-check stop flag and fence native access: Stop() may unbind the swap
+        // chain concurrently unless _inNativeCall is held. Accessing an unbound
+        // chain causes native stack corruption (BEX64 / 0xc0000409).
+        if (!TryEnterNativeRenderCall())
         {
-            return false;
+            return Volatile.Read(ref _stopRequested) == 0;
         }
 
+        Exception? transformError = null;
         try
         {
             var swapChain = _swapChain;
@@ -923,14 +925,25 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         }
         catch (Exception ex)
         {
-            if (IsDeviceLostException(ex))
+            transformError = ex;
+        }
+        finally
+        {
+            ExitNativeRenderCall();
+        }
+
+        // Handle device loss outside the native call fence so UnbindSwapChainFromPanel
+        // cannot deadlock against Stop() waiting for _inNativeCall to drain.
+        if (transformError != null)
+        {
+            if (IsDeviceLostException(transformError))
             {
-                HandleDeviceLost(ex);
+                HandleDeviceLost(transformError);
                 skipFrameDispatch = true;
                 return true;
             }
 
-            Logger.Log($"D3D11_PREVIEW_COMPOSITION_TRANSFORM_FAILED type={ex.GetType().Name} hr=0x{ex.HResult:X8} msg={ex.Message}");
+            Logger.Log($"D3D11_PREVIEW_COMPOSITION_TRANSFORM_FAILED type={transformError.GetType().Name} hr=0x{transformError.HResult:X8} msg={transformError.Message}");
         }
 
         return true;
@@ -958,7 +971,7 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
 
         // Resize and wait before selecting a frame: new arrivals can replace a stale
         // queued frame while the display or resize operation is still busy.
-        TryResizeOutputForPendingFrame();
+        TryResizeOutputForPendingFrameCore(enforceNativeFence: true);
         WaitForFrameLatencySignal();
 
         if (Volatile.Read(ref _stopRequested) != 0)
@@ -1062,7 +1075,13 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         return true;
     }
 
+    // Direct seam invoked by PreviewRendererDeviceLostTests on an uninitialized
+    // fixture (where _stopRequested=1 and _swapChainBound=0); production render
+    // loops call TryResizeOutputForPendingFrameCore(enforceNativeFence: true).
     private void TryResizeOutputForPendingFrame()
+        => TryResizeOutputForPendingFrameCore(enforceNativeFence: false);
+
+    private void TryResizeOutputForPendingFrameCore(bool enforceNativeFence)
     {
         var target = new PreviewOutputSize(
             Math.Max(1, Volatile.Read(ref _requestedOutputWidth)),
@@ -1090,15 +1109,45 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
             return;
         }
 
-        try
+        Exception? deviceLostError = null;
+        if (enforceNativeFence)
         {
-            ResizeCompositionSwapChain(target);
+            if (!TryEnterNativeRenderCall())
+            {
+                return;
+            }
+
+            try
+            {
+                ResizeCompositionSwapChain(target);
+            }
+            catch (Exception ex) when (IsDeviceLostException(ex))
+            {
+                deviceLostError = ex;
+            }
+            finally
+            {
+                ExitNativeRenderCall();
+            }
         }
-        catch (Exception ex) when (IsDeviceLostException(ex))
+        else
         {
-            // Runs outside the per-frame catch: a removal surfaced by ResizeBuffers recovers like one surfaced by
-            // Present (the new swap chain takes the requested size). Other resize failures still end the render thread.
-            HandleDeviceLost(ex);
+            try
+            {
+                ResizeCompositionSwapChain(target);
+            }
+            catch (Exception ex) when (IsDeviceLostException(ex))
+            {
+                deviceLostError = ex;
+            }
+        }
+
+        if (deviceLostError != null)
+        {
+            // Runs outside the native fence and per-frame catch: a removal surfaced by ResizeBuffers recovers like
+            // one surfaced by Present (the new swap chain takes the requested size). Other resize failures still end
+            // the render thread.
+            HandleDeviceLost(deviceLostError);
             return;
         }
 
@@ -1181,9 +1230,23 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
             return;
         }
 
+        // The waitable object is a semaphore decremented on WaitObject0 and only
+        // incremented back when Present() succeeds. If an earlier iteration waited
+        // and then skipped Present (stale generation, empty queue, render skip), we
+        // already hold a latency token; waiting again would guaranteed time out.
+        if (_frameLatencyTokenAcquired)
+        {
+            return;
+        }
+
         var waitStart = Stopwatch.GetTimestamp();
         var result = WaitForSingleObject(waitHandle, ResolveFrameLatencyWaitTimeoutMs());
         var waitTicks = Stopwatch.GetTimestamp() - waitStart;
+        if (result == WaitObject0)
+        {
+            _frameLatencyTokenAcquired = true;
+        }
+
         TrackFrameLatencyWait(result, waitTicks);
         // Happens before a frame is chosen, so the span carries no frame id.
         FrameTrace.Record(FrameTraceEventKind.PreviewFrameLatencyWait, waitStart, waitTicks, -1);
@@ -1193,31 +1256,26 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         }
     }
 
-    // Until DXGI frame statistics have measured the display, assume a fast panel.
-    private const uint DefaultFrameLatencyWaitTimeoutMs = 8;
-
     /// <summary>
-    /// One and a half measured refresh intervals, clamped to 4..20 ms: a normal vblank
-    /// signal arrives inside the window at any refresh rate (a fixed 8 ms timed out
-    /// every frame at 60 Hz), and a stalled compositor cannot hold the render thread
-    /// for more than about two frames.
+    /// One and a half refresh intervals, clamped to 4..50 ms: uses DXGI's measured
+    /// refresh rate once available (falling back to the configured startup cadence
+    /// so 60/50/30 Hz displays do not falsely time out during warm-up), while still
+    /// bounding a stalled compositor wait.
     /// </summary>
     private uint ResolveFrameLatencyWaitTimeoutMs()
     {
         var refreshTicks = Volatile.Read(ref _measuredRefreshIntervalTicks);
-        if (refreshTicks <= 0)
-        {
-            return DefaultFrameLatencyWaitTimeoutMs;
-        }
-
-        var refreshMs = refreshTicks * 1000.0 / Stopwatch.Frequency;
-        return (uint)Math.Clamp(Math.Ceiling(refreshMs * 1.5), 4.0, 20.0);
+        var refreshMs = refreshTicks > 0
+            ? refreshTicks * 1000.0 / Stopwatch.Frequency
+            : 1000.0 / Math.Max(1.0, _startupFps);
+        return (uint)Math.Clamp(Math.Ceiling(refreshMs * 1.5), 4.0, 50.0);
     }
 
     private void DisposeFrameLatencyWaitHandle()
     {
         // Configuration and cleanup run on the render thread after its wait has
         // returned. SafeHandle also pins the handle for the duration of a native wait.
+        _frameLatencyTokenAcquired = false;
         Interlocked.Exchange(ref _frameLatencyWaitHandle, null)?.Dispose();
     }
 
@@ -1391,8 +1449,14 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         if (Volatile.Read(ref _disposed) != 0) return;
         Stop();
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _sharedDevice?.Dispose();
-        _sharedDevice = null;
+        ID3D11Device? sharedDevice;
+        lock (_lifecycleLock)
+        {
+            sharedDevice = _sharedDevice;
+            _sharedDevice = null;
+        }
+
+        sharedDevice?.Dispose();
         _frameReadyEvent.Dispose();
     }
 
@@ -2284,11 +2348,9 @@ public readonly record struct PresentCadenceMetrics(
     private long EstimateVisibleTick(long presentReturnTick)
     {
         var frameIntervalTicks = GetEstimatedDisplayFrameIntervalTicks();
-        long displayClockTick;
-        lock (_dxgiFrameStatisticsLock)
-        {
-            displayClockTick = _dxgiFrameStatisticsSyncQpcTime;
-        }
+        // Called exclusively on the render thread, which is the sole writer of
+        // _dxgiFrameStatisticsSyncQpcTime — no lock needed on the hot path.
+        var displayClockTick = _dxgiFrameStatisticsSyncQpcTime;
 
         if (displayClockTick <= 0)
         {
@@ -2453,9 +2515,12 @@ public readonly record struct PresentCadenceMetrics(
         }
     }
 
+    // Direct seam invoked by PresentationPreviewD3DCadenceContractsTests via reflection.
     private double TrackPresentCadence(bool countSample)
+        => TrackPresentCadenceAtTick(countSample, Stopwatch.GetTimestamp());
+
+    private double TrackPresentCadenceAtTick(bool countSample, long nowTick)
     {
-        var nowTick = Stopwatch.GetTimestamp();
         var previousTick = Interlocked.Exchange(ref _lastPresentTick, nowTick);
         if (!countSample)
         {
@@ -2724,6 +2789,7 @@ public readonly record struct PresentCadenceMetrics(
             return;
         }
 
+        StartupTiming.MarkOnce("first_frame_rendered");
         Logger.Log(message);
         if (!_dispatcherQueue.TryEnqueue(() => FirstFrameRendered?.Invoke()))
         {
@@ -2767,7 +2833,7 @@ public readonly record struct PresentCadenceMetrics(
         var expectedIntervalMs = _startupFps > 0 ? 1000.0 / _startupFps : 8.333;
         var thresholdMs = _slowFrameDiagnosticThresholdMs > 0
             ? _slowFrameDiagnosticThresholdMs
-            : Math.Max(expectedIntervalMs * 1.02, expectedIntervalMs + 0.15);
+            : Math.Max(expectedIntervalMs * 1.25, expectedIntervalMs + 2.0);
 
         var dxgiSlip = CaptureSlowFrameDxgiSlipSnapshot();
         if ((presentIntervalMs <= 0 || presentIntervalMs < thresholdMs) &&
@@ -2831,22 +2897,16 @@ public readonly record struct PresentCadenceMetrics(
 
     private SlowFrameDxgiSlipSnapshot CaptureSlowFrameDxgiSlipSnapshot()
     {
+        // Called exclusively on the render thread right after TrackDxgiFrameStatistics,
+        // which is the sole writer of these fields — read directly without taking the
+        // stats lock on every presented frame.
         var frameStatisticsFrameCounter = Interlocked.Read(ref _dxgiFrameStatisticsFrameCounter);
-        long presentDelta;
-        long presentRefreshDelta;
-        long syncRefreshDelta;
-        long missedRefreshCount;
-        long lastCadenceMissedRefreshes;
-        long frameStatisticsLastSampleFrameCounter;
-        lock (_dxgiFrameStatisticsLock)
-        {
-            presentDelta = _dxgiFrameStatisticsLastPresentDelta;
-            presentRefreshDelta = _dxgiFrameStatisticsLastPresentRefreshDelta;
-            syncRefreshDelta = _dxgiFrameStatisticsLastSyncRefreshDelta;
-            missedRefreshCount = _dxgiFrameStatisticsMissedRefreshCount;
-            lastCadenceMissedRefreshes = _dxgiFrameStatisticsLastCadenceMissedRefreshes;
-            frameStatisticsLastSampleFrameCounter = _dxgiFrameStatisticsLastSampleFrameCounter;
-        }
+        var presentDelta = _dxgiFrameStatisticsLastPresentDelta;
+        var presentRefreshDelta = _dxgiFrameStatisticsLastPresentRefreshDelta;
+        var syncRefreshDelta = _dxgiFrameStatisticsLastSyncRefreshDelta;
+        var missedRefreshCount = _dxgiFrameStatisticsMissedRefreshCount;
+        var lastCadenceMissedRefreshes = _dxgiFrameStatisticsLastCadenceMissedRefreshes;
+        var frameStatisticsLastSampleFrameCounter = _dxgiFrameStatisticsLastSampleFrameCounter;
 
         // A slip is a refresh where a new frame was due, not every refresh beyond one per present: a 60 fps source on
         // a 120 Hz display spans two refreshes per frame by design and would otherwise fill the ring with on-time frames.

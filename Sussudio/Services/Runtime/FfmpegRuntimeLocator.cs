@@ -97,7 +97,11 @@ internal static class FfmpegRuntimeLocator
     {
         lock (EncoderProbeLock)
         {
-            _encoderProbeTask ??= Task.Run(ReadNativeEncoderSupport);
+            if (_encoderProbeTask == null || _encoderProbeTask.IsFaulted || _encoderProbeTask.IsCanceled)
+            {
+                _encoderProbeTask = Task.Run(ReadNativeEncoderSupport);
+            }
+
             return _encoderProbeTask;
         }
     }
@@ -106,7 +110,11 @@ internal static class FfmpegRuntimeLocator
     {
         lock (SplitEncodeSupportLock)
         {
-            _splitEncodeSupportTask ??= ProbeSplitEncodeSupportAsync();
+            if (_splitEncodeSupportTask == null || _splitEncodeSupportTask.IsFaulted || _splitEncodeSupportTask.IsCanceled)
+            {
+                _splitEncodeSupportTask = ProbeSplitEncodeSupportAsync();
+            }
+
             return _splitEncodeSupportTask;
         }
     }
@@ -179,18 +187,30 @@ internal static class FfmpegRuntimeLocator
     {
         var runtimeRoot = FfmpegRuntimeInit.GetInitializedRuntimeRoot();
         var runtimeVersions = FfmpegRuntimeInit.GetInitializedRuntimeVersions();
+        var cachePath = SplitEncodeProbeCache.GetDefaultCacheFilePath();
+        var cacheKey = SplitEncodeProbeCache.BuildKey(runtimeRoot, runtimeVersions);
+        if (SplitEncodeProbeCache.TryRead(cachePath, cacheKey, out var cachedSupport))
+        {
+            Logger.Log(
+                $"LIBAV_SPLIT_PROBE_CACHE_HIT root='{runtimeRoot}' two_way={cachedSupport.Supports2Way} " +
+                $"three_way={cachedSupport.Supports3Way}");
+            return cachedSupport;
+        }
+
         var executable = Path.ChangeExtension(typeof(FfmpegRuntimeLocator).Assembly.Location, ".exe");
         if (string.IsNullOrWhiteSpace(executable) || !File.Exists(executable))
         {
             throw new InvalidOperationException($"The Sussudio app executable is unavailable for native capability probing: '{executable}'.");
         }
 
-        return await ProbeSplitEncodeSupportAsync(
+        var probedSupport = await ProbeSplitEncodeSupportAsync(
             runtimeRoot,
             runtimeVersions,
             executable,
             Path.Combine(Path.GetTempPath(), "Sussudio", "NativeCapabilities"),
             new ProcessSupervisor()).ConfigureAwait(false);
+        SplitEncodeProbeCache.TryWrite(cachePath, cacheKey, probedSupport);
+        return probedSupport;
     }
 
     internal static async Task<SplitEncodeSupport> ProbeSplitEncodeSupportAsync(
@@ -237,17 +257,19 @@ internal static class FfmpegRuntimeLocator
             var psi = new ProcessStartInfo
             {
                 FileName = "where",
-                Arguments = toolFileName,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 CreateNoWindow = true
             };
+            psi.ArgumentList.Add(toolFileName);
             using var proc = Process.Start(psi);
             if (proc == null)
             {
                 return false;
             }
 
+            // Drain stdout concurrently so a large PATH listing cannot fill the pipe buffer before exit.
+            var outputTask = proc.StandardOutput.ReadToEndAsync();
             if (!proc.WaitForExit(5000))
             {
                 Logger.Log($"FFMPEG_PATH_PROBE_TIMEOUT tool='{toolFileName}' timeoutMs=5000 pid={proc.Id}");
@@ -270,7 +292,7 @@ internal static class FfmpegRuntimeLocator
                 return false;
             }
 
-            var output = proc.StandardOutput.ReadToEnd();
+            var output = outputTask.GetAwaiter().GetResult();
             if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(output))
             {
                 return false;
@@ -389,6 +411,46 @@ internal static unsafe class FfmpegRuntimeInit
             _logLinesInWindow++;
             return true;
         }
+    }
+
+    /// <summary>
+    /// Verifies that the required FFmpeg native libraries are present on disk right away
+    /// (preserving startup fail-fast when the runtime is missing), then loads the native
+    /// DLLs on a background thread so WinUI window creation does not block on 120+ MB of
+    /// native image loading. Subsequent callers to <see cref="EnsureInitialized"/> wait
+    /// only for any remaining overlap.
+    /// </summary>
+    public static void EnsureRuntimePresentAndStartBackgroundInit()
+    {
+        string runtimeRoot;
+        lock (InitSync)
+        {
+            if (_initialized)
+            {
+                return;
+            }
+
+            if (!FfmpegRuntimeLocator.TryResolveNativeRuntimeRoot(out runtimeRoot))
+            {
+                var message =
+                    $"FFmpeg native runtime not found. assembly_dir='{FfmpegRuntimeLocator.GetAssemblyBaseDirectory()}'";
+                Logger.Log($"LIBAV_RUNTIME_MISSING {message}");
+                throw new InvalidOperationException(message);
+            }
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                EnsureInitializedAtRoot(runtimeRoot);
+                StartupTiming.MarkOnce("ffmpeg_ready");
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"LIBAV_INIT_ERROR root_path='{runtimeRoot}' type={ex.GetType().Name} msg={ex.Message}");
+            }
+        });
     }
 
     /// <summary>

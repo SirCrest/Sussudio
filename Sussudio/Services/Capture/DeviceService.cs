@@ -14,6 +14,8 @@ using Sussudio.Models;
 using Sussudio.Services.Audio;
 using Sussudio.Services.Contracts;
 using Sussudio.Services.NativeXu;
+using Sussudio.Services.Runtime;
+using Sussudio.Services.Telemetry;
 
 namespace Sussudio.Services.Capture;
 
@@ -52,21 +54,62 @@ internal partial class DeviceFormatCacheJsonContext : JsonSerializerContext;
 public class DeviceService
 {
     private const int FormatProbeConcurrency = 2;
+    private const int WarmCacheBackgroundFormatProbeDelayMs = 2500;
     private const string PreferredNativeXuInterfaceFragment = "{65e8773d-8f56-11d0-a3b9-00a0c9223196}";
+    private static int _startupPrewarmStarted;
+    private static Task<(DeviceDiscoveryResult Result, string Summary)>? _prewarmedStartupDiscoveryTask;
     private readonly SemaphoreSlim _formatProbeGate = new(FormatProbeConcurrency, FormatProbeConcurrency);
     private readonly Func<Task<List<MfDeviceEnumerator.MfVideoDeviceInfo>>> _enumerateVideoDevicesAsync;
     private readonly Func<Task<List<AudioInputDevice>>> _enumerateAudioCaptureEndpointsAsync;
     private readonly Func<string, Task<List<MediaFormat>>> _probeVideoFormatsAsync;
+    private readonly bool _allowPrewarmedStartupDiscovery;
+
+    internal static void BeginStartupPrewarm()
+    {
+        if (Interlocked.Exchange(ref _startupPrewarmStarted, 1) != 0)
+        {
+            return;
+        }
+
+        _prewarmedStartupDiscoveryTask = Task.Run(async () =>
+        {
+            var service = new DeviceService(
+                MfDeviceEnumerator.EnumerateVideoDevicesAsync,
+                MfDeviceEnumerator.EnumerateAudioCaptureEndpointsAsync,
+                MfDeviceEnumerator.ProbeVideoFormatsAsync,
+                allowPrewarmedStartupDiscovery: false);
+            var result = await service.EnumerateCaptureDeviceDiscoveryAsync(waitForFormatProbes: false)
+                .ConfigureAwait(false);
+            StartupTiming.MarkOnce("prewarm_devices_done");
+            if (result.Succeeded && result.CaptureDevices.Count > 0)
+            {
+                var savedDeviceId = SettingsService.TryPeekPrewarmedSelectedDeviceId();
+                var targetDevice = (!string.IsNullOrWhiteSpace(savedDeviceId)
+                    ? result.CaptureDevices.FirstOrDefault(d =>
+                        string.Equals(d.Id, savedDeviceId, StringComparison.OrdinalIgnoreCase))
+                    : null)
+                    ?? result.CaptureDevices[0];
+                NativeXuAtCommandProvider.BeginStartupPrewarm(
+                    targetDevice,
+                    detail => StartupTiming.MarkOnce("prewarm_nativexu_done", detail));
+            }
+            return (result, service.LastDiscoverySummary);
+        });
+    }
 
     public DeviceService()
-        : this(MfDeviceEnumerator.EnumerateVideoDevicesAsync, MfDeviceEnumerator.EnumerateAudioCaptureEndpointsAsync)
+        : this(
+            MfDeviceEnumerator.EnumerateVideoDevicesAsync,
+            MfDeviceEnumerator.EnumerateAudioCaptureEndpointsAsync,
+            MfDeviceEnumerator.ProbeVideoFormatsAsync,
+            allowPrewarmedStartupDiscovery: true)
     {
     }
 
     internal DeviceService(
         Func<Task<List<MfDeviceEnumerator.MfVideoDeviceInfo>>> enumerateVideoDevicesAsync,
         Func<Task<List<AudioInputDevice>>> enumerateAudioCaptureEndpointsAsync)
-        : this(enumerateVideoDevicesAsync, enumerateAudioCaptureEndpointsAsync, MfDeviceEnumerator.ProbeVideoFormatsAsync)
+        : this(enumerateVideoDevicesAsync, enumerateAudioCaptureEndpointsAsync, MfDeviceEnumerator.ProbeVideoFormatsAsync, allowPrewarmedStartupDiscovery: false)
     {
     }
 
@@ -74,10 +117,20 @@ public class DeviceService
         Func<Task<List<MfDeviceEnumerator.MfVideoDeviceInfo>>> enumerateVideoDevicesAsync,
         Func<Task<List<AudioInputDevice>>> enumerateAudioCaptureEndpointsAsync,
         Func<string, Task<List<MediaFormat>>> probeVideoFormatsAsync)
+        : this(enumerateVideoDevicesAsync, enumerateAudioCaptureEndpointsAsync, probeVideoFormatsAsync, allowPrewarmedStartupDiscovery: false)
+    {
+    }
+
+    private DeviceService(
+        Func<Task<List<MfDeviceEnumerator.MfVideoDeviceInfo>>> enumerateVideoDevicesAsync,
+        Func<Task<List<AudioInputDevice>>> enumerateAudioCaptureEndpointsAsync,
+        Func<string, Task<List<MediaFormat>>> probeVideoFormatsAsync,
+        bool allowPrewarmedStartupDiscovery)
     {
         _enumerateVideoDevicesAsync = enumerateVideoDevicesAsync ?? throw new ArgumentNullException(nameof(enumerateVideoDevicesAsync));
         _enumerateAudioCaptureEndpointsAsync = enumerateAudioCaptureEndpointsAsync ?? throw new ArgumentNullException(nameof(enumerateAudioCaptureEndpointsAsync));
         _probeVideoFormatsAsync = probeVideoFormatsAsync ?? throw new ArgumentNullException(nameof(probeVideoFormatsAsync));
+        _allowPrewarmedStartupDiscovery = allowPrewarmedStartupDiscovery;
     }
 
     private static readonly string[] PreferredDeviceNames =
@@ -131,7 +184,26 @@ public class DeviceService
     // Native delegates can block before returning a task. Keep the entire scan,
     // including XU lookup and cache hydration, on an MTA thread-pool worker.
     public async Task<DeviceDiscoveryResult> EnumerateCaptureDeviceDiscoveryAsync(bool waitForFormatProbes = true)
-        => await Task.Run(() => EnumerateCaptureDeviceDiscoveryOnWorkerAsync(waitForFormatProbes)).ConfigureAwait(false);
+    {
+        if (_allowPrewarmedStartupDiscovery && !waitForFormatProbes)
+        {
+            var prewarmedTask = Interlocked.Exchange(ref _prewarmedStartupDiscoveryTask, null);
+            if (prewarmedTask != null)
+            {
+                var prewarmed = await prewarmedTask.ConfigureAwait(false);
+                LastDiscoverySummary = prewarmed.Summary;
+                StartupTiming.MarkOnce("devices_discovered", "prewarmed=true");
+                return prewarmed.Result;
+            }
+        }
+
+        var result = await Task.Run(() => EnumerateCaptureDeviceDiscoveryOnWorkerAsync(waitForFormatProbes)).ConfigureAwait(false);
+        if (_allowPrewarmedStartupDiscovery)
+        {
+            StartupTiming.MarkOnce("devices_discovered", "prewarmed=false");
+        }
+        return result;
+    }
 
     public Task<List<AudioInputDevice>> EnumerateAudioCaptureEndpointsAsync()
         => Task.Run(_enumerateAudioCaptureEndpointsAsync);
@@ -595,11 +667,22 @@ public class DeviceService
             return;
         }
 
-        _ = Task.Run(() => RunBackgroundFormatProbeAsync(deviceId, deviceName, requestId));
+        // When formats were already hydrated from disk cache, briefly yield the
+        // Media Foundation device-activation pipeline so startup UVC lock-in does
+        // not contend with background format re-probing.
+        var delayMs = _allowPrewarmedStartupDiscovery && device.SupportedFormats.Count > 0
+            ? WarmCacheBackgroundFormatProbeDelayMs
+            : 0;
+        _ = Task.Run(() => RunBackgroundFormatProbeAsync(deviceId, deviceName, requestId, delayMs));
     }
 
-    private async Task RunBackgroundFormatProbeAsync(string deviceId, string deviceName, long requestId)
+    private async Task RunBackgroundFormatProbeAsync(string deviceId, string deviceName, long requestId, int delayMs)
     {
+        if (delayMs > 0)
+        {
+            await Task.Delay(delayMs).ConfigureAwait(false);
+        }
+
         await _formatProbeGate.WaitAsync().ConfigureAwait(false);
         try
         {

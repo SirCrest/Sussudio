@@ -243,9 +243,27 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
 
     private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        _ = RunUiEventHandlerAsync(
-            () => HandleViewModelPropertyChangedAsync(e),
-            $"ViewModel_PropertyChanged:{e.PropertyName}");
+        var propertyName = e.PropertyName;
+        if (string.Equals(propertyName, nameof(MainViewModel.IsPreviewing), StringComparison.Ordinal) ||
+            string.Equals(propertyName, nameof(MainViewModel.IsPreviewReinitializing), StringComparison.Ordinal))
+        {
+            _ = RunUiEventHandlerAsync(
+                () => HandleViewModelPropertyChangedAsync(e),
+                $"ViewModel_PropertyChanged:{propertyName}");
+            return;
+        }
+
+        try
+        {
+            _propertyChangedRouter.RouteSync(propertyName);
+        }
+        catch (Exception ex)
+        {
+            var operationName = $"ViewModel_PropertyChanged:{propertyName}";
+            Logger.Log($"UI_EVENT_HANDLER_FAIL op='{operationName}' type={ex.GetType().Name} msg='{ex.Message}'");
+            Logger.LogException(ex);
+            ViewModel.StatusText = StatusMessages.OperationFailed(operationName, ex.Message);
+        }
     }
 
     private Task HandleViewModelPropertyChangedAsync(PropertyChangedEventArgs e)
@@ -600,8 +618,18 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
 
     private async void MainWindow_Closed(object sender, WindowEventArgs args)
     {
-        await _windowShutdownCleanupController.RunAsync();
-        WasapiWorkerQuarantine.EmergencyCloseRequested -= WasapiWorkerQuarantine_EmergencyCloseRequested;
+        try
+        {
+            await _windowShutdownCleanupController.RunAsync();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogException(ex);
+        }
+        finally
+        {
+            WasapiWorkerQuarantine.EmergencyCloseRequested -= WasapiWorkerQuarantine_EmergencyCloseRequested;
+        }
     }
 
     private void WasapiWorkerQuarantine_EmergencyCloseRequested(
@@ -692,6 +720,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         StopLiveSignalInfoTimers();
         StopFullScreenAutoHideTimer();
         StopFlashbackStatusPolling();
+        _splashLoadingPhraseController?.Stop();
+        _flashbackScrubInteractionController?.ClearForLockout();
     }
 
     private void StopStatsOverlayForShutdown()
@@ -842,9 +872,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private void ResetAudioMeterVisuals()
         => _audioMeterController.ResetVisuals();
 
-    private void SetAudioMeterTargetLevel(double targetLevel)
-        => _audioMeterController.SetAudioMeterTargetLevel(targetLevel);
-
     private void EnsureAudioMeterTimerRunning()
         => _audioMeterController.EnsureTimerRunning();
 
@@ -856,9 +883,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
 
     private void AnimateAudioMeterDisabled(bool isDisabled)
         => _audioMeterController.AnimateDisabled(isDisabled);
-
-    private static double TranslateMarker(double trackWidth, double level, double markerWidth)
-        => AudioMeterController.TranslateMarker(trackWidth, level, markerWidth);
 
     private void InitializeMicrophoneControlsController()
     {
@@ -1046,7 +1070,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             EnsureQualitySelection = () => _captureSelectionBindingController.EnsureQualitySelection(),
             EnsurePresetSelection = () => _captureSelectionBindingController.EnsurePresetSelection(),
             EnsureSplitEncodeModeSelection = () => _captureSelectionBindingController.EnsureSplitEncodeModeSelection(),
-            SaveSettings = () => ViewModel.TriggerSaveSettings()
+            SaveSettings = () => ViewModel.TriggerSaveSettings(),
+            DispatcherQueue = DispatcherQueue
         });
     }
 
@@ -1059,38 +1084,11 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private void EnsureDeviceSelection()
         => _captureSelectionBindingController.EnsureDeviceSelection();
 
-    private void HandleSelectedDevicePropertyChanged()
-        => _captureSelectionBindingController.HandleSelectedDevicePropertyChanged();
-
-    private bool HasPendingDeviceSelection()
-        => _captureSelectionBindingController.HasPendingDeviceSelection();
-
     private void UpdateDeviceApplyButtonState()
         => _captureSelectionBindingController.UpdateDeviceApplyButtonState();
 
-    private void EnsureAudioInputSelection()
-        => _captureSelectionBindingController.EnsureAudioInputSelection();
-
-    private void EnsureMicrophoneSelection()
-        => _captureSelectionBindingController.EnsureMicrophoneSelection();
-
-    private void EnsureDeviceAudioModeSelection()
-        => _captureSelectionBindingController.EnsureDeviceAudioModeSelection();
-
     private void ApplyDeviceAudioControlState()
         => _captureSelectionBindingController.ApplyDeviceAudioControlState();
-
-    private void HandleAvailableResolutionsPropertyChanged()
-        => _captureSelectionBindingController.HandleAvailableResolutionsPropertyChanged();
-
-    private void HandleAvailableFrameRatesPropertyChanged()
-        => _captureSelectionBindingController.HandleAvailableFrameRatesPropertyChanged();
-
-    private void HandleAvailablePresetsPropertyChanged()
-        => _captureSelectionBindingController.HandleAvailablePresetsPropertyChanged();
-
-    private void HandleAvailableSplitEncodeModesPropertyChanged()
-        => _captureSelectionBindingController.HandleAvailableSplitEncodeModesPropertyChanged();
 
     private void InitializeCaptureOptionCollections()
         => _captureOptionBindingController.InitializeCollections();
@@ -1106,15 +1104,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
 
     private void AttachRecordingOptionBindings()
         => _captureOptionBindingController.AttachRecordingOptionBindings();
-
-    private void HandleCustomBitratePropertyChanged()
-        => _captureOptionBindingController.HandleCustomBitratePropertyChanged();
-
-    private void HandleHdrEnabledChanged()
-        => _captureOptionBindingController.HandleHdrEnabledChanged();
-
-    private void HandleTrueHdrPreviewEnabledChanged()
-        => _captureOptionBindingController.HandleTrueHdrPreviewEnabledChanged();
 
     private Task ToggleRecordingFromButtonAsync()
         => _recordingButtonActionController.ToggleRecordingAsync();
@@ -1238,6 +1227,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         SetupResponsiveShellLayoutBindings();
         AttachOutputPathDisplay();
         ApplyStatsVisibility(ViewModel.IsStatsVisible, immediate: true);
+        UpdateStatsWindowVisibility();
     }
     private readonly NativeWindowBootstrapController _nativeWindowBootstrapController = new();
     private IntPtr _hwnd;
@@ -1347,7 +1337,16 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private async void MainWindow_Closing(
         AppWindow sender,
         AppWindowClosingEventArgs args)
-        => await _windowAppClosingController.HandleClosingAsync(args);
+    {
+        try
+        {
+            await _windowAppClosingController.HandleClosingAsync(args);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogException(ex);
+        }
+    }
 
     private Task InvokeOnUiThreadAsync(Action action, CancellationToken cancellationToken = default)
         => WindowUiDispatchController.InvokeAsync(action, cancellationToken);
@@ -1466,16 +1465,9 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             SplashContent = SplashContent,
             SplashOverlay = SplashOverlay,
             SplashScale = SplashScale,
-            ControlBarBorder = ControlBarBorder,
-            StatsRow = StatsRow,
-            PreviewBorder = PreviewBorder,
-            PreviewBorderScale = PreviewBorderScale,
-            GetEntranceButtons = () => _controlBarAnimationController.EntranceButtons,
-            IsPreviewFirstVisualConfirmed = () => IsPreviewFirstVisualConfirmed,
             StartSplashLoadingPhrases = () => _splashLoadingPhraseController.Start(),
             StopSplashLoadingPhrases = () => _splashLoadingPhraseController.Stop(),
-            AnimatePreviewShellEntrance = AnimatePreviewShellEntrance,
-            FadeInControlBarShadow = () => FadeInControlBarShadow(delayMs: 180, durationMs: 360),
+            FadeInControlBarShadow = () => FadeInControlBarShadow(delayMs: 0, durationMs: 180),
         });
     }
 
@@ -1484,6 +1476,12 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
 
     private void PlaySplashAndEntrance()
         => _launchEntranceAnimationController.PlaySplashAndEntrance();
+
+    private bool IsLaunchSplashActive
+        => _launchEntranceAnimationController?.IsSplashActive == true;
+
+    private void DismissLaunchSplash(string reason)
+        => _launchEntranceAnimationController?.DismissSplash(reason);
 
     private void InitializeLaunchStartupController()
     {
@@ -1499,6 +1497,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             IsPreviewing = () => ViewModel.IsPreviewing,
             IsPreviewFirstVisualConfirmed = () => IsPreviewFirstVisualConfirmed,
             RevealPreviewUnavailablePlaceholder = RevealPreviewUnavailablePlaceholder,
+            DismissSplash = DismissLaunchSplash,
             StartAutomationHost = _automationHostLifecycleController.Start,
             PlaySplashAndEntrance = PlaySplashAndEntrance,
             Log = message => Logger.Log(message),
@@ -1533,8 +1532,14 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private async Task InitializeViewModelForLaunchAsync()
     {
         await ViewModel.InitializeAsync();
-        RecordingRecoveryInfoBar.Message = ViewModel.RecoveredRecordingFailureMessage ?? string.Empty;
-        RecordingRecoveryInfoBar.IsOpen = !string.IsNullOrWhiteSpace(ViewModel.RecoveredRecordingFailurePath);
+        _ = RunUiEventHandlerAsync(async () =>
+        {
+            if (await ViewModel.RestoreLastRecordingFailureAsync())
+            {
+                RecordingRecoveryInfoBar.Message = ViewModel.RecoveredRecordingFailureMessage ?? string.Empty;
+                RecordingRecoveryInfoBar.IsOpen = !string.IsNullOrWhiteSpace(ViewModel.RecoveredRecordingFailurePath);
+            }
+        }, nameof(InitializeViewModelForLaunchAsync) + ".RecordingRecovery");
     }
 
     private void RecordingRecoveryOpenLocationButton_Click(object sender, RoutedEventArgs e)
@@ -1656,9 +1661,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             IsRecording = () => ViewModel.IsRecording,
         };
 
-    private StatsSnapshot RefreshStatsIfDueAndGetSnapshot()
-        => _statsOverlayCompositionController.RefreshStatsIfDueAndGetSnapshot();
-
     private PreviewFrameTimeHistoryRead CopyPresentFrameTimeSamples(
         PreviewFrameTimeCursor cursor,
         Span<PreviewFrameTimeSample> destination)
@@ -1678,7 +1680,9 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         var appWindow = AppWindow;
         var minimized = appWindow.Presenter is OverlappedPresenter presenter &&
             presenter.State == OverlappedPresenterState.Minimized;
-        _statsOverlayCompositionController.SetWindowVisible(appWindow.IsVisible && !minimized && !_isWindowClosing);
+        var visible = appWindow.IsVisible && !minimized && !_isWindowClosing;
+        _statsOverlayCompositionController?.SetWindowVisible(visible);
+        _audioMeterController?.SetWindowVisible(visible);
     }
 
     private StatsOverlayDockTargetsContext CreateStatsOverlayDockTargetsContext()
@@ -1779,9 +1783,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private void SetFrameTimeOverlayVisible(bool visible)
         => _statsOverlayCompositionController.SetFrameTimeOverlayVisible(visible);
 
-    private bool IsFrameTimeOverlayVisible()
-        => _statsOverlayCompositionController.IsFrameTimeOverlayVisible;
-
     private void InitializeLiveSignalInfoController()
     {
         _liveSignalInfoController = new LiveSignalInfoController(new LiveSignalInfoControllerContext
@@ -1826,10 +1827,11 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         => _liveSignalInfoController.StopTimers();
 
     private bool TryHandleStatusStripPropertyChanged(string? propertyName)
-        => _statusStripPresentationController.TryHandlePropertyChanged(
-            propertyName,
-            BuildStatusStripPresentationSnapshot(),
-            ApplyWindowTitle);
+        => StatusStripPresentationController.HandlesProperty(propertyName) &&
+           _statusStripPresentationController.TryHandlePropertyChanged(
+               propertyName,
+               BuildStatusStripPresentationSnapshot(),
+               ApplyWindowTitle);
 
     private StatusStripPresentationSnapshot BuildStatusStripPresentationSnapshot()
         => new(
@@ -2012,7 +2014,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             GetPreviewStartupAttemptLabel = () => _previewStartupSessionController.AttemptLabel,
             StartPreviewRendererAsync = _previewRendererHostController.StartAsync,
             IsPreviewFirstVisualConfirmed = () => _previewStartupSessionController.FirstVisualConfirmed,
-            RevealPreviewUnavailablePlaceholder = () => _previewTransitionAnimationController.RevealUnavailablePlaceholder(),
+            RevealPreviewUnavailablePlaceholder = RevealPreviewUnavailablePlaceholder,
             SchedulePreviewStartupFailureStop = reason => _previewStartupSessionController.ScheduleFailureStop(reason),
             ShowStopPreviewButtonPresentation = () => _previewButtonPresentationController.ShowStopPreview(),
             ShowStartPreviewButtonPresentation = () => _previewButtonPresentationController.ShowStartPreview(),
@@ -2204,7 +2206,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     {
         _previewFadeInController = new PreviewFadeInController(new PreviewFadeInControllerContext
         {
-            DispatcherQueue = _dispatcherQueue,
             GetRenderer = () => _previewRendererHostController.Renderer,
             AnimatePreviewInAsync = AnimatePreviewInAsync,
             StartPreviewAudioFadeIn = StartPreviewAudioFadeIn,
@@ -2240,6 +2241,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             PreviewContentGrid = PreviewContentGrid,
             PreviewContentScale = PreviewContentScale,
             NoDevicePlaceholder = NoDevicePlaceholder,
+            IsSplashActive = () => IsLaunchSplashActive,
             StopPreviewFadeInTimer = StopPreviewFadeInTimer,
             StartPreviewStartupOverlay = StartPreviewStartupOverlay,
             StopPreviewStartupOverlay = StopPreviewStartupOverlay,
@@ -2247,9 +2249,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             FadeInVideoFrameShadow = FadeInVideoFrameShadow,
         });
     }
-
-    private void AnimatePreviewShellEntrance(int delayMs, int durationMs)
-        => _previewTransitionAnimationController.AnimatePreviewShellEntrance(delayMs, durationMs);
 
     private void ResetPreviewContentTransform()
         => _previewTransitionAnimationController.ResetPreviewContentTransform();
@@ -2261,7 +2260,10 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         => _previewTransitionAnimationController.AnimatePreviewInAsync();
 
     private void RevealPreviewUnavailablePlaceholder()
-        => _previewTransitionAnimationController.RevealUnavailablePlaceholder();
+    {
+        _previewTransitionAnimationController.RevealUnavailablePlaceholder();
+        DismissLaunchSplash("preview-unavailable");
+    }
 
     // Shown only while the Flashback backend is buffering, which keeps capture open after preview
     // stops; enabled-but-idle Flashback (no device, never previewed, or a failed start) holds
@@ -2351,7 +2353,13 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         => _previewStartupSessionController.MarkRendererAttached(DateTimeOffset.UtcNow);
 
     private void ConfirmPreviewFirstVisual(string source)
-        => _previewStartupSessionController.ConfirmFirstVisual(source);
+    {
+        _previewStartupSessionController.ConfirmFirstVisual(source);
+        if (IsPreviewFirstVisualConfirmed)
+        {
+            DismissLaunchSplash("first-visual");
+        }
+    }
 
     private void ResetPreviewStartupTracking(bool keepRecoveryCount = false, bool preserveReinitAnimation = false)
         => _previewStartupSessionController.ResetStartupTracking(keepRecoveryCount, preserveReinitAnimation);
@@ -2405,6 +2413,28 @@ internal sealed class MainWindowPropertyChangedRouter
     public MainWindowPropertyChangedRouter(MainWindowPropertyChangedRouterContext context)
     {
         _context = context;
+    }
+
+    public void RouteSync(string? propertyNameValue)
+    {
+        var propertyName = propertyNameValue ?? string.Empty;
+
+        if (_context.TryHandleCaptureSelection(propertyName) ||
+            _context.TryHandleStatusStrip(propertyName))
+        {
+            return;
+        }
+
+        if (_context.TryHandleRecording(propertyName) ||
+            _context.TryHandleOutput(propertyName) ||
+            _context.TryHandleCaptureOption(propertyName) ||
+            _context.TryHandleAudio(propertyName) ||
+            _context.TryHandleShell(propertyName) ||
+            _context.TryHandleLiveSignal(propertyName) ||
+            _context.TryHandleFlashback(propertyName))
+        {
+            return;
+        }
     }
 
     public async Task RouteAsync(string? propertyNameValue)

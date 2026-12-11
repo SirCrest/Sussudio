@@ -864,7 +864,8 @@ internal sealed class FlashbackBackendResources
         var bufferManager = new FlashbackBufferManager(new FlashbackBufferOptions
         {
             BufferDuration = bufferDuration,
-            SegmentDuration = segmentDuration
+            SegmentDuration = segmentDuration,
+            DeferStartupHousekeeping = true
         });
         bufferManager.Initialize(Guid.NewGuid().ToString("N"));
         var flashbackSink = new FlashbackEncoderSink(bufferManager);

@@ -204,9 +204,11 @@ internal static class SsctlHelpWriter
     private static void WriteCatalogHelpLine(TextWriter writer, AutomationCommandKind kind, string? suffix = null)
     {
         var command = AutomationCommandCatalog.Get(kind).CliHelp;
-        writer.WriteLine(string.IsNullOrWhiteSpace(suffix)
-            ? $"  {command}"
-            : $"  {command} {suffix}");
+        var emitSuffix = !string.IsNullOrWhiteSpace(suffix) &&
+            !command.Contains(suffix, StringComparison.OrdinalIgnoreCase);
+        writer.WriteLine(emitSuffix
+            ? $"  {command} {suffix}"
+            : $"  {command}");
     }
 
     private static void WriteHeader(TextWriter writer)

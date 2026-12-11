@@ -44,7 +44,7 @@ dotnet test tests\Sussudio.Tests\Sussudio.Tests.csproj
 
 For full pre-release verification, run `tools\reliability-gates.ps1`. It builds the full x64 solution and shared-contract tools, runs the xUnit test suite (requiring nonzero executed tests), runs the offline assembly/freshness check separately, and verifies the working diff.
 
-The desktop app lives in `Sussudio/`, automation tools and operational helpers in `tools/`, repository analysis and measurement scripts in `scripts/`, and tests in `tests/`. See the [tooling guide](tools/README.md) for project boundaries, shared source consumers, and script layout. Local debug logs are written to `temp/logs/Sussudio_Debug.log`.
+The desktop app lives in `Sussudio/`, automation tools and operational helpers in `tools/`, repository analysis and measurement scripts in `scripts/`, and tests in `tests/`. See [release-process.md](docs/release-process.md) for the release guide. Local debug logs are written to `temp/logs/Sussudio_Debug.log`.
 
 ## Releases
 

@@ -76,10 +76,6 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
     private readonly SemaphoreSlim _flashbackBackendLeaseLock = new(1, 1);
     private readonly object _captureSnapshotProducerEpochLock = new();
     private readonly ISourceSignalTelemetryProvider _sourceTelemetryProvider;
-    // dead-surface: assigned but never read. Retained because NewRecordingApplicationService
-    // resolves this three-parameter constructor by reflection to build a recording application
-    // service, so the parameter list is a test-visible contract.
-    private readonly IProcessSupervisor _processSupervisor;
     private readonly RecordingArtifactManager _artifactManager = new();
     private readonly Func<CancellationToken, Task> _rebuildRecordingSettingsBackendAsync;
 
@@ -104,6 +100,8 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
     private readonly int _previewFlashbackFaultFailures = EnvironmentHelpers.GetIntFromEnv("SUSSUDIO_CAPTURE_FAULT_PREVIEW_FLASHBACK_FAILURES", 0, 0, 100);
     private int _previewFlashbackFaultCount;
     private readonly object _disposalLock = new();
+    private readonly object _sharedD3DManagerLock = new();
+    private SharedD3DDeviceManager? _sharedD3DManager;
     private Task? _disposalTask;
     private bool _isInitialized;
     // Writes are serialized by _sessionTransitionLock; unsynchronized reads from
@@ -437,6 +435,7 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
             await RefreshSourceTelemetryAsync(transitionToken).ConfigureAwait(false);
             TryCorrectFrameRateFromTelemetry();
             _isInitialized = true;
+            StartupTiming.MarkOnce("capture_initialized");
             StatusChanged?.Invoke(this, StatusMessages.DeviceReady);
         }, cancellationToken, finishesRetainedCleanup: CaptureCleanupScope.FullCapture);
 
@@ -453,7 +452,7 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
             _flashbackExportOperationLock,
             OnFlashbackBackendFatalError,
             OnFlashbackFrameEncoded);
-        _processSupervisor = processSupervisor;
+        _ = processSupervisor;
         _sourceTelemetryProvider = sourceSignalTelemetryProvider ?? CreateDefaultTelemetryProvider();
         _rebuildRecordingSettingsBackendAsync = rebuildRecordingSettingsBackendAsync ?? RebuildFlashbackPreviewBackendForSettingsChangeAsync;
     }
@@ -492,9 +491,192 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
             ReleaseSemaphoreBestEffort(_sessionTransitionLock, "dispose_cleanup");
         }
 
+        DisposeOrDeferSharedD3DManager();
         Volatile.Write(ref _isDisposed, 1);
         DisposeCoordinationLocksBestEffort();
         EnterDisposedState();
+    }
+
+    private static int _sharedD3DStartupPrewarmStarted;
+    private static Task<SharedD3DDeviceManager?>? _prewarmedSharedD3DManagerTask;
+
+    internal static void BeginSharedD3DStartupPrewarm()
+    {
+        if (Interlocked.Exchange(ref _sharedD3DStartupPrewarmStarted, 1) != 0)
+        {
+            return;
+        }
+
+        _prewarmedSharedD3DManagerTask = Task.Run<SharedD3DDeviceManager?>(() =>
+        {
+            try
+            {
+                var manager = new SharedD3DDeviceManager();
+                StartupTiming.MarkOnce("prewarm_shared_d3d_done");
+                return manager;
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"STARTUP_PREWARM_D3D_WARN type={ex.GetType().Name} msg='{ex.Message}'");
+                return null;
+            }
+        });
+    }
+
+    internal static void DisposeUnconsumedPrewarmedSharedD3D()
+    {
+        var task = Interlocked.Exchange(ref _prewarmedSharedD3DManagerTask, null);
+        if (task == null)
+        {
+            return;
+        }
+
+        if (task.IsCompleted)
+        {
+            DisposePrewarmedSharedD3DResult(task);
+            return;
+        }
+
+        _ = task.ContinueWith(
+            static completed => DisposePrewarmedSharedD3DResult(completed),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private static SharedD3DDeviceManager? TryTakePrewarmedSharedD3DManager()
+    {
+        var task = Interlocked.Exchange(ref _prewarmedSharedD3DManagerTask, null);
+        if (task == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var manager = task.GetAwaiter().GetResult();
+            if (manager != null && manager.IsDeviceRemoved)
+            {
+                manager.Dispose();
+                return null;
+            }
+
+            return manager;
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"STARTUP_PREWARM_D3D_TAKE_WARN type={ex.GetType().Name} msg='{ex.Message}'");
+            return null;
+        }
+    }
+
+    private static void DisposePrewarmedSharedD3DResult(Task<SharedD3DDeviceManager?> task)
+    {
+        if (!task.IsCompletedSuccessfully)
+        {
+            return;
+        }
+
+        try
+        {
+            task.Result?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"STARTUP_PREWARM_D3D_DISPOSE_WARN type={ex.GetType().Name} msg='{ex.Message}'");
+        }
+    }
+
+    // Reuses one hardware D3D11 device + IMFDXGIDeviceManager across preview reinits
+    // and recording sessions so mode switches do not allocate and abandon a fresh
+    // driver context (~350-550 MB + ~16 threads) on every format transition.
+    private SharedD3DDeviceManager GetOrCreateSharedD3DManager()
+    {
+        lock (_sharedD3DManagerLock)
+        {
+            if (_sharedD3DManager != null)
+            {
+                if (!_sharedD3DManager.IsDeviceRemoved)
+                {
+                    return _sharedD3DManager;
+                }
+
+                // A removed device cannot be reset while MF readers may still hold handles;
+                // drop the dead wrapper and allocate a fresh device for the next session.
+                Logger.Log("SHARED_D3D_DEVICE_REPLACE reason=device_removed");
+                _sharedD3DManager = null;
+            }
+
+            _sharedD3DManager = TryTakePrewarmedSharedD3DManager() ?? new SharedD3DDeviceManager();
+            return _sharedD3DManager;
+        }
+    }
+
+    internal void AbandonSharedD3DManager(string reason)
+    {
+        SharedD3DDeviceManager? abandoned;
+        lock (_sharedD3DManagerLock)
+        {
+            abandoned = _sharedD3DManager;
+            _sharedD3DManager = null;
+        }
+
+        if (abandoned != null)
+        {
+            // Deliberately do not dispose: a wedged native thread on this multithread-protected
+            // device could hold the device lock and stall or crash concurrent disposal.
+            Logger.Log($"SHARED_D3D_DEVICE_ABANDONED reason='{reason}'");
+        }
+    }
+
+    private void DisposeOrDeferSharedD3DManager()
+    {
+        SharedD3DDeviceManager? manager;
+        lock (_sharedD3DManagerLock)
+        {
+            manager = _sharedD3DManager;
+            _sharedD3DManager = null;
+        }
+
+        if (manager == null)
+        {
+            return;
+        }
+
+        var pendingCapture = _videoPipeline.PendingDeferredCaptureCleanupTask;
+        var pendingLibAv = _recordingBackend.PendingLibAvDrainTask;
+        if (pendingCapture is { IsCompleted: false } || pendingLibAv is { IsCompleted: false })
+        {
+            var waits = new List<Task>(2);
+            if (pendingCapture is { IsCompleted: false }) waits.Add(pendingCapture);
+            if (pendingLibAv is { IsCompleted: false }) waits.Add(pendingLibAv);
+            _ = Task.WhenAll(waits).ContinueWith(
+                static (_, state) =>
+                {
+                    try
+                    {
+                        ((SharedD3DDeviceManager)state!).Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"SHARED_D3D_DEVICE_DEFERRED_DISPOSE_WARN type={ex.GetType().Name} msg='{ex.Message}'");
+                    }
+                },
+                manager,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return;
+        }
+
+        try
+        {
+            manager.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"SHARED_D3D_DEVICE_DISPOSE_WARN type={ex.GetType().Name} msg='{ex.Message}'");
+        }
     }
 
     public void Dispose()
@@ -525,6 +707,7 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
 
     private async Task CleanupCoreAsync(CancellationToken transitionToken)
     {
+        CancelDeferredFlashbackStartup();
         MarkCleanupRequired(CaptureCleanupScope.FullCapture);
         // Recording finalization can release capture too, so the renderer must
         // acknowledge its stop before any cleanup helper receives ownership.
@@ -993,6 +1176,7 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
 
     private void RecordLastRecordingFailure(Exception ex)
     {
+        NotifyRecordingActivityStarted();
         lock (_recordingFailureTelemetryLock)
         {
             _lastRecordingEncodingFailed = true;

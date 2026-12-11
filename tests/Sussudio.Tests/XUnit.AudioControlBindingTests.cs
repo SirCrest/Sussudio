@@ -341,6 +341,44 @@ public sealed class AudioControlBindingTests : IDisposable
         Assert.Equal(0, maximum.X);
     }
 
+    [Fact]
+    public void AudioMeterController_SetWindowVisible_RearmsActivationGateWhenRestoredIdle()
+    {
+        var vm = new MainViewModel();
+        var queue = new DispatcherQueue();
+        var meter = new AudioMeterController(new AudioMeterControllerContext
+        {
+            DispatcherQueue = queue, ViewModel = vm,
+            AudioMeterTrack = new Border(), AudioMeterContent = new FrameworkElement(),
+            AudioMeterRawFill = new Border(), AudioMeterFill = new Border { Background = new LinearGradientBrush() },
+            AudioMeterRawClip = new RectangleGeometry(), AudioMeterColorClip = new RectangleGeometry(),
+            AudioPeakHoldIndicator = new Border(), AudioPeakHoldTranslate = new TranslateTransform(),
+            AudioRangeMinMarker = new Border(), AudioRangeMinTranslate = new TranslateTransform(),
+            AudioRangeMaxMarker = new Border(), AudioRangeMaxTranslate = new TranslateTransform(),
+            MicMeterTrack = new Border(), MicMeterContent = new FrameworkElement(), MicMeterClip = new RectangleGeometry()
+        });
+        meter.Initialize();
+        var timer = queue.LastCreatedTimer!;
+
+        // Minimize while idle: activation while hidden must not start the timer.
+        meter.SetWindowVisible(false);
+        meter.EnsureTimerRunning();
+        Assert.Equal(0, timer.StartCount);
+        Assert.Equal(0, vm.ResetAudioMeterTimerFlagCount);
+
+        // Restore while idle (all levels zero): timer stays stopped, but activation gates must re-arm.
+        meter.SetWindowVisible(true);
+        Assert.Equal(0, timer.StartCount);
+        Assert.Equal(1, vm.ResetAudioMeterTimerFlagCount);
+
+        // Minimize again, then restore with active audio: gates re-arm and timer starts.
+        meter.SetWindowVisible(false);
+        vm.AudioMeterTarget = 0.5;
+        meter.SetWindowVisible(true);
+        Assert.Equal(2, vm.ResetAudioMeterTimerFlagCount);
+        Assert.Equal(1, timer.StartCount);
+    }
+
     private sealed class MicrophoneFixture
     {
         internal MainViewModel Vm { get; } = new();

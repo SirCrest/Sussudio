@@ -219,7 +219,7 @@ internal sealed class AudioRampTraceRecorder : IDisposable
             while (!cts.IsCancellationRequested)
             {
                 RecordPoint("sample", sessionId: sessionId);
-                await Task.Delay(AudioRampTraceSampleIntervalMs, cts.Token);
+                await Task.Delay(AudioRampTraceSampleIntervalMs, cts.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)

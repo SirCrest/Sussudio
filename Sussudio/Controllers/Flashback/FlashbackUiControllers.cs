@@ -656,9 +656,25 @@ internal sealed class FlashbackPlaybackPresentationController
         }
     }
 
+    private long _lastBufferFillSeconds = long.MinValue;
+    private long _lastConfiguredBufferSeconds = long.MinValue;
+    private FlashbackPlaybackState? _lastPositionState;
+    private long _lastPositionBufferSeconds = long.MinValue;
+    private long _lastPositionGapSeconds = long.MinValue;
+
     public void UpdateBufferFill(TimeSpan duration)
     {
+        var wholeSeconds = (long)Math.Max(0, duration.TotalSeconds);
         var configured = _context.GetConfiguredBufferDuration?.Invoke() ?? TimeSpan.Zero;
+        var configuredSeconds = (long)Math.Max(0, configured.TotalSeconds);
+        if (wholeSeconds == _lastBufferFillSeconds && configuredSeconds == _lastConfiguredBufferSeconds)
+        {
+            return;
+        }
+
+        _lastBufferFillSeconds = wholeSeconds;
+        _lastConfiguredBufferSeconds = configuredSeconds;
+
         if (configured > TimeSpan.Zero)
         {
             _context.BufferDurationText.Text =
@@ -674,6 +690,18 @@ internal sealed class FlashbackPlaybackPresentationController
         TimeSpan bufferDuration,
         TimeSpan gapFromLive)
     {
+        var bufferSeconds = (long)Math.Max(0, bufferDuration.TotalSeconds);
+        var gapSeconds = (long)Math.Max(0, gapFromLive.TotalSeconds);
+        if (_lastPositionState == state &&
+            (state == FlashbackPlaybackState.Live ||
+             (_lastPositionBufferSeconds == bufferSeconds && _lastPositionGapSeconds == gapSeconds)))
+        {
+            return;
+        }
+
+        _lastPositionState = state;
+        _lastPositionBufferSeconds = bufferSeconds;
+        _lastPositionGapSeconds = gapSeconds;
         _context.PlayheadTimeText.Text = FormatPositionLabel(state, bufferDuration, gapFromLive);
     }
 }
