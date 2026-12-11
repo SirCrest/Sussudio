@@ -230,6 +230,7 @@ internal sealed class FullScreenController
         _context.FullScreenControlsOverlay.Children.Add(_context.ControlBarBorder);
 
         _context.FullScreenControlsOverlay.Visibility = Visibility.Visible;
+        ElementCompositionPreview.SetIsTranslationEnabled(_context.FullScreenControlsOverlay, true);
         var overlayVisual = ElementCompositionPreview.GetElementVisual(_context.FullScreenControlsOverlay);
         overlayVisual.Properties.InsertVector3("Translation", new Vector3(0, 300, 0));
         overlayVisual.Opacity = 0;
@@ -356,6 +357,7 @@ internal sealed class FullScreenController
         AcquireRendererTransitionGate();
         StopAutoHideTimer();
 
+        ElementCompositionPreview.SetIsTranslationEnabled(_context.FullScreenControlsOverlay, true);
         var overlayVisual = ElementCompositionPreview.GetElementVisual(_context.FullScreenControlsOverlay);
         overlayVisual.StopAnimation("Translation");
         overlayVisual.StopAnimation("Opacity");
@@ -615,6 +617,7 @@ internal sealed class FullScreenController
         fallback.Tick += (_, _) => FinalizeRestoredLayout();
         fallback.Start();
 
+        ElementCompositionPreview.SetIsTranslationEnabled(_context.FullScreenControlsOverlay, true);
         var overlayVisual = ElementCompositionPreview.GetElementVisual(_context.FullScreenControlsOverlay);
         overlayVisual.Properties.InsertVector3("Translation", Vector3.Zero);
         overlayVisual.Opacity = 1f;
@@ -872,6 +875,7 @@ internal sealed class FullScreenController
 
     private void ResetPreviewSurfaceVisual()
     {
+        ElementCompositionPreview.SetIsTranslationEnabled(_context.PreviewShadowHost, true);
         var visual = ElementCompositionPreview.GetElementVisual(_context.PreviewShadowHost);
         visual.StopAnimation("Scale");
         visual.StopAnimation("Translation");
@@ -1073,6 +1077,7 @@ internal sealed class FullScreenController
         _context.ResetFlashbackTimelineAnimation();
 
         _context.ControlBarBorder.Opacity = 1;
+        ElementCompositionPreview.SetIsTranslationEnabled(_context.ControlBarBorder, true);
         var controlBarVisual = ElementCompositionPreview.GetElementVisual(_context.ControlBarBorder);
         controlBarVisual.StopAnimation("Translation.Y");
         controlBarVisual.StopAnimation("Opacity");
