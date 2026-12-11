@@ -194,6 +194,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         InitializeLaunchStartupController();
         InitializeLiveSignalInfoController();
         InitializeStatusStripPresentationController();
+        InitializeNoticesDrawerController();
     }
 
     private void InitializePreviewActionControllers()
@@ -1244,6 +1245,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private StatsOverlayCompositionController _statsOverlayCompositionController = null!;
     private WindowTitleController _windowTitleController = null!;
     private StatusStripPresentationController _statusStripPresentationController = null!;
+    private NoticesDrawerController _noticesDrawerController = null!;
     private WindowUiDispatchController? _windowUiDispatchController;
     private WindowAutomationController _windowAutomationController = null!;
     private readonly WindowCloseLifecycleController _windowCloseLifecycleController = new();
@@ -1814,6 +1816,30 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         });
     }
 
+    private void InitializeNoticesDrawerController()
+    {
+        _noticesDrawerController = new NoticesDrawerController(new NoticesDrawerControllerContext
+        {
+            DispatcherQueue = _dispatcherQueue,
+            NoticesDrawerPanel = NoticesDrawerPanel,
+            NoticesToggleButton = NoticesToggleButton,
+            NoticesCountText = NoticesCountText,
+            Notices = new[]
+            {
+                RecordingUnavailableInfoBar,
+                DiskWarningInfoBar,
+                FlashbackHealthInfoBar,
+                RecordingRecoveryInfoBar,
+            },
+        });
+    }
+
+    private void NoticesToggleButton_Click(object sender, RoutedEventArgs e)
+        => _noticesDrawerController.Toggle();
+
+    private void NoticesCloseButton_Click(object sender, RoutedEventArgs e)
+        => _noticesDrawerController.Hide();
+
     private void ApplyInitialStatusStripPresentation()
         => _statusStripPresentationController.ApplyInitial(BuildStatusStripPresentationSnapshot());
 
@@ -1923,15 +1949,35 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     }
 
     private void ToggleFullScreen()
-        => _fullScreenController.Toggle();
+    {
+        _noticesDrawerController.Hide(immediate: true);
+        _fullScreenController.Toggle();
+    }
 
     public Task SetFullScreenEnabledAsync(bool enabled, CancellationToken cancellationToken = default)
         => InvokeOnUiThreadAsync(
-            () => _fullScreenController.SetEnabledAsync(enabled),
+            () =>
+            {
+                if (enabled)
+                {
+                    _noticesDrawerController.Hide(immediate: true);
+                }
+
+                return _fullScreenController.SetEnabledAsync(enabled);
+            },
             cancellationToken);
 
     private void OnContentKeyDown(object sender, KeyRoutedEventArgs e)
-        => _fullScreenController.OnKeyDown(e);
+    {
+        if (e.Key == Windows.System.VirtualKey.Escape && _noticesDrawerController.IsOpen)
+        {
+            _noticesDrawerController.Hide();
+            e.Handled = true;
+            return;
+        }
+
+        _fullScreenController.OnKeyDown(e);
+    }
 
     private void OnFullScreenPointerActivity(object sender, PointerRoutedEventArgs e)
         => _fullScreenController.OnPointerActivity(e);

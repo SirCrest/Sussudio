@@ -305,71 +305,100 @@
                 </Grid>
             </Border>
 
-            <!-- Notice stack overlaid at top of preview -->
-            <StackPanel x:Name="NoticeStack"
-                        VerticalAlignment="Top"
-                        MaxWidth="560"
-                        Margin="24,14,24,0">
-                <StackPanel.ChildrenTransitions>
-                    <TransitionCollection>
-                        <RepositionThemeTransition/>
-                    </TransitionCollection>
-                </StackPanel.ChildrenTransitions>
+            <!-- Hidden-by-default monochrome Notices drawer anchored cleanly bottom-right (never covers video uninvited) -->
+            <Border x:Name="NoticesDrawerPanel"
+                    AutomationProperties.AutomationId="NoticesDrawerPanel"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Bottom"
+                    Margin="0,0,16,12"
+                    Width="410"
+                    MaxWidth="440"
+                    Background="#F2141518"
+                    BorderBrush="{StaticResource GxHairlineStrongBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="12,10,12,6"
+                    Canvas.ZIndex="8">
+                <StackPanel Spacing="8">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Notices"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"
+                                   Foreground="{StaticResource GxText2Brush}"
+                                   VerticalAlignment="Center"/>
+                        <Button x:Name="NoticesCloseButton"
+                                Grid.Column="1"
+                                AutomationProperties.Name="Close notices"
+                                Click="NoticesCloseButton_Click"
+                                Style="{StaticResource GxIconButtonStyle}"
+                                Width="24" Height="24"
+                                ToolTipService.ToolTip="Hide notices">
+                            <FontIcon Glyph="&#xE711;" FontSize="10" Foreground="{StaticResource GxText3Brush}"/>
+                        </Button>
+                    </Grid>
 
-                <InfoBar x:Name="RecordingUnavailableInfoBar"
-                         AutomationProperties.AutomationId="RecordingUnavailableInfoBar"
-                         Style="{StaticResource NoticeBannerStyle}"
-                         Title="Recording unavailable"
-                         Severity="Error"
-                         IsOpen="False"
-                         IsClosable="False">
-                    <InfoBar.ActionButton>
-                        <Button x:Name="RecordingUnavailableOpenFfmpegFolderButton"
-                                AutomationProperties.AutomationId="RecordingUnavailableOpenFfmpegFolderButton"
-                                Content="FFmpeg folder"
-                                Click="RecordingUnavailableOpenFfmpegFolderButton_Click"/>
-                    </InfoBar.ActionButton>
-                </InfoBar>
+                    <StackPanel x:Name="NoticeStack">
+                        <InfoBar x:Name="RecordingUnavailableInfoBar"
+                                 AutomationProperties.AutomationId="RecordingUnavailableInfoBar"
+                                 Style="{StaticResource NoticeBannerStyle}"
+                                 Title="Recording unavailable"
+                                 Severity="Error"
+                                 IsOpen="False"
+                                 IsClosable="False">
+                            <InfoBar.ActionButton>
+                                <Button x:Name="RecordingUnavailableOpenFfmpegFolderButton"
+                                        AutomationProperties.AutomationId="RecordingUnavailableOpenFfmpegFolderButton"
+                                        Content="FFmpeg folder"
+                                        Click="RecordingUnavailableOpenFfmpegFolderButton_Click"/>
+                            </InfoBar.ActionButton>
+                        </InfoBar>
 
-                <InfoBar x:Name="DiskWarningInfoBar"
-                         AutomationProperties.AutomationId="DiskWarningInfoBar"
-                         Style="{StaticResource NoticeBannerStyle}"
-                         Title="Flashback storage"
-                         Message="Extra buffer held on disk until recording or export finishes."
-                         Severity="Warning"
-                         IsOpen="False"
-                         IsClosable="False"/>
+                        <InfoBar x:Name="DiskWarningInfoBar"
+                                 AutomationProperties.AutomationId="DiskWarningInfoBar"
+                                 Style="{StaticResource NoticeBannerStyle}"
+                                 Title="Flashback storage"
+                                 Message="Extra buffer held on disk until recording or export finishes."
+                                 Severity="Warning"
+                                 IsOpen="False"
+                                 IsClosable="False"/>
 
-                <InfoBar x:Name="FlashbackHealthInfoBar"
-                         AutomationProperties.AutomationId="FlashbackHealthInfoBar"
-                         Style="{StaticResource NoticeBannerStyle}"
-                         Title="Flashback"
-                         Severity="Warning"
-                         IsOpen="False"
-                         IsClosable="False">
-                    <InfoBar.ActionButton>
-                        <Button x:Name="FlashbackHealthRestartButton"
-                                AutomationProperties.AutomationId="FlashbackHealthRestartButton"
-                                Content="Restart"
-                                Click="FlashbackHealthRestartButton_Click"/>
-                    </InfoBar.ActionButton>
-                </InfoBar>
+                        <InfoBar x:Name="FlashbackHealthInfoBar"
+                                 AutomationProperties.AutomationId="FlashbackHealthInfoBar"
+                                 Style="{StaticResource NoticeBannerStyle}"
+                                 Title="Flashback"
+                                 Severity="Warning"
+                                 IsOpen="False"
+                                 IsClosable="False">
+                            <InfoBar.ActionButton>
+                                <Button x:Name="FlashbackHealthRestartButton"
+                                        AutomationProperties.AutomationId="FlashbackHealthRestartButton"
+                                        Content="Restart"
+                                        Click="FlashbackHealthRestartButton_Click"/>
+                            </InfoBar.ActionButton>
+                        </InfoBar>
 
-                <InfoBar x:Name="RecordingRecoveryInfoBar"
-                         AutomationProperties.AutomationId="RecordingRecoveryInfoBar"
-                         Style="{StaticResource NoticeBannerStyle}"
-                         Title="Incomplete recording"
-                         Severity="Error"
-                         IsOpen="False"
-                         IsClosable="True">
-                    <InfoBar.ActionButton>
-                        <Button x:Name="RecordingRecoveryOpenLocationButton"
-                                AutomationProperties.AutomationId="RecordingRecoveryOpenLocationButton"
-                                Content="Open folder"
-                                Click="RecordingRecoveryOpenLocationButton_Click"/>
-                    </InfoBar.ActionButton>
-                </InfoBar>
-            </StackPanel>
+                        <InfoBar x:Name="RecordingRecoveryInfoBar"
+                                 AutomationProperties.AutomationId="RecordingRecoveryInfoBar"
+                                 Style="{StaticResource NoticeBannerStyle}"
+                                 Title="Incomplete recording"
+                                 Severity="Error"
+                                 IsOpen="False"
+                                 IsClosable="True">
+                            <InfoBar.ActionButton>
+                                <Button x:Name="RecordingRecoveryOpenLocationButton"
+                                        AutomationProperties.AutomationId="RecordingRecoveryOpenLocationButton"
+                                        Content="Open folder"
+                                        Click="RecordingRecoveryOpenLocationButton_Click"/>
+                            </InfoBar.ActionButton>
+                        </InfoBar>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
         </Grid>
 
         <!-- Stats Dock Panel: docked flush right above the Control Bar (RowSpan="3" never overlaps Row 4) -->
@@ -1620,10 +1649,11 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
 
-                            <Border x:Name="SignalStatusDot"
-                                    Width="6" Height="6" CornerRadius="3"
-                                    Background="{StaticResource GxTextDisabledBrush}"
-                                    VerticalAlignment="Center"/>
+                            <FontIcon x:Name="SignalStatusDot"
+                                      Glyph="&#xE7F4;"
+                                      FontSize="13"
+                                      Foreground="{StaticResource GxText3Brush}"
+                                      VerticalAlignment="Center"/>
 
                             <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center" MaxWidth="185">
                                 <TextBlock x:Name="ActiveDeviceNameText"
@@ -2025,6 +2055,29 @@
                         </Button.KeyboardAccelerators>
                         <FontIcon x:Name="FullScreenButtonIcon" Glyph="&#xE740;" FontSize="16"/>
                     </Button>
+
+                    <!-- Quiet monochrome notices indicator (only visible when an active notice exists) -->
+                    <ToggleButton x:Name="NoticesToggleButton"
+                                  AutomationProperties.AutomationId="NoticesToggleButton"
+                                  AutomationProperties.Name="Notices"
+                                  Click="NoticesToggleButton_Click"
+                                  Style="{StaticResource GxIconToggleStyle}"
+                                  Visibility="Collapsed"
+                                  Width="Auto"
+                                  MinWidth="34"
+                                  Padding="8,0"
+                                  ToolTipService.ToolTip="Notices">
+                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                            <FontIcon Glyph="&#xE7BA;" FontSize="13" Foreground="{StaticResource GxText2Brush}"/>
+                            <TextBlock x:Name="NoticesCountText"
+                                       Text="0"
+                                       FontFamily="Consolas"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       Foreground="{StaticResource GxText2Brush}"
+                                       VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </ToggleButton>
 
                     <!-- Quiet inline recording size & bitrate (zero boxes, only shown while recording) -->
                     <StackPanel x:Name="RecordingStatsPanel"

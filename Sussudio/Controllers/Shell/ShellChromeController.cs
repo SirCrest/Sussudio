@@ -6,6 +6,7 @@ using System.Numerics;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
@@ -1054,12 +1055,16 @@ internal sealed class LiveSignalInfoController
         _hideDebounceTimer = null;
     }
 
-    private static readonly SolidColorBrush SignalLockedDotBrush = new(Color.FromArgb(0xFF, 0x3D, 0xD6, 0x8C));
-    private static readonly SolidColorBrush SignalIdleDotBrush = new(Color.FromArgb(0xFF, 0x46, 0x48, 0x4D));
+    private static readonly SolidColorBrush SignalLockedDotBrush = new(Color.FromArgb(0xFF, 0xD8, 0xDA, 0xE0));
+    private static readonly SolidColorBrush SignalIdleDotBrush = new(Color.FromArgb(0xFF, 0x52, 0x55, 0x5E));
 
     private void AnimateIn()
     {
-        if (_context.SignalDot is Border dot)
+        if (_context.SignalDot is IconElement icon)
+        {
+            icon.Foreground = SignalLockedDotBrush;
+        }
+        else if (_context.SignalDot is Border dot)
         {
             dot.Background = SignalLockedDotBrush;
         }
@@ -1086,7 +1091,11 @@ internal sealed class LiveSignalInfoController
 
     private void AnimateOut()
     {
-        if (_context.SignalDot is Border dot)
+        if (_context.SignalDot is IconElement icon)
+        {
+            icon.Foreground = SignalIdleDotBrush;
+        }
+        else if (_context.SignalDot is Border dot)
         {
             dot.Background = SignalIdleDotBrush;
         }
@@ -1114,5 +1123,149 @@ internal sealed class LiveSignalInfoController
         });
         visual.StartAnimation("Opacity", opacityAnim);
         batch.End();
+    }
+}
+
+internal sealed class NoticesDrawerControllerContext
+{
+    public required DispatcherQueue DispatcherQueue { get; init; }
+    public required Border NoticesDrawerPanel { get; init; }
+    public required ToggleButton NoticesToggleButton { get; init; }
+    public required TextBlock NoticesCountText { get; init; }
+    public required IReadOnlyList<InfoBar> Notices { get; init; }
+}
+
+internal sealed class NoticesDrawerController
+{
+    private readonly NoticesDrawerControllerContext _context;
+    private bool _isOpen;
+    private int _activeCount;
+
+    public NoticesDrawerController(NoticesDrawerControllerContext context)
+    {
+        _context = context;
+        ElementCompositionPreview.SetIsTranslationEnabled(_context.NoticesDrawerPanel, true);
+        foreach (var infoBar in _context.Notices)
+        {
+            infoBar.RegisterPropertyChangedCallback(InfoBar.IsOpenProperty, (_, _) => RefreshCount());
+        }
+
+        RefreshCount();
+    }
+
+    public bool IsOpen => _isOpen;
+
+    public void Toggle()
+    {
+        if (_isOpen)
+        {
+            Hide(immediate: false);
+        }
+        else
+        {
+            Show();
+        }
+    }
+
+    public void Show()
+    {
+        if (_activeCount == 0)
+        {
+            Hide(immediate: true);
+            return;
+        }
+
+        _isOpen = true;
+        _context.NoticesToggleButton.IsChecked = true;
+        _context.NoticesDrawerPanel.IsHitTestVisible = true;
+        _context.NoticesDrawerPanel.Visibility = Visibility.Visible;
+
+        var visual = ElementCompositionPreview.GetElementVisual(_context.NoticesDrawerPanel);
+        var compositor = visual.Compositor;
+        using var easeOut = compositor.CreateCubicBezierEasingFunction(
+            PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2);
+
+        using var fade = compositor.CreateScalarKeyFrameAnimation();
+        fade.InsertKeyFrame(0f, 0f);
+        fade.InsertKeyFrame(1f, 1f, easeOut);
+        fade.Duration = TimeSpan.FromMilliseconds(150);
+
+        using var slide = compositor.CreateScalarKeyFrameAnimation();
+        slide.InsertKeyFrame(0f, 6f);
+        slide.InsertKeyFrame(1f, 0f, easeOut);
+        slide.Duration = TimeSpan.FromMilliseconds(180);
+
+        visual.StartAnimation("Opacity", fade);
+        visual.StartAnimation("Translation.Y", slide);
+    }
+
+    public void Hide(bool immediate = false)
+    {
+        _isOpen = false;
+        _context.NoticesToggleButton.IsChecked = false;
+        _context.NoticesDrawerPanel.IsHitTestVisible = false;
+
+        var visual = ElementCompositionPreview.GetElementVisual(_context.NoticesDrawerPanel);
+        if (immediate || _context.NoticesDrawerPanel.Visibility != Visibility.Visible)
+        {
+            visual.StopAnimation("Opacity");
+            visual.StopAnimation("Translation.Y");
+            visual.Opacity = 1f;
+            visual.Properties.InsertVector3("Translation", Vector3.Zero);
+            _context.NoticesDrawerPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var compositor = visual.Compositor;
+        using var easeIn = compositor.CreateCubicBezierEasingFunction(
+            new Vector2(0.4f, 0f), new Vector2(1f, 1f));
+
+        using var fade = compositor.CreateScalarKeyFrameAnimation();
+        fade.InsertKeyFrame(1f, 0f, easeIn);
+        fade.Duration = TimeSpan.FromMilliseconds(110);
+
+        using var slide = compositor.CreateScalarKeyFrameAnimation();
+        slide.InsertKeyFrame(1f, 5f, easeIn);
+        slide.Duration = TimeSpan.FromMilliseconds(110);
+
+        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+        batch.Completed += (_, _) => _context.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_isOpen)
+            {
+                _context.NoticesDrawerPanel.Visibility = Visibility.Collapsed;
+                visual.Opacity = 1f;
+                visual.Properties.InsertVector3("Translation", Vector3.Zero);
+            }
+        });
+        visual.StartAnimation("Opacity", fade);
+        visual.StartAnimation("Translation.Y", slide);
+        batch.End();
+    }
+
+    private void RefreshCount()
+    {
+        var count = 0;
+        foreach (var infoBar in _context.Notices)
+        {
+            if (infoBar.IsOpen)
+            {
+                count++;
+            }
+        }
+
+        _activeCount = count;
+        if (count == 0)
+        {
+            _context.NoticesToggleButton.Visibility = Visibility.Collapsed;
+            Hide(immediate: true);
+            return;
+        }
+
+        _context.NoticesCountText.Text = count.ToString(CultureInfo.InvariantCulture);
+        _context.NoticesToggleButton.Visibility = Visibility.Visible;
+        ToolTipService.SetToolTip(
+            _context.NoticesToggleButton,
+            count == 1 ? "1 notice" : $"{count} notices");
     }
 }

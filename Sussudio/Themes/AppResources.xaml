@@ -502,14 +502,14 @@
     <SolidColorBrush x:Key="SeverityInfoBrush" Color="{StaticResource SeverityInfoColor}"/>
     <SolidColorBrush x:Key="SeveritySuccessBrush" Color="{StaticResource SeveritySuccessColor}"/>
 
-    <!-- Notice banners: understated Graphite Instrument floating pill-bar with semantic status dot -->
-    <SolidColorBrush x:Key="NoticeBannerBackgroundBrush" Color="#F0131417"/>
+    <!-- Notice rows: understated monochrome Graphite Instrument items inside the collapsible Notices drawer -->
+    <SolidColorBrush x:Key="NoticeBannerBackgroundBrush" Color="#0AFFFFFF"/>
 
     <Style x:Key="NoticeBannerStyle" TargetType="InfoBar">
         <Setter Property="IsTabStop" Value="False"/>
         <Setter Property="RequestedTheme" Value="Dark"/>
         <Setter Property="Background" Value="{StaticResource NoticeBannerBackgroundBrush}"/>
-        <Setter Property="BorderBrush" Value="{StaticResource GxHairlineStrongBrush}"/>
+        <Setter Property="BorderBrush" Value="{StaticResource GxHairlineBrush}"/>
         <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="CornerRadius" Value="6"/>
         <Setter Property="AutomationProperties.LandmarkType" Value="Custom"/>
@@ -524,25 +524,25 @@
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
                             CornerRadius="{TemplateBinding CornerRadius}">
-                        <Border.RenderTransform>
-                            <TranslateTransform x:Name="ContentRootTranslate"/>
-                        </Border.RenderTransform>
                         <VisualStateManager.VisualStateGroups>
                             <VisualStateGroup x:Name="SeverityLevels">
                                 <VisualState x:Name="Informational"/>
                                 <VisualState x:Name="Error">
                                     <VisualState.Setters>
-                                        <Setter Target="SeverityDot.Background" Value="{StaticResource SeverityCriticalBrush}"/>
+                                        <Setter Target="SeverityGlyph.Glyph" Value="&#xEA39;"/>
+                                        <Setter Target="SeverityGlyph.Foreground" Value="{StaticResource GxText2Brush}"/>
                                     </VisualState.Setters>
                                 </VisualState>
                                 <VisualState x:Name="Warning">
                                     <VisualState.Setters>
-                                        <Setter Target="SeverityDot.Background" Value="{StaticResource SeverityWarningBrush}"/>
+                                        <Setter Target="SeverityGlyph.Glyph" Value="&#xE7BA;"/>
+                                        <Setter Target="SeverityGlyph.Foreground" Value="{StaticResource GxText2Brush}"/>
                                     </VisualState.Setters>
                                 </VisualState>
                                 <VisualState x:Name="Success">
                                     <VisualState.Setters>
-                                        <Setter Target="SeverityDot.Background" Value="{StaticResource SeveritySuccessBrush}"/>
+                                        <Setter Target="SeverityGlyph.Glyph" Value="&#xE73E;"/>
+                                        <Setter Target="SeverityGlyph.Foreground" Value="{StaticResource GxText2Brush}"/>
                                     </VisualState.Setters>
                                 </VisualState>
                             </VisualStateGroup>
@@ -551,12 +551,12 @@
                                 <VisualState x:Name="UserIconVisible">
                                     <VisualState.Setters>
                                         <Setter Target="UserIconBox.Visibility" Value="Visible"/>
-                                        <Setter Target="SeverityDot.Visibility" Value="Collapsed"/>
+                                        <Setter Target="SeverityGlyph.Visibility" Value="Collapsed"/>
                                     </VisualState.Setters>
                                 </VisualState>
                                 <VisualState x:Name="NoIconVisible">
                                     <VisualState.Setters>
-                                        <Setter Target="SeverityDot.Visibility" Value="Collapsed"/>
+                                        <Setter Target="SeverityGlyph.Visibility" Value="Collapsed"/>
                                     </VisualState.Setters>
                                 </VisualState>
                             </VisualStateGroup>
@@ -569,22 +569,7 @@
                                 </VisualState>
                             </VisualStateGroup>
                             <VisualStateGroup x:Name="InfoBarVisibility">
-                                <VisualState x:Name="InfoBarVisible">
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="ContentRoot"
-                                                         Storyboard.TargetProperty="Opacity"
-                                                         From="0" To="1"
-                                                         Duration="0:0:0.15"/>
-                                        <DoubleAnimation Storyboard.TargetName="ContentRootTranslate"
-                                                         Storyboard.TargetProperty="Y"
-                                                         From="-8" To="0"
-                                                         Duration="0:0:0.20">
-                                            <DoubleAnimation.EasingFunction>
-                                                <ExponentialEase EasingMode="EaseOut" Exponent="5"/>
-                                            </DoubleAnimation.EasingFunction>
-                                        </DoubleAnimation>
-                                    </Storyboard>
-                                </VisualState>
+                                <VisualState x:Name="InfoBarVisible"/>
                                 <VisualState x:Name="InfoBarCollapsed">
                                     <VisualState.Setters>
                                         <Setter Target="ContentRoot.Visibility" Value="Collapsed"/>
@@ -593,7 +578,7 @@
                             </VisualStateGroup>
                         </VisualStateManager.VisualStateGroups>
 
-                        <Grid MinHeight="38" Padding="12,7,8,7" ColumnSpacing="10">
+                        <Grid MinHeight="38" Padding="11,8,8,8" ColumnSpacing="10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
@@ -601,26 +586,27 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
 
-                            <!-- Quiet 7px semantic status dot matching the Graphite Instrument language -->
-                            <Border x:Name="SeverityDot"
-                                    Grid.Column="0"
-                                    Width="7"
-                                    Height="7"
-                                    CornerRadius="3.5"
-                                    VerticalAlignment="Center"
-                                    Background="{StaticResource SeverityInfoBrush}"
-                                    AutomationProperties.AccessibilityView="Raw"/>
+                            <!-- Monochrome icon (no colored status dots) -->
+                            <FontIcon x:Name="SeverityGlyph"
+                                      Grid.Column="0"
+                                      Glyph="&#xE946;"
+                                      FontSize="13"
+                                      Foreground="{StaticResource GxText3Brush}"
+                                      VerticalAlignment="Top"
+                                      Margin="0,2,0,0"
+                                      AutomationProperties.AccessibilityView="Raw"/>
                             <Viewbox x:Name="UserIconBox"
                                      Grid.Column="0"
                                      Visibility="Collapsed"
-                                     VerticalAlignment="Center"
+                                     VerticalAlignment="Top"
+                                     Margin="0,2,0,0"
                                      MaxWidth="14"
                                      MaxHeight="14"
                                      Child="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=TemplateSettings.IconElement}"/>
 
                             <StackPanel Grid.Column="1"
                                         VerticalAlignment="Center"
-                                        Spacing="1">
+                                        Spacing="2">
                                 <TextBlock x:Name="Title"
                                            Text="{TemplateBinding Title}"
                                            FontSize="12"
@@ -658,7 +644,7 @@
                                     Style="{StaticResource GxIconButtonStyle}"
                                     Width="24"
                                     Height="24"
-                                    VerticalAlignment="Center"
+                                    VerticalAlignment="Top"
                                     Command="{TemplateBinding CloseButtonCommand}"
                                     CommandParameter="{TemplateBinding CloseButtonCommandParameter}">
                                 <FontIcon Glyph="&#xE711;" FontSize="10" Foreground="{StaticResource GxText3Brush}"/>
