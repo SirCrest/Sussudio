@@ -238,6 +238,50 @@ public sealed class StartupLatencyContractsTests
         Assert.Equal(1L, (long)validCountProp.GetValue(capture)!);
     }
 
+    [Fact]
+    public async Task CaptureService_TryApplyRestoredRecordingFailure_GuardsAgainstNewerRecordingActivity()
+    {
+        var captureServiceType = RequireType("Sussudio.Services.Capture.CaptureService");
+        var recoveryStateType = RequireType("Sussudio.Services.Recording.RecordingFailureRecoveryState");
+        var captureGen = captureServiceType.GetMethod("CaptureRecordingActivityGeneration", InstanceFlags)!;
+        var notifyStarted = captureServiceType.GetMethod("NotifyRecordingActivityStarted", InstanceFlags)!;
+        var tryApply = captureServiceType.GetMethod("TryApplyRestoredRecordingFailure", InstanceFlags)!;
+
+        var recoveryState = Activator.CreateInstance(
+            recoveryStateType,
+            new object?[]
+            {
+                @"C:\Captures\old.mp4.recording-finalization-unresolved.txt",
+                @"C:\Captures\old.mp4",
+                "Previous session interrupted",
+                DateTimeOffset.UtcNow.AddMinutes(-5),
+                (IReadOnlyList<string>)new[] { @"C:\Captures\old.mp4.tmp" }
+            })!;
+
+        // Case 1: Baseline matches and no recording activity has occurred -> applies recovered failure.
+        await using (var freshService = (IAsyncDisposable)Activator.CreateInstance(captureServiceType)!)
+        {
+            var baselineGen = (long)captureGen.Invoke(freshService, null)!;
+            Assert.True((bool)tryApply.Invoke(freshService, new object[] { recoveryState, baselineGen })!);
+            Assert.Equal(@"C:\Captures\old.mp4", captureServiceType.GetField("_lastOutputPath", InstanceFlags)!.GetValue(freshService));
+            Assert.Equal("Failed", captureServiceType.GetField("_lastFinalizeOutcome", InstanceFlags)!.GetValue(freshService)?.ToString());
+            Assert.True((bool)captureServiceType.GetField("_lastRecordingEncodingFailed", InstanceFlags)!.GetValue(freshService)!);
+        }
+
+        // Case 2: Recording activity starts while background recovery scan is in flight -> stale recovery is skipped.
+        await using (var activeService = (IAsyncDisposable)Activator.CreateInstance(captureServiceType)!)
+        {
+            var baselineGen = (long)captureGen.Invoke(activeService, null)!;
+            notifyStarted.Invoke(activeService, null);
+            captureServiceType.GetField("_lastOutputPath", InstanceFlags)!.SetValue(activeService, @"C:\Captures\newer.mp4");
+
+            Assert.False((bool)tryApply.Invoke(activeService, new object[] { recoveryState, baselineGen })!);
+            Assert.Equal(@"C:\Captures\newer.mp4", captureServiceType.GetField("_lastOutputPath", InstanceFlags)!.GetValue(activeService));
+            Assert.Equal("None", captureServiceType.GetField("_lastFinalizeOutcome", InstanceFlags)!.GetValue(activeService)?.ToString());
+            Assert.False((bool)captureServiceType.GetField("_lastRecordingEncodingFailed", InstanceFlags)!.GetValue(activeService)!);
+        }
+    }
+
     private static Type RequireType(string name)
         => SussudioAssembly.Load().GetType(name, throwOnError: true)!;
 

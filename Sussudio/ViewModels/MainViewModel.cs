@@ -274,8 +274,14 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
     internal async Task<bool> RestoreLastRecordingFailureAsync()
     {
         var outputPath = OutputPath;
-        var recoveredRecording = await Task.Run(() => _captureService.RestoreLastRecordingFailure(outputPath));
-        if (recoveredRecording == null || Volatile.Read(ref _disposeState) != 0)
+        var baselineGeneration = _captureService.CaptureRecordingActivityGeneration();
+        var recoveredRecording = await Task.Run(() =>
+            RecordingFinalizationRecoveryArtifacts.TryLoadLatest(outputPath));
+        if (recoveredRecording == null ||
+            Volatile.Read(ref _disposeState) != 0 ||
+            IsRecording ||
+            IsRecordingTransitioning ||
+            !_captureService.TryApplyRestoredRecordingFailure(recoveredRecording, baselineGeneration))
         {
             return false;
         }

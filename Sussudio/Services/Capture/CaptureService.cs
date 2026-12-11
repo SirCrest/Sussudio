@@ -1176,6 +1176,7 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
 
     private void RecordLastRecordingFailure(Exception ex)
     {
+        NotifyRecordingActivityStarted();
         lock (_recordingFailureTelemetryLock)
         {
             _lastRecordingEncodingFailed = true;

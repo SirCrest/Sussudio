@@ -219,7 +219,10 @@ public sealed class CaptureSessionCoordinator : IDisposable, IAsyncDisposable
         => EnqueueAsync(CaptureCommandKind.StopVideoPreview, ct => _captureService.StopVideoPreviewWithTeardownAsync(ct), cancellationToken);
 
     public Task StartRecordingAsync(CaptureSettings settings, CancellationToken cancellationToken = default)
-        => EnqueueAsync(CaptureCommandKind.StartRecording, ct => _captureService.StartRecordingAsync(settings, ct), cancellationToken);
+    {
+        _captureService.NotifyRecordingActivityStarted();
+        return EnqueueAsync(CaptureCommandKind.StartRecording, ct => _captureService.StartRecordingAsync(settings, ct), cancellationToken);
+    }
 
     public Task StopRecordingAsync(CancellationToken cancellationToken = default)
         => EnqueueAsync(CaptureCommandKind.StopRecording, ct => _captureService.StopRecordingAsync(ct), cancellationToken);
