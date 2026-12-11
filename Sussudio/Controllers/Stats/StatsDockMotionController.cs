@@ -14,8 +14,11 @@ namespace Sussudio.Controllers;
 // so showing stats does not resize the preview on every animation frame.
 internal sealed class StatsDockMotionController : IDisposable
 {
+    private const float SlideDistanceX = 28f;
     private readonly Border _layoutHost;
     private readonly FrameworkElement _motionSurface;
+    private readonly FrameworkElement? _layoutSpacer;
+    private readonly PreviewLayoutMotionController? _previewLayoutMotion;
     private readonly Func<bool> _animationsEnabled;
     private readonly UISettings? _uiSettings;
     private readonly StatsDockMotionState _state = new();
@@ -24,16 +27,21 @@ internal sealed class StatsDockMotionController : IDisposable
     private InsetClip? _clip;
     private CompositionScopedBatch? _batch;
     private TypedEventHandler<object, CompositionBatchCompletedEventArgs>? _completedHandler;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _failsafeTimer;
     private bool _settingsEventAttached;
     private bool _disposed;
 
     public StatsDockMotionController(
         Border layoutHost,
         FrameworkElement motionSurface,
-        Func<bool>? animationsEnabled = null)
+        Func<bool>? animationsEnabled = null,
+        FrameworkElement? layoutSpacer = null,
+        PreviewLayoutMotionController? previewLayoutMotion = null)
     {
         _layoutHost = layoutHost ?? throw new ArgumentNullException(nameof(layoutHost));
         _motionSurface = motionSurface ?? throw new ArgumentNullException(nameof(motionSurface));
+        _layoutSpacer = layoutSpacer;
+        _previewLayoutMotion = previewLayoutMotion;
         if (animationsEnabled == null)
         {
             _uiSettings = new UISettings();
@@ -75,23 +83,41 @@ internal sealed class StatsDockMotionController : IDisposable
         EnsureVisuals();
         if (!animate)
         {
+            ApplySpacerWidthImmediate(visible);
             ApplyFinalState(visible);
             _state.TryComplete(revision);
             return;
         }
 
+        var duration = TimeSpan.FromMilliseconds(visible ? 240 : 170);
+
         _layoutHost.Visibility = Visibility.Visible;
         _layoutHost.IsHitTestVisible = visible;
         if (visible && !wasVisible)
         {
-            _surfaceVisual!.Properties.InsertVector3("Translation", new Vector3(24, 0, 0));
+            _surfaceVisual!.Properties.InsertVector3("Translation", new Vector3(SlideDistanceX, 0, 0));
             _surfaceVisual.Opacity = 0;
+        }
+
+        if (_layoutSpacer != null)
+        {
+            if (_previewLayoutMotion != null)
+            {
+                _previewLayoutMotion.AnimateAroundLayoutChange(() => ApplySpacerWidthImmediate(visible), TimeSpan.FromMilliseconds(visible ? 320 : 220));
+            }
+            else
+            {
+                ApplySpacerWidthImmediate(visible);
+            }
         }
 
         var visual = _surfaceVisual!;
         var compositor = visual.Compositor;
-        using var easing = compositor.CreateCubicBezierEasingFunction(
-            new Vector2(0.2f, 0), new Vector2(0, 1));
+        using var easing = visible
+            ? compositor.CreateCubicBezierEasingFunction(
+                PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2)
+            : compositor.CreateCubicBezierEasingFunction(
+                new Vector2(0.4f, 0f), new Vector2(1f, 1f));
         using var translation = compositor.CreateVector3KeyFrameAnimation();
         using var opacity = compositor.CreateScalarKeyFrameAnimation();
         // Reversing a toggle continues from the compositor's current values.
@@ -99,26 +125,63 @@ internal sealed class StatsDockMotionController : IDisposable
         opacity.StopBehavior = AnimationStopBehavior.LeaveCurrentValue;
         translation.InsertExpressionKeyFrame(0, "this.StartingValue");
         opacity.InsertExpressionKeyFrame(0, "this.StartingValue");
-        translation.InsertKeyFrame(1, visible ? Vector3.Zero : new Vector3(24, 0, 0), easing);
+        translation.InsertKeyFrame(1, visible ? Vector3.Zero : new Vector3(SlideDistanceX, 0, 0), easing);
         opacity.InsertKeyFrame(1, visible ? 1 : 0, easing);
-        translation.Duration = opacity.Duration = TimeSpan.FromMilliseconds(visible ? 240 : 180);
+        translation.Duration = opacity.Duration = duration;
 
         var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
         _batch = batch;
-        _completedHandler = (sender, _) => _layoutHost.DispatcherQueue.TryEnqueue(() =>
-        {
-            if (_disposed || !ReferenceEquals(_batch, sender) || !_state.TryComplete(revision))
-            {
-                return;
-            }
-
-            StopAnimation();
-            ApplyFinalState(visible);
-        });
+        _completedHandler = (_, _) => _layoutHost.DispatcherQueue.TryEnqueue(() => CompleteIfCurrent(revision, visible));
         batch.Completed += _completedHandler;
         visual.StartAnimation("Translation", translation);
         visual.StartAnimation("Opacity", opacity);
         batch.End();
+
+        ArmFailsafe(revision, visible, duration);
+    }
+
+    private void CompleteIfCurrent(long revision, bool visible)
+    {
+        if (_disposed || !_state.TryComplete(revision))
+        {
+            return;
+        }
+
+        StopAnimation();
+        ApplyFinalState(visible);
+    }
+
+    private void ArmFailsafe(long revision, bool visible, TimeSpan duration)
+    {
+        _failsafeTimer?.Stop();
+        _failsafeTimer = _layoutHost.DispatcherQueue.CreateTimer();
+        _failsafeTimer.Interval = duration + TimeSpan.FromMilliseconds(140);
+        _failsafeTimer.IsRepeating = false;
+        _failsafeTimer.Tick += (_, _) => CompleteIfCurrent(revision, visible);
+        _failsafeTimer.Start();
+    }
+
+    private void ApplySpacerWidthImmediate(bool visible)
+    {
+        if (_layoutSpacer == null)
+        {
+            return;
+        }
+
+        if (visible)
+        {
+            var hostWidth = double.IsFinite(_layoutHost.Width) && _layoutHost.Width > 0
+                ? _layoutHost.Width
+                : (_layoutHost.ActualWidth > 0 ? _layoutHost.ActualWidth : 320.0);
+            var margin = _layoutHost.Margin;
+            _layoutSpacer.Width = hostWidth + margin.Left + margin.Right;
+            _layoutSpacer.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _layoutSpacer.Width = 0;
+            _layoutSpacer.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void EnsureVisuals()
@@ -145,6 +208,8 @@ internal sealed class StatsDockMotionController : IDisposable
 
     private void StopAnimation()
     {
+        _failsafeTimer?.Stop();
+        _failsafeTimer = null;
         if (_batch != null)
         {
             if (_completedHandler != null)

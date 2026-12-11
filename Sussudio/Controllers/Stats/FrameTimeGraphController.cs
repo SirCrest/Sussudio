@@ -351,9 +351,9 @@ internal sealed class FrameTimeGraphController : IDisposable
             _root.Children.InsertAtTop(_grid);
             _root.Children.InsertAtTop(_data);
             _lineBrush = compositor.CreateColorBrush(panel == FrameTimeGraphPanel.FrameTime
-                ? Color.FromArgb(255, 85, 214, 255) : Color.FromArgb(255, 255, 213, 79));
-            _warningBrush = compositor.CreateColorBrush(Color.FromArgb(255, 255, 200, 87));
-            _gridBrush = compositor.CreateColorBrush(Color.FromArgb(75, 255, 255, 255));
+                ? Color.FromArgb(255, 237, 238, 240) : Color.FromArgb(255, 163, 165, 171));
+            _warningBrush = compositor.CreateColorBrush(Color.FromArgb(255, 240, 180, 60));
+            _gridBrush = compositor.CreateColorBrush(Color.FromArgb(32, 255, 255, 255));
             for (var i = 0; i < _budgetLines.Length; i++)
             {
                 var geometry = compositor.CreateLineGeometry();

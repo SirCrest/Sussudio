@@ -170,4 +170,113 @@ public sealed class PreviewOutputSizePolicyTests
             PreviewOutputSizePolicy.ShouldResize(small, large),
             PreviewOutputSizePolicy.ShouldResize(large, small));
     }
+
+    [Fact]
+    public void CanResizeOutputNow_AllowsImmediateResizeOnInitialStartup()
+    {
+        Assert.True(PreviewOutputSizePolicy.CanResizeOutputNow(
+            currentWidth: 0,
+            currentHeight: 0,
+            layoutTransitionActive: true,
+            lastPanelSizeChangeTick: 1000,
+            lastOutputResizeTick: 1000,
+            nowTick: 1000));
+    }
+
+    [Fact]
+    public void CanResizeOutputNow_DefersWhileLayoutTransitionActive()
+    {
+        Assert.False(PreviewOutputSizePolicy.CanResizeOutputNow(
+            currentWidth: 1280,
+            currentHeight: 720,
+            layoutTransitionActive: true,
+            lastPanelSizeChangeTick: 1000,
+            lastOutputResizeTick: 1000,
+            nowTick: 5000));
+    }
+
+    [Fact]
+    public void CanResizeOutputNow_DefersUntilTrailingPanelQuietWindowElapses()
+    {
+        var panelChangedAt = 10_000L;
+        var beforeQuiet = panelChangedAt + PreviewOutputSizePolicy.ResizeDebounceMilliseconds - 1;
+        var atQuiet = panelChangedAt + PreviewOutputSizePolicy.ResizeDebounceMilliseconds;
+
+        Assert.False(PreviewOutputSizePolicy.CanResizeOutputNow(
+            currentWidth: 1280,
+            currentHeight: 720,
+            layoutTransitionActive: false,
+            lastPanelSizeChangeTick: panelChangedAt,
+            lastOutputResizeTick: 1_000L,
+            nowTick: beforeQuiet));
+
+        Assert.True(PreviewOutputSizePolicy.CanResizeOutputNow(
+            currentWidth: 1280,
+            currentHeight: 720,
+            layoutTransitionActive: false,
+            lastPanelSizeChangeTick: panelChangedAt,
+            lastOutputResizeTick: 1_000L,
+            nowTick: atQuiet));
+    }
+
+    [Fact]
+    public void CanResizeOutputNow_DefersWithinOutputResizeCooldownEvenWhenPanelIsQuiet()
+    {
+        var lastResize = 20_000L;
+        var beforeCooldown = lastResize + PreviewOutputSizePolicy.ResizeDebounceMilliseconds - 1;
+        var atCooldown = lastResize + PreviewOutputSizePolicy.ResizeDebounceMilliseconds;
+
+        Assert.False(PreviewOutputSizePolicy.CanResizeOutputNow(
+            currentWidth: 1280,
+            currentHeight: 720,
+            layoutTransitionActive: false,
+            lastPanelSizeChangeTick: 1_000L,
+            lastOutputResizeTick: lastResize,
+            nowTick: beforeCooldown));
+
+        Assert.True(PreviewOutputSizePolicy.CanResizeOutputNow(
+            currentWidth: 1280,
+            currentHeight: 720,
+            layoutTransitionActive: false,
+            lastPanelSizeChangeTick: 1_000L,
+            lastOutputResizeTick: lastResize,
+            nowTick: atCooldown));
+    }
+
+    [Fact]
+    public void CanResizeOutputNow_ReleasesStaleLayoutTransitionGateAfterSafetyTimeout()
+    {
+        var startedAt = 10_000L;
+        var stillHeld = startedAt + PreviewOutputSizePolicy.MaxLayoutTransitionHoldMilliseconds - 1;
+        var expired = startedAt + PreviewOutputSizePolicy.MaxLayoutTransitionHoldMilliseconds;
+
+        Assert.False(PreviewOutputSizePolicy.CanResizeOutputNow(
+            currentWidth: 1280,
+            currentHeight: 720,
+            layoutTransitionActive: true,
+            lastPanelSizeChangeTick: 1_000L,
+            lastOutputResizeTick: 1_000L,
+            nowTick: stillHeld,
+            layoutTransitionStartedTick: startedAt));
+
+        Assert.True(PreviewOutputSizePolicy.CanResizeOutputNow(
+            currentWidth: 1280,
+            currentHeight: 720,
+            layoutTransitionActive: true,
+            lastPanelSizeChangeTick: 1_000L,
+            lastOutputResizeTick: 1_000L,
+            nowTick: expired,
+            layoutTransitionStartedTick: startedAt));
+    }
+
+    [Theory]
+    [InlineData(-3, 0)]
+    [InlineData(-1, 0)]
+    [InlineData(0, 0)]
+    [InlineData(1, 1)]
+    [InlineData(4, 4)]
+    public void ClampLayoutTransitionRefCount_NeverDropsBelowZero(int input, int expected)
+    {
+        Assert.Equal(expected, PreviewOutputSizePolicy.ClampLayoutTransitionRefCount(input));
+    }
 }

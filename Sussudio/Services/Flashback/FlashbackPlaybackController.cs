@@ -1738,10 +1738,28 @@ internal sealed partial class FlashbackPlaybackController : IDisposable
                 break;
             case FlashbackPlaybackState.Paused:
             case FlashbackPlaybackState.Scrubbing:
-                SuppressLiveAudio();
-                SafePauseRendering(operation);
+                SuppressLiveAudioAndPause(operation);
                 break;
         }
+    }
+
+    /// <summary>
+    /// Detaches live audio capture and stops/flushes WASAPI atomically on the render thread
+    /// so transitioning into scrub/seek/pause never wipes the queue while WASAPI is actively
+    /// rendering (which otherwise triggers silence underrun clicks).
+    /// </summary>
+    private void SuppressLiveAudioAndPause(string operation)
+    {
+        try
+        {
+            _audioCapture?.SetPlayback(null);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"FLASHBACK_PLAYBACK_AUDIO_WARN op=suppress_live_set_playback type={ex.GetType().Name} msg='{ex.Message}'");
+        }
+
+        SafePauseRendering(operation);
     }
 
     private void ApplyPreviewRoutingForState(string operation)
@@ -2009,6 +2027,68 @@ internal sealed partial class FlashbackPlaybackController : IDisposable
             $"buffered_ms={audioPlayback.PlaybackBufferedDurationMs:F1} target_ms={PlaybackAudioPrebufferTargetMs:F1} " +
             $"resume_target_ms={(long)resumeTarget.TotalMilliseconds} elapsed_ms={Stopwatch.GetElapsedTime(start).TotalMilliseconds:F1} " +
             $"timed_out={timedOut} eof_retries={eofRetries} command_pending={commandPending} pending_command={pendingCommandKind}");
+    }
+
+    /// <summary>
+    /// Keeps the WASAPI playback buffer topped up near <see cref="PlaybackAudioPrebufferTargetMs"/>
+    /// during steady-state playback and right after segment/fMP4 reopens. Without incremental
+    /// top-up, draining the initial stashed video packets drops the audio cushion to ~12 frames
+    /// (~75-100ms at 120fps), which starves WASAPI whenever a fragment reopen or decode spike occurs.
+    /// </summary>
+    /// <summary>
+    /// Computes the absolute video-packet stash ceiling for a steady-state audio top-up.
+    /// <see cref="FlashbackDecoder.PrebufferAudio"/> compares its limit against the total
+    /// stashed packet count, so the ceiling must include packets already stashed.
+    /// Returns 0 when no additional packets may be stashed.
+    /// </summary>
+    internal static int ComputeAudioTopUpStashCeiling(
+        int existingStashCount,
+        int maxAdditionalStashedPackets,
+        int maxTotalStashedPackets = PlaybackAudioPrebufferMaxStashedVideoPackets)
+    {
+        if (existingStashCount < 0 || maxAdditionalStashedPackets <= 0 || maxTotalStashedPackets <= 0)
+        {
+            return 0;
+        }
+
+        var availableStashBudget = maxTotalStashedPackets - existingStashCount;
+        var additionalBudget = Math.Min(maxAdditionalStashedPackets, availableStashBudget);
+        return additionalBudget > 0 ? existingStashCount + additionalBudget : 0;
+    }
+
+    private void TopUpPlaybackAudioBufferIfLow(
+        FlashbackDecoder decoder,
+        ChannelReader<PlaybackCommand> commandChannel,
+        CancellationToken cancellationToken,
+        double lowWaterMs = 130.0,
+        int maxAdditionalStashedPackets = 16)
+    {
+        var audioPlayback = _audioPlayback;
+        if (audioPlayback == null || !decoder.IsOpen || decoder.AudioChunkCallback == null)
+        {
+            return;
+        }
+
+        if (audioPlayback.PlaybackBufferedDurationMs >= lowWaterMs ||
+            commandChannel.TryPeek(out _))
+        {
+            return;
+        }
+
+        var stashCeiling = ComputeAudioTopUpStashCeiling(
+            decoder.StashedVideoPacketCount,
+            maxAdditionalStashedPackets);
+        if (stashCeiling <= 0)
+        {
+            return;
+        }
+
+        decoder.PrebufferAudio(
+            () => commandChannel.TryPeek(out _) ||
+                  audioPlayback.PlaybackBufferedDurationMs >= PlaybackAudioPrebufferTargetMs,
+            stashCeiling,
+            cancellationToken,
+            out _);
     }
 
     private void RestoreAudioCallback(

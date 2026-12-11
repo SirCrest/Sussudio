@@ -9,9 +9,12 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Media;
 using Sussudio.Models;
+using Sussudio.Services.Flashback;
 using Sussudio.ViewModels;
+using Windows.Foundation;
+using Windows.UI;
 using VirtualKey = Windows.System.VirtualKey;
 
 namespace Sussudio.Controllers;
@@ -113,6 +116,12 @@ internal sealed class FlashbackCommandController
             Sussudio.Logger.Log("FLASHBACK_UI_GOLIVE");
         }
     }
+
+    public void NudgeBackward()
+        => NudgePlayback(TimeSpan.FromSeconds(-5), "nudge back 5s", "FLASHBACK_UI_NUDGE_REJECTED direction=back5s");
+
+    public void NudgeForward()
+        => NudgePlayback(TimeSpan.FromSeconds(5), "nudge forward 5s", "FLASHBACK_UI_NUDGE_REJECTED direction=forward5s");
 
     public bool HandleFullScreenKeyboardCommand(VirtualKey key)
     {
@@ -376,10 +385,23 @@ internal sealed class FlashbackMarkerPresentationControllerContext
     public required FrameworkElement InPointMarker { get; init; }
     public required FrameworkElement OutPointMarker { get; init; }
     public required FrameworkElement SelectionRegion { get; init; }
+    public FrameworkElement? RangeRulerBar { get; init; }
+    public FrameworkElement? DimLeftOverlay { get; init; }
+    public FrameworkElement? DimRightOverlay { get; init; }
+    public Border? SelectionDurationPill { get; init; }
+    public TextBlock? SelectionDurationText { get; init; }
+    public Button? ClearButton { get; init; }
+    public Button? ExportButton { get; init; }
+    public Func<TimeSpan, TimeSpan>? ResolveDisplaySpan { get; init; }
 }
 
 internal sealed class FlashbackMarkerPresentationController
 {
+    private static readonly SolidColorBrush ExportPrimaryBg = new(Color.FromArgb(0xFF, 0xED, 0xEE, 0xF0));
+    private static readonly SolidColorBrush ExportPrimaryFg = new(Color.FromArgb(0xFF, 0x0C, 0x0D, 0x0F));
+    private static readonly SolidColorBrush ExportGhostBg = new(Color.FromArgb(0xFF, 0x1B, 0x1C, 0x20));
+    private static readonly SolidColorBrush ExportGhostFg = new(Color.FromArgb(0xFF, 0xA3, 0xA5, 0xAB));
+
     private readonly FlashbackMarkerPresentationControllerContext _context;
 
     public FlashbackMarkerPresentationController(FlashbackMarkerPresentationControllerContext context)
@@ -389,6 +411,11 @@ internal sealed class FlashbackMarkerPresentationController
 
     public static string FormatDuration(TimeSpan value)
     {
+        if (value < TimeSpan.Zero)
+        {
+            value = TimeSpan.Zero;
+        }
+
         var totalMinutes = (int)value.TotalMinutes;
         var seconds = value.Seconds;
         return $"{totalMinutes}:{seconds:D2}";
@@ -397,20 +424,32 @@ internal sealed class FlashbackMarkerPresentationController
     public void UpdateMarkers(TimeSpan bufferDuration, TimeSpan? inPoint, TimeSpan? outPoint)
     {
         var trackWidth = _context.ScrubArea.ActualWidth;
-        var trackHeight = _context.ScrubArea.ActualHeight;
+        var totalHeight = _context.ScrubArea.ActualHeight;
         var hasUsableTrack = FlashbackTimelineGeometry.IsUsableTrackDimension(trackWidth) &&
-                             FlashbackTimelineGeometry.IsUsableTrackDimension(trackHeight);
+                             FlashbackTimelineGeometry.IsUsableTrackDimension(totalHeight);
         var hasUsableDuration = FlashbackTimelineGeometry.IsUsableDuration(bufferDuration);
 
+        var videoTop = Math.Min(FlashbackFilmstripController.RulerLaneHeight, Math.Max(0, totalHeight - 1));
+        var videoHeight = Math.Max(1, totalHeight - videoTop);
+
         TimeSpan? inPtVal = null, outPtVal = null;
+        double inX = 0, outX = trackWidth;
+
+        var displaySpan = _context.ResolveDisplaySpan?.Invoke(bufferDuration) ?? bufferDuration;
+        if (displaySpan < bufferDuration)
+        {
+            displaySpan = bufferDuration;
+        }
 
         if (hasUsableTrack && hasUsableDuration && inPoint is TimeSpan inPt)
         {
             inPtVal = inPt;
-            var inX = Math.Clamp(inPt.TotalSeconds / bufferDuration.TotalSeconds * trackWidth, 0, trackWidth);
+            var inFrac = FlashbackThumbnailStripStore.PositionToTrackFraction(inPt, bufferDuration, displaySpan);
+            inX = Math.Clamp(inFrac * trackWidth, 0, trackWidth);
             _context.InPointMarker.Visibility = Visibility.Visible;
-            _context.InPointMarker.Height = trackHeight;
-            Canvas.SetLeft(_context.InPointMarker, inX - 1);
+            _context.InPointMarker.Height = videoHeight;
+            Canvas.SetTop(_context.InPointMarker, videoTop);
+            Canvas.SetLeft(_context.InPointMarker, Math.Clamp(inX - 1, 0, Math.Max(0, trackWidth - 2)));
         }
         else
         {
@@ -420,30 +459,134 @@ internal sealed class FlashbackMarkerPresentationController
         if (hasUsableTrack && hasUsableDuration && outPoint is TimeSpan outPt)
         {
             outPtVal = outPt;
-            var outX = Math.Clamp(outPt.TotalSeconds / bufferDuration.TotalSeconds * trackWidth, 0, trackWidth);
+            var outFrac = FlashbackThumbnailStripStore.PositionToTrackFraction(outPt, bufferDuration, displaySpan);
+            outX = Math.Clamp(outFrac * trackWidth, 0, trackWidth);
             _context.OutPointMarker.Visibility = Visibility.Visible;
-            _context.OutPointMarker.Height = trackHeight;
-            Canvas.SetLeft(_context.OutPointMarker, outX - 1);
+            _context.OutPointMarker.Height = videoHeight;
+            Canvas.SetTop(_context.OutPointMarker, videoTop);
+            var outMarkerWidth = double.IsFinite(_context.OutPointMarker.Width) && _context.OutPointMarker.Width > 2
+                ? _context.OutPointMarker.Width
+                : 2.0;
+            Canvas.SetLeft(_context.OutPointMarker, Math.Clamp(outX - (outMarkerWidth - 1), 0, Math.Max(0, trackWidth - outMarkerWidth)));
         }
         else
         {
             _context.OutPointMarker.Visibility = Visibility.Collapsed;
         }
 
-        if (inPtVal is TimeSpan inVal && outPtVal is TimeSpan outVal && hasUsableTrack && hasUsableDuration)
+        var hasFullSelection = inPtVal is TimeSpan && outPtVal is TimeSpan && hasUsableTrack && hasUsableDuration;
+        if (hasFullSelection)
         {
-            var inFrac = inVal.TotalSeconds / bufferDuration.TotalSeconds;
-            var outFrac = outVal.TotalSeconds / bufferDuration.TotalSeconds;
-            var selLeft = Math.Clamp(inFrac * trackWidth, 0, trackWidth);
-            var selRight = Math.Clamp(outFrac * trackWidth, 0, trackWidth);
+            var selLeft = Math.Min(inX, outX);
+            var selRight = Math.Max(inX, outX);
+            var selWidth = Math.Max(0, selRight - selLeft);
             _context.SelectionRegion.Visibility = Visibility.Visible;
-            _context.SelectionRegion.Height = trackHeight;
-            _context.SelectionRegion.Width = Math.Max(0, selRight - selLeft);
+            _context.SelectionRegion.Height = videoHeight;
+            _context.SelectionRegion.Width = selWidth;
+            Canvas.SetTop(_context.SelectionRegion, videoTop);
             Canvas.SetLeft(_context.SelectionRegion, selLeft);
+
+            if (_context.RangeRulerBar != null)
+            {
+                _context.RangeRulerBar.Visibility = Visibility.Visible;
+                _context.RangeRulerBar.Width = selWidth;
+                Canvas.SetLeft(_context.RangeRulerBar, selLeft);
+                Canvas.SetTop(_context.RangeRulerBar, Math.Max(0, videoTop - 2));
+            }
+
+            PositionDimOverlay(_context.DimLeftOverlay, 0, videoTop, selLeft, videoHeight);
+            PositionDimOverlay(_context.DimRightOverlay, selRight, videoTop, Math.Max(0, trackWidth - selRight), videoHeight);
+
+            if (_context.SelectionDurationPill != null && _context.SelectionDurationText != null)
+            {
+                var clipSpan = outPtVal!.Value - inPtVal!.Value;
+                if (clipSpan > TimeSpan.Zero)
+                {
+                    _context.SelectionDurationText.Text = FormatDuration(clipSpan);
+                    _context.SelectionDurationPill.Visibility = Visibility.Visible;
+                    _context.SelectionDurationPill.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                    var pillW = _context.SelectionDurationPill.DesiredSize.Width;
+                    var pillCenter = selLeft + (selWidth * 0.5);
+                    var pillLeft = Math.Clamp(pillCenter - (pillW * 0.5), 4, Math.Max(4, trackWidth - pillW - 4));
+                    Canvas.SetLeft(_context.SelectionDurationPill, pillLeft);
+                    Canvas.SetTop(_context.SelectionDurationPill, 1);
+                }
+                else
+                {
+                    _context.SelectionDurationPill.Visibility = Visibility.Collapsed;
+                }
+            }
         }
         else
         {
             _context.SelectionRegion.Visibility = Visibility.Collapsed;
+            if (_context.RangeRulerBar != null)
+            {
+                _context.RangeRulerBar.Visibility = Visibility.Collapsed;
+            }
+
+            if (_context.SelectionDurationPill != null)
+            {
+                _context.SelectionDurationPill.Visibility = Visibility.Collapsed;
+            }
+
+            if (inPtVal.HasValue && hasUsableTrack)
+            {
+                PositionDimOverlay(_context.DimLeftOverlay, 0, videoTop, inX, videoHeight);
+            }
+            else
+            {
+                HideDimOverlay(_context.DimLeftOverlay);
+            }
+
+            if (outPtVal.HasValue && hasUsableTrack)
+            {
+                PositionDimOverlay(_context.DimRightOverlay, outX, videoTop, Math.Max(0, trackWidth - outX), videoHeight);
+            }
+            else
+            {
+                HideDimOverlay(_context.DimRightOverlay);
+            }
+        }
+
+        if (_context.ClearButton != null)
+        {
+            var hasAnyMarker = inPoint.HasValue || outPoint.HasValue;
+            _context.ClearButton.Opacity = hasAnyMarker ? 1.0 : 0.35;
+        }
+
+        if (_context.ExportButton != null)
+        {
+            _context.ExportButton.Background = hasFullSelection ? ExportPrimaryBg : ExportGhostBg;
+            _context.ExportButton.Foreground = hasFullSelection ? ExportPrimaryFg : ExportGhostFg;
+        }
+    }
+
+    private static void PositionDimOverlay(FrameworkElement? overlay, double left, double top, double width, double height)
+    {
+        if (overlay == null)
+        {
+            return;
+        }
+
+        if (width < 1)
+        {
+            overlay.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        overlay.Visibility = Visibility.Visible;
+        overlay.Width = width;
+        overlay.Height = height;
+        Canvas.SetLeft(overlay, left);
+        Canvas.SetTop(overlay, top);
+    }
+
+    private static void HideDimOverlay(FrameworkElement? overlay)
+    {
+        if (overlay != null)
+        {
+            overlay.Visibility = Visibility.Collapsed;
         }
     }
 }
@@ -454,10 +597,20 @@ internal sealed class FlashbackPlaybackPresentationControllerContext
     public required Button GoLiveButton { get; init; }
     public required TextBlock BufferDurationText { get; init; }
     public required TextBlock PlayheadTimeText { get; init; }
+    public Border? LiveDot { get; init; }
+    public Border? PlayheadTimeBorder { get; init; }
+    public Func<TimeSpan>? GetConfiguredBufferDuration { get; init; }
 }
 
 internal sealed class FlashbackPlaybackPresentationController
 {
+    // Monochrome LIVE pill: white-filled at live edge, subtle raised graphite when behind live.
+    private static readonly SolidColorBrush LiveActiveBg = new(Color.FromArgb(0xFF, 0xED, 0xEE, 0xF0));
+    private static readonly SolidColorBrush LiveActiveFg = new(Color.FromArgb(0xFF, 0x0C, 0x0D, 0x0F));
+    private static readonly SolidColorBrush LiveBehindBg = new(Color.FromArgb(0xFF, 0x1B, 0x1C, 0x20));
+    private static readonly SolidColorBrush LiveBehindFg = new(Color.FromArgb(0xFF, 0xA3, 0xA5, 0xAB));
+    private static readonly SolidColorBrush LiveDisabledFg = new(Color.FromArgb(0xFF, 0x46, 0x48, 0x4D));
+
     private readonly FlashbackPlaybackPresentationControllerContext _context;
 
     public FlashbackPlaybackPresentationController(FlashbackPlaybackPresentationControllerContext context)
@@ -491,9 +644,20 @@ internal sealed class FlashbackPlaybackPresentationController
     {
         _context.PlayPauseIcon.Glyph = GetPlayPauseGlyph(state);
         _context.GoLiveButton.IsEnabled = IsGoLiveEnabled(state);
+
+        var isLive = state == FlashbackPlaybackState.Live;
+        var isDisabled = state == FlashbackPlaybackState.Disabled;
+        _context.GoLiveButton.Background = isLive ? LiveActiveBg : LiveBehindBg;
+        _context.GoLiveButton.Foreground = isDisabled ? LiveDisabledFg : (isLive ? LiveActiveFg : LiveBehindFg);
+
+        if (_context.LiveDot != null)
+        {
+            _context.LiveDot.Background = isDisabled ? LiveDisabledFg : (isLive ? LiveActiveFg : LiveBehindFg);
+        }
     }
 
     private long _lastBufferFillSeconds = long.MinValue;
+    private long _lastConfiguredBufferSeconds = long.MinValue;
     private FlashbackPlaybackState? _lastPositionState;
     private long _lastPositionBufferSeconds = long.MinValue;
     private long _lastPositionGapSeconds = long.MinValue;
@@ -501,12 +665,23 @@ internal sealed class FlashbackPlaybackPresentationController
     public void UpdateBufferFill(TimeSpan duration)
     {
         var wholeSeconds = (long)Math.Max(0, duration.TotalSeconds);
-        if (wholeSeconds == _lastBufferFillSeconds)
+        var configured = _context.GetConfiguredBufferDuration?.Invoke() ?? TimeSpan.Zero;
+        var configuredSeconds = (long)Math.Max(0, configured.TotalSeconds);
+        if (wholeSeconds == _lastBufferFillSeconds && configuredSeconds == _lastConfiguredBufferSeconds)
         {
             return;
         }
 
         _lastBufferFillSeconds = wholeSeconds;
+        _lastConfiguredBufferSeconds = configuredSeconds;
+
+        if (configured > TimeSpan.Zero)
+        {
+            _context.BufferDurationText.Text =
+                $"{FlashbackMarkerPresentationController.FormatDuration(duration)} / {FlashbackMarkerPresentationController.FormatDuration(configured)}";
+            return;
+        }
+
         _context.BufferDurationText.Text = FlashbackMarkerPresentationController.FormatDuration(duration);
     }
 
@@ -535,6 +710,8 @@ internal sealed class FlashbackPlaybackUiCoordinatorContext
 {
     public required MainViewModel ViewModel { get; init; }
     public required Action<double, double> ApplyTrackSize { get; init; }
+    public Action<double, double>? ApplyFilmstripSize { get; init; }
+    public Action? RefreshFilmstrip { get; init; }
     public required Action RequestPlayheadSnapOnNextUpdate { get; init; }
     public required Action UpdateMarkers { get; init; }
     public required Action<string> RefreshPlayheadMotion { get; init; }
@@ -556,6 +733,7 @@ internal sealed class FlashbackPlaybackUiCoordinator
     public void HandleTrackSizeChanged(double width, double height)
     {
         _context.ApplyTrackSize(width, height);
+        _context.ApplyFilmstripSize?.Invoke(width, height);
 
         // Track resize jumps the playhead to its layout-correct position
         // without sweeping through stale translation from the old width.
@@ -597,6 +775,7 @@ internal sealed class FlashbackPlaybackUiCoordinator
         UpdateBufferFill();
         UpdatePosition();
         _context.UpdateMarkers();
+        _context.RefreshFilmstrip?.Invoke();
     }
 
     // Refreshes label text on a position change. Paused/Live position changes mean a
@@ -790,8 +969,12 @@ internal sealed class FlashbackPropertyChangedController
 internal sealed class FlashbackTimelineControllerContext
 {
     public required MainViewModel ViewModel { get; init; }
+    public required DispatcherQueue DispatcherQueue { get; init; }
     public required ToggleButton FlashbackToggle { get; init; }
     public required FrameworkElement FlashbackTimelinePanel { get; init; }
+    public required FrameworkElement FlashbackTimelineSpacer { get; init; }
+    public required PreviewLayoutMotionController PreviewLayoutMotion { get; init; }
+    public required Func<bool> IsFullScreen { get; init; }
     public required FrameworkElement FlashbackTrackBackground { get; init; }
     public required FrameworkElement FlashbackScrubArea { get; init; }
     public required FrameworkElement FlashbackPlayhead { get; init; }
@@ -799,6 +982,7 @@ internal sealed class FlashbackTimelineControllerContext
     public required Action StartStatusPolling { get; init; }
     public required Action StopStatusPolling { get; init; }
     public required Action ClearScrubInteraction { get; init; }
+    public Action? RefreshFilmstrip { get; init; }
 }
 
 internal sealed class FlashbackTimelineController
@@ -811,9 +995,14 @@ internal sealed class FlashbackTimelineController
     {
         _context = context;
         _animationController = new FlashbackTimelineAnimationController(
+            context.DispatcherQueue,
             context.FlashbackTimelinePanel,
+            context.FlashbackTimelineSpacer,
+            context.PreviewLayoutMotion,
+            context.IsFullScreen,
             context.SnapPlayheadOnNextOpen,
             ShouldKeepTimelineVisibleAfterAnimation);
+        context.FlashbackTimelinePanel.SizeChanged += OnTimelinePanelSizeChanged;
     }
 
     public void OnToggleChecked()
@@ -852,30 +1041,24 @@ internal sealed class FlashbackTimelineController
 
         SyncToggle(show);
         _context.FlashbackToggle.IsEnabled = _context.ViewModel.IsFlashbackEnabled;
-        _context.FlashbackTimelinePanel.IsHitTestVisible = _context.ViewModel.IsFlashbackEnabled;
 
         if (show)
         {
-            if (!_animationController.IsAnimating && _context.FlashbackTimelinePanel.Visibility != Visibility.Visible)
-            {
-                _animationController.Animate(show: true);
-            }
-
+            _animationController.Animate(show: true);
+            _context.RefreshFilmstrip?.Invoke();
             _context.StartStatusPolling();
             return;
         }
 
         _context.StopStatusPolling();
-        if (!_animationController.IsAnimating && _context.FlashbackTimelinePanel.Visibility != Visibility.Collapsed)
-        {
-            _animationController.Animate(show: false);
-        }
+        _animationController.Animate(show: false);
     }
 
     public void ApplyTrackSize(double width, double height)
     {
+        var videoHeight = Math.Max(1.0, height - FlashbackFilmstripController.RulerLaneHeight);
         _context.FlashbackTrackBackground.Width = width;
-        _context.FlashbackTrackBackground.Height = height;
+        _context.FlashbackTrackBackground.Height = videoHeight;
         _context.FlashbackScrubArea.Width = width;
         _context.FlashbackScrubArea.Height = height;
         _context.FlashbackPlayhead.Height = height;
@@ -885,7 +1068,6 @@ internal sealed class FlashbackTimelineController
     {
         var flashbackEnabled = _context.ViewModel.IsFlashbackEnabled;
         _context.FlashbackToggle.IsEnabled = flashbackEnabled;
-        _context.FlashbackTimelinePanel.IsHitTestVisible = flashbackEnabled;
         if (flashbackEnabled)
         {
             return;
@@ -926,6 +1108,29 @@ internal sealed class FlashbackTimelineController
     public void ResetAnimationForFullScreen()
         => _animationController.ResetForFullScreen();
 
+    public void RestoreSpacerAfterFullScreen()
+        => _animationController.SyncSpacerImmediate(ShouldKeepTimelineVisibleAfterAnimation(), ignoreFullScreenCheck: true);
+
+    private void OnTimelinePanelSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_animationController.IsAnimating ||
+            _context.IsFullScreen() ||
+            _context.FlashbackTimelinePanel.Parent is not Grid ||
+            _context.FlashbackTimelinePanel.Visibility != Visibility.Visible ||
+            !ShouldKeepTimelineVisibleAfterAnimation())
+        {
+            return;
+        }
+
+        var margin = _context.FlashbackTimelinePanel.Margin;
+        var totalHeight = e.NewSize.Height + margin.Top + margin.Bottom;
+        if (totalHeight > 0 && Math.Abs(_context.FlashbackTimelineSpacer.Height - totalHeight) >= 1.0)
+        {
+            _context.FlashbackTimelineSpacer.Height = totalHeight;
+            _context.FlashbackTimelineSpacer.Visibility = Visibility.Visible;
+        }
+    }
+
     private bool ShouldKeepTimelineVisibleAfterAnimation()
         => _context.ViewModel.IsFlashbackEnabled &&
            _context.ViewModel.IsFlashbackTimelineVisible;
@@ -933,17 +1138,39 @@ internal sealed class FlashbackTimelineController
 
 internal sealed class FlashbackTimelineAnimationController
 {
+    private const float SlideOffsetY = 16f;
+    private static readonly TimeSpan OpenDuration = TimeSpan.FromMilliseconds(240);
+    private static readonly TimeSpan CloseDuration = TimeSpan.FromMilliseconds(170);
+
+    private readonly DispatcherQueue _dispatcherQueue;
     private readonly FrameworkElement _timelinePanel;
+    private readonly FrameworkElement _spacer;
+    private readonly PreviewLayoutMotionController _previewLayoutMotion;
+    private readonly Func<bool> _isFullScreen;
     private readonly Action _snapPlayheadOnNextOpen;
     private readonly Func<bool> _shouldRemainVisible;
-    private Storyboard? _timelineStoryboard;
+    private Visual? _panelVisual;
+    private Compositor? _compositor;
+    private CompositionScopedBatch? _activeBatch;
+    private TypedEventHandler<object, CompositionBatchCompletedEventArgs>? _completedHandler;
+    private DispatcherQueueTimer? _failsafeTimer;
+    private long _revision;
+    private bool? _targetVisible;
 
     public FlashbackTimelineAnimationController(
+        DispatcherQueue dispatcherQueue,
         FrameworkElement timelinePanel,
+        FrameworkElement spacer,
+        PreviewLayoutMotionController previewLayoutMotion,
+        Func<bool> isFullScreen,
         Action snapPlayheadOnNextOpen,
         Func<bool> shouldRemainVisible)
     {
+        _dispatcherQueue = dispatcherQueue;
         _timelinePanel = timelinePanel;
+        _spacer = spacer;
+        _previewLayoutMotion = previewLayoutMotion;
+        _isFullScreen = isFullScreen;
         _snapPlayheadOnNextOpen = snapPlayheadOnNextOpen;
         _shouldRemainVisible = shouldRemainVisible;
     }
@@ -952,100 +1179,238 @@ internal sealed class FlashbackTimelineAnimationController
 
     public void Animate(bool show)
     {
-        _timelineStoryboard?.Stop();
-        _timelineStoryboard = null;
-        IsAnimating = true;
-        if (show)
+        var currentlyVisible = _timelinePanel.Visibility == Visibility.Visible;
+        if (!IsAnimating && currentlyVisible == show)
         {
-            _snapPlayheadOnNextOpen();
+            SyncSpacerImmediate(show && !_isFullScreen());
+            return;
         }
 
-        var durationMs = show ? 400 : 300;
-        var easing = new CubicEase { EasingMode = show ? EasingMode.EaseOut : EasingMode.EaseIn };
-        var duration = TimeSpan.FromMilliseconds(durationMs);
-
-        double targetHeight;
-        if (show)
-        {
-            _timelinePanel.Opacity = 0;
-            _timelinePanel.Height = double.NaN;
-            _timelinePanel.Visibility = Visibility.Visible;
-            _timelinePanel.UpdateLayout();
-            targetHeight = _timelinePanel.ActualHeight;
-            _timelinePanel.Height = 0;
-        }
-        else
-        {
-            targetHeight = _timelinePanel.ActualHeight;
-            _timelinePanel.Height = targetHeight;
-        }
-
-        var heightAnimation = new DoubleAnimation
-        {
-            To = show ? targetHeight : 0,
-            Duration = duration,
-            EasingFunction = easing,
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(heightAnimation, _timelinePanel);
-        Storyboard.SetTargetProperty(heightAnimation, "Height");
-
-        var fadeAnimation = new DoubleAnimation
-        {
-            From = show ? 0 : 1,
-            To = show ? 1 : 0,
-            Duration = duration,
-            EasingFunction = easing
-        };
-        Storyboard.SetTarget(fadeAnimation, _timelinePanel);
-        Storyboard.SetTargetProperty(fadeAnimation, "Opacity");
-
-        var storyboard = new Storyboard();
-        storyboard.Children.Add(heightAnimation);
-        storyboard.Children.Add(fadeAnimation);
-        storyboard.Completed += (_, _) => CompleteAnimation(storyboard);
-
-        _timelineStoryboard = storyboard;
-        storyboard.Begin();
-    }
-
-    public void CollapseImmediately()
-    {
-        StopCurrentAnimation();
-        _timelinePanel.Visibility = Visibility.Collapsed;
-        _timelinePanel.Height = double.NaN;
-        _timelinePanel.Opacity = 1;
-    }
-
-    public void ResetForFullScreen()
-    {
-        StopCurrentAnimation();
-    }
-
-    private void CompleteAnimation(Storyboard storyboard)
-    {
-        if (!ReferenceEquals(_timelineStoryboard, storyboard))
+        if (IsAnimating && _targetVisible == show)
         {
             return;
         }
 
-        if (!_shouldRemainVisible())
+        EnsureVisual();
+        var revision = ++_revision;
+        var wasAnimating = IsAnimating;
+        StopBatchOnly();
+        _targetVisible = show;
+        IsAnimating = true;
+
+        // Disable hit-testing immediately when hiding so a fading timeline can never eat clicks.
+        _timelinePanel.IsHitTestVisible = show;
+        if (show)
         {
-            _timelinePanel.Visibility = Visibility.Collapsed;
+            _snapPlayheadOnNextOpen();
+            _timelinePanel.Visibility = Visibility.Visible;
         }
 
-        _timelinePanel.Height = double.NaN;
-        _timelinePanel.Opacity = 1;
+        var fullScreen = _isFullScreen();
+        var duration = show ? OpenDuration : CloseDuration;
+        var flipDuration = TimeSpan.FromMilliseconds(show ? 320 : 220);
 
-        _timelineStoryboard = null;
-        IsAnimating = false;
+        if (!fullScreen)
+        {
+            var spacerHeight = show ? MeasurePanelHeightWithMargin() : 0.0;
+            _previewLayoutMotion.AnimateAroundLayoutChange(() =>
+            {
+                _spacer.Height = spacerHeight;
+                _spacer.Visibility = show && spacerHeight > 0 ? Visibility.Visible : Visibility.Collapsed;
+            }, flipDuration);
+        }
+
+        if (!_previewLayoutMotion.AnimationsEnabled)
+        {
+            ResetVisualToSettled(show);
+            if (!show)
+            {
+                _timelinePanel.Visibility = Visibility.Collapsed;
+            }
+
+            IsAnimating = false;
+            _targetVisible = null;
+            return;
+        }
+
+        var visual = _panelVisual!;
+        var compositor = _compositor!;
+        using var easing = show
+            ? compositor.CreateCubicBezierEasingFunction(PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2)
+            : compositor.CreateCubicBezierEasingFunction(new Vector2(0.4f, 0f), new Vector2(1f, 1f));
+
+        using var translateAnim = compositor.CreateScalarKeyFrameAnimation();
+        if (!wasAnimating)
+        {
+            translateAnim.InsertKeyFrame(0f, show ? SlideOffsetY : 0f);
+        }
+
+        translateAnim.InsertKeyFrame(1f, show ? 0f : SlideOffsetY, easing);
+        translateAnim.Duration = duration;
+        translateAnim.StopBehavior = AnimationStopBehavior.LeaveCurrentValue;
+
+        using var opacityAnim = compositor.CreateScalarKeyFrameAnimation();
+        if (!wasAnimating)
+        {
+            opacityAnim.InsertKeyFrame(0f, show ? 0f : 1f);
+        }
+
+        opacityAnim.InsertKeyFrame(1f, show ? 1f : 0f, easing);
+        opacityAnim.Duration = duration;
+        opacityAnim.StopBehavior = AnimationStopBehavior.LeaveCurrentValue;
+
+        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+        _activeBatch = batch;
+        _completedHandler = (_, _) => _dispatcherQueue.TryEnqueue(() => CompleteAnimationIfCurrent(revision));
+        batch.Completed += _completedHandler;
+        visual.StartAnimation("Translation.Y", translateAnim);
+        visual.StartAnimation("Opacity", opacityAnim);
+        batch.End();
+
+        ArmFailsafeTimer(revision, duration);
     }
 
-    private void StopCurrentAnimation()
+    private void CompleteAnimationIfCurrent(long revision)
     {
-        _timelineStoryboard?.Stop();
-        _timelineStoryboard = null;
+        if (revision != _revision)
+        {
+            return;
+        }
+
+        StopBatchOnly();
+        var keepVisible = _shouldRemainVisible();
+        if (!keepVisible)
+        {
+            _timelinePanel.Visibility = Visibility.Collapsed;
+            _timelinePanel.IsHitTestVisible = false;
+            if (!_isFullScreen())
+            {
+                _spacer.Height = 0;
+                _spacer.Visibility = Visibility.Collapsed;
+            }
+        }
+        else
+        {
+            _timelinePanel.IsHitTestVisible = true;
+        }
+
+        ResetVisualToSettled(keepVisible);
         IsAnimating = false;
+        _targetVisible = null;
+    }
+
+    private void ArmFailsafeTimer(long revision, TimeSpan duration)
+    {
+        _failsafeTimer?.Stop();
+        _failsafeTimer = _dispatcherQueue.CreateTimer();
+        _failsafeTimer.Interval = duration + TimeSpan.FromMilliseconds(140);
+        _failsafeTimer.IsRepeating = false;
+        _failsafeTimer.Tick += (_, _) => CompleteAnimationIfCurrent(revision);
+        _failsafeTimer.Start();
+    }
+
+    public void CollapseImmediately()
+    {
+        _revision++;
+        StopBatchAndAnimations();
+        _timelinePanel.Visibility = Visibility.Collapsed;
+        _spacer.Height = 0;
+        _spacer.Visibility = Visibility.Collapsed;
+        ResetVisualToSettled(visible: false);
+        IsAnimating = false;
+        _targetVisible = null;
+    }
+
+    public void ResetForFullScreen()
+    {
+        _revision++;
+        StopBatchAndAnimations();
+        _spacer.Height = 0;
+        _spacer.Visibility = Visibility.Collapsed;
+        ResetVisualToSettled(visible: _timelinePanel.Visibility == Visibility.Visible);
+        IsAnimating = false;
+        _targetVisible = null;
+    }
+
+    public void SyncSpacerImmediate(bool visible, bool ignoreFullScreenCheck = false)
+    {
+        if (visible && (ignoreFullScreenCheck || !_isFullScreen()))
+        {
+            var height = MeasurePanelHeightWithMargin();
+            _spacer.Height = height;
+            _spacer.Visibility = height > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+        else
+        {
+            _spacer.Height = 0;
+            _spacer.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private double MeasurePanelHeightWithMargin()
+    {
+        var availableWidth = _timelinePanel.Parent is FrameworkElement parent && parent.ActualWidth > 0
+            ? parent.ActualWidth
+            : 1200.0;
+        _timelinePanel.Measure(new Size(availableWidth, double.PositiveInfinity));
+        var desired = _timelinePanel.DesiredSize.Height;
+        if (desired > 0)
+        {
+            return desired;
+        }
+
+        var margin = _timelinePanel.Margin;
+        return Math.Max(0, _timelinePanel.ActualHeight + margin.Top + margin.Bottom);
+    }
+
+    private void EnsureVisual()
+    {
+        if (_compositor != null)
+        {
+            return;
+        }
+
+        ElementCompositionPreview.SetIsTranslationEnabled(_timelinePanel, true);
+        _panelVisual = ElementCompositionPreview.GetElementVisual(_timelinePanel);
+        _compositor = _panelVisual.Compositor;
+    }
+
+    private void StopBatchOnly()
+    {
+        _failsafeTimer?.Stop();
+        _failsafeTimer = null;
+        if (_activeBatch != null)
+        {
+            if (_completedHandler != null)
+            {
+                _activeBatch.Completed -= _completedHandler;
+            }
+
+            _activeBatch.Dispose();
+            _activeBatch = null;
+            _completedHandler = null;
+        }
+    }
+
+    private void StopBatchAndAnimations()
+    {
+        StopBatchOnly();
+        _panelVisual?.StopAnimation("Translation.Y");
+        _panelVisual?.StopAnimation("Opacity");
+    }
+
+    private void ResetVisualToSettled(bool visible)
+    {
+        if (_panelVisual == null)
+        {
+            return;
+        }
+
+        _panelVisual.Properties.InsertVector3("Translation", Vector3.Zero);
+        // Keep Composition opacity at 1 at rest (Visibility=Collapsed hides the panel when closed)
+        // so any path setting Visibility=Visible directly never reveals an invisible hit-testable panel.
+        _panelVisual.Opacity = 1f;
+        _timelinePanel.Opacity = 1.0;
     }
 }
 
@@ -1057,6 +1422,8 @@ internal sealed class FlashbackScrubInteractionControllerContext
     public required Action<double, double> PositionMagneticPlayhead { get; init; }
     public required Action<string> RefreshPlayheadMotion { get; init; }
     public required Func<long> GetTimestamp { get; init; }
+    public Action? HideHoverPreview { get; init; }
+    public Func<TimeSpan, TimeSpan>? ResolveDisplaySpan { get; init; }
 }
 
 internal sealed class FlashbackScrubInteractionController
@@ -1103,6 +1470,7 @@ internal sealed class FlashbackScrubInteractionController
         _isScrubbing = true;
         _lastPointerPosition = targetPosition;
         _lastUpdateTick = 0;
+        _context.HideHoverPreview?.Invoke();
         element?.CapturePointer(e.Pointer);
         UpdateVisual(GetPointerX(e));
     }
@@ -1303,7 +1671,9 @@ internal sealed class FlashbackScrubInteractionController
         var bufferDuration = _context.ViewModel.FlashbackBufferFilledDuration;
         if (FlashbackTimelineGeometry.IsUsableDuration(bufferDuration))
         {
-            _context.ViewModel.FlashbackPlaybackPosition = FlashbackTimelineGeometry.ComputePosition(fraction, bufferDuration);
+            var displaySpan = _context.ResolveDisplaySpan?.Invoke(bufferDuration) ?? bufferDuration;
+            _context.ViewModel.FlashbackPlaybackPosition =
+                FlashbackThumbnailStripStore.TrackFractionToPosition(fraction, bufferDuration, displaySpan);
         }
     }
 
@@ -1314,13 +1684,15 @@ internal sealed class FlashbackScrubInteractionController
     {
         var pos = e.GetCurrentPoint(_context.ScrubArea).Position;
         var width = _context.ScrubArea.ActualWidth;
-        return FlashbackTimelineGeometry.TryComputePosition(
-            pos.X,
-            width,
-            _context.ViewModel.FlashbackBufferFilledDuration,
-            out var position)
-            ? position
-            : TimeSpan.Zero;
+        var bufferDuration = _context.ViewModel.FlashbackBufferFilledDuration;
+        if (!FlashbackTimelineGeometry.TryComputeFraction(pos.X, width, out var fraction) ||
+            !FlashbackTimelineGeometry.IsUsableDuration(bufferDuration))
+        {
+            return TimeSpan.Zero;
+        }
+
+        var displaySpan = _context.ResolveDisplaySpan?.Invoke(bufferDuration) ?? bufferDuration;
+        return FlashbackThumbnailStripStore.TrackFractionToPosition(fraction, bufferDuration, displaySpan);
     }
 }
 
@@ -1372,6 +1744,7 @@ internal sealed class FlashbackPlayheadMotionControllerContext
     public required FrameworkElement Playhead { get; init; }
     public required FrameworkElement PlayheadHandle { get; init; }
     public required FrameworkElement PlayheadTimeBorder { get; init; }
+    public Func<TimeSpan, TimeSpan>? ResolveDisplaySpan { get; init; }
 }
 
 internal sealed class FlashbackPlayheadMotionController
@@ -1449,20 +1822,31 @@ internal sealed class FlashbackPlayheadMotionController
             return;
         }
 
-        var bufferDurMs = _context.ViewModel.FlashbackBufferFilledDuration.TotalMilliseconds;
+        var bufferDur = _context.ViewModel.FlashbackBufferFilledDuration;
+        var bufferDurMs = bufferDur.TotalMilliseconds;
         if (bufferDurMs <= 0) return;
 
-        var posMs = _context.ViewModel.FlashbackPlaybackPosition.TotalMilliseconds;
+        var pos = _context.ViewModel.FlashbackPlaybackPosition;
+        var posMs = pos.TotalMilliseconds;
 
         var posRate = state == FlashbackPlaybackState.Playing ? 1.0 : 0.0;
         var bufRate = _context.ViewModel.IsFlashbackEnabled ? 1.0 : 0.0;
         var horizonMs = FlashbackPlayheadExtrapolationHorizon.TotalMilliseconds;
 
-        var posHorizon = Math.Max(0.0, posMs + posRate * horizonMs);
-        var bufHorizon = Math.Max(1.0, bufferDurMs + bufRate * horizonMs);
+        var posHorizon = TimeSpan.FromMilliseconds(Math.Max(0.0, posMs + posRate * horizonMs));
+        var bufHorizon = TimeSpan.FromMilliseconds(Math.Max(1.0, bufferDurMs + bufRate * horizonMs));
 
-        var fracNow = Math.Clamp(posMs / bufferDurMs, 0.0, 1.0);
-        var fracHorizon = Math.Clamp(posHorizon / bufHorizon, 0.0, 1.0);
+        var displaySpan = _context.ResolveDisplaySpan?.Invoke(bufferDur) ?? bufferDur;
+        if (displaySpan < bufferDur)
+        {
+            displaySpan = bufferDur;
+        }
+
+        var fracNow = FlashbackThumbnailStripStore.PositionToTrackFraction(pos, bufferDur, displaySpan);
+        var fracHorizon = FlashbackThumbnailStripStore.PositionToTrackFraction(
+            posHorizon,
+            bufHorizon,
+            displaySpan > bufHorizon ? displaySpan : bufHorizon);
 
         StartLinearPlayheadExtrapolation(fracNow, fracHorizon, trackW, FlashbackPlayheadExtrapolationHorizon, explicitStart);
     }
@@ -1533,11 +1917,10 @@ internal sealed class FlashbackPlayheadMotionController
 
         _context.PlayheadTimeBorder.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
         var labelW = _context.PlayheadTimeBorder.DesiredSize.Width;
-        var labelX = Math.Clamp(x - labelW / 2, 0, Math.Max(0, trackWidth - labelW));
-
-        var lineX = (float)(x - 1);
-        var handleX = (float)(x - 5);
-        var labelTargetX = (float)labelX;
+        var handleW = GetPlayheadHandleWidth();
+        var lineX = (float)Math.Clamp(x - 0.5, 0, Math.Max(0, trackWidth - 1));
+        var handleX = (float)Math.Clamp(x - (handleW * 0.5), 0, Math.Max(0, trackWidth - handleW));
+        var labelTargetX = ComputePlayheadLabelX(x, labelW, handleW, trackWidth);
 
         if (_snapFlashbackPlayheadOnNextUpdate)
         {
@@ -1570,11 +1953,16 @@ internal sealed class FlashbackPlayheadMotionController
 
         _context.PlayheadTimeBorder.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
         var labelW = _context.PlayheadTimeBorder.DesiredSize.Width;
-        var labelStart = (float)Math.Clamp(startX - labelW / 2, 0, Math.Max(0, trackW - labelW));
-        var labelEnd = (float)Math.Clamp(endX - labelW / 2, 0, Math.Max(0, trackW - labelW));
+        var handleW = GetPlayheadHandleWidth();
+        var labelStart = ComputePlayheadLabelX(startX, labelW, handleW, trackW);
+        var labelEnd = ComputePlayheadLabelX(endX, labelW, handleW, trackW);
 
-        StartLinearKeyframe(_flashbackPlayheadVisual, (float)(startX - 1), (float)(endX - 1), duration, linear, explicitStart);
-        StartLinearKeyframe(_flashbackPlayheadHandleVisual, (float)(startX - 5), (float)(endX - 5), duration, linear, explicitStart);
+        var lineStart = (float)Math.Clamp(startX - 0.5, 0, Math.Max(0, trackW - 1));
+        var lineEnd = (float)Math.Clamp(endX - 0.5, 0, Math.Max(0, trackW - 1));
+        var handleStart = (float)Math.Clamp(startX - (handleW * 0.5), 0, Math.Max(0, trackW - handleW));
+        var handleEnd = (float)Math.Clamp(endX - (handleW * 0.5), 0, Math.Max(0, trackW - handleW));
+        StartLinearKeyframe(_flashbackPlayheadVisual, lineStart, lineEnd, duration, linear, explicitStart);
+        StartLinearKeyframe(_flashbackPlayheadHandleVisual, handleStart, handleEnd, duration, linear, explicitStart);
         StartLinearKeyframe(_flashbackPlayheadLabelVisual, labelStart, labelEnd, duration, linear, explicitStart);
     }
 
@@ -1591,13 +1979,36 @@ internal sealed class FlashbackPlayheadMotionController
     private void SnapPlayheadVisualsToFraction(double frac, double trackW)
     {
         var x = frac * trackW;
-        SnapFlashbackPlayheadX(_flashbackPlayheadVisual, (float)(x - 1));
-        SnapFlashbackPlayheadX(_flashbackPlayheadHandleVisual, (float)(x - 5));
+        var handleW = GetPlayheadHandleWidth();
+        var lineX = (float)Math.Clamp(x - 0.5, 0, Math.Max(0, trackW - 1));
+        var handleX = (float)Math.Clamp(x - (handleW * 0.5), 0, Math.Max(0, trackW - handleW));
+        SnapFlashbackPlayheadX(_flashbackPlayheadVisual, lineX);
+        SnapFlashbackPlayheadX(_flashbackPlayheadHandleVisual, handleX);
 
         _context.PlayheadTimeBorder.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
         var labelW = _context.PlayheadTimeBorder.DesiredSize.Width;
-        var labelX = (float)Math.Clamp(x - labelW / 2, 0, Math.Max(0, trackW - labelW));
+        var labelX = ComputePlayheadLabelX(x, labelW, handleW, trackW);
         SnapFlashbackPlayheadX(_flashbackPlayheadLabelVisual, labelX);
+    }
+
+    private double GetPlayheadHandleWidth()
+    {
+        var w = _context.PlayheadHandle.Width;
+        return double.IsFinite(w) && w > 0 ? w : 9.0;
+    }
+
+    private static float ComputePlayheadLabelX(double x, double labelW, double handleW, double trackW)
+    {
+        // Keep the timecode badge cleanly beside the crown rather than overlapping it at either edge.
+        const double gap = 4.0;
+        var rightOfHandle = x + (handleW * 0.5) + gap;
+        if (rightOfHandle + labelW <= trackW)
+        {
+            return (float)Math.Max(0, rightOfHandle);
+        }
+
+        var leftOfHandle = x - (handleW * 0.5) - gap - labelW;
+        return (float)Math.Clamp(leftOfHandle, 0, Math.Max(0, trackW - labelW));
     }
 
     private void AnimateFlashbackPlayheadX(Visual? visual, float targetX, CompositionEasingFunction? easing, TimeSpan duration)

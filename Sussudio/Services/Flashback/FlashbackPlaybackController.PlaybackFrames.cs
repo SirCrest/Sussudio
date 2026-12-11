@@ -645,7 +645,7 @@ internal sealed partial class FlashbackPlaybackController
             // Read the successor while the old segment's queued pictures still
             // cover its audio tail. No video frame is presented early.
             if (!TrySwitchToNextSegment(
-                    decoder, pacingStopwatch, _currentOpenFilePath, lastDecodedPts,
+                    decoder, null, pacingStopwatch, _currentOpenFilePath, lastDecodedPts,
                     SaturatingSubtract(lastDecodedPts, frozenValidStart), frozenValidStart,
                     ref fileOpen, cancellationToken, out var playbackContinues))
                 break;
@@ -797,6 +797,7 @@ internal sealed partial class FlashbackPlaybackController
                     decoder, prebufferedFrames, pacingStopwatch, frozenValidStart,
                     ref fileOpen, cancellationToken))
                 return false;
+            TopUpPlaybackAudioBufferIfLow(decoder, commandChannel, cancellationToken);
             if (!TryReadNextPlaybackFrame(decoder, prebufferedFrames, out var videoFrame, cancellationToken))
             {
                 return HandleEndOfSegment(decoder, commandChannel, pacingStopwatch, frozenValidStart, ref fileOpen, cancellationToken);
@@ -912,6 +913,7 @@ internal sealed partial class FlashbackPlaybackController
         // spinning in write-head waits until gapFromLive exceeds 2 s.
         if (TrySwitchToNextSegment(
                 decoder,
+                commandChannel,
                 pacingStopwatch,
                 currentOpenFilePath,
                 lastFrameAbsPts,
@@ -934,6 +936,7 @@ internal sealed partial class FlashbackPlaybackController
             {
                 return HandleActiveFmp4ReopenAtSegmentEdge(
                     decoder,
+                    commandChannel,
                     pacingStopwatch,
                     currentOpenFilePath,
                     pos,
@@ -963,6 +966,7 @@ internal sealed partial class FlashbackPlaybackController
 
     private bool TrySwitchToNextSegment(
         FlashbackDecoder decoder,
+        ChannelReader<PlaybackCommand>? commandChannel,
         Stopwatch pacingStopwatch,
         string? currentOpenFilePath,
         TimeSpan lastFrameAbsPts,
@@ -1060,6 +1064,10 @@ internal sealed partial class FlashbackPlaybackController
                 return true;
             }
             ResetPlaybackPtsCadenceBaseline();
+            if (commandChannel != null)
+            {
+                TopUpPlaybackAudioBufferIfLow(decoder, commandChannel, cancellationToken, lowWaterMs: 160.0, maxAdditionalStashedPackets: 32);
+            }
             pacingStopwatch.Restart();
             playbackContinues = true;
             return true;
@@ -1120,6 +1128,7 @@ internal sealed partial class FlashbackPlaybackController
 
     private bool HandleActiveFmp4ReopenAtSegmentEdge(
         FlashbackDecoder decoder,
+        ChannelReader<PlaybackCommand> commandChannel,
         Stopwatch pacingStopwatch,
         string currentOpenFilePath,
         TimeSpan playbackPosition,
@@ -1152,6 +1161,7 @@ internal sealed partial class FlashbackPlaybackController
                 return false;
             }
             RestoreAudioAfterFmp4Reopen(decoder, resumeTarget, preReopenLastAudioPts);
+            TopUpPlaybackAudioBufferIfLow(decoder, commandChannel, cancellationToken, lowWaterMs: 160.0, maxAdditionalStashedPackets: 32);
             pacingStopwatch.Restart();
             return true;
         }

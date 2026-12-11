@@ -59,16 +59,17 @@ internal sealed class RecordingButtonActionController
 internal sealed class RecordingButtonChromeControllerContext
 {
     public required Border RecordingGlowBorder { get; init; }
-    public required Storyboard RecordingGlowPulseStoryboard { get; init; }
+    public Storyboard? RecordingGlowPulseStoryboard { get; init; }
     public required Button RecordButton { get; init; }
     public required UIElement RecordButtonNormalContent { get; init; }
     public required ProgressRing RecordButtonStartingContent { get; init; }
     public required UIElement RecordButtonRecordingContent { get; init; }
+    public FrameworkElement? TitleBarRecordingPill { get; init; }
 }
 
 internal sealed class RecordingButtonChromeController
 {
-    private const double CollapsedRecordButtonWidth = 36;
+    private const double CollapsedRecordButtonWidth = 40;
     private readonly RecordingButtonChromeControllerContext _context;
 
     public RecordingButtonChromeController(RecordingButtonChromeControllerContext context)
@@ -78,16 +79,14 @@ internal sealed class RecordingButtonChromeController
 
     public void ApplyRecordingGlow(bool isRecording)
     {
-        if (isRecording)
+        if (_context.TitleBarRecordingPill != null)
         {
-            _context.RecordingGlowBorder.Opacity = 1.0;
-            _context.RecordingGlowPulseStoryboard.Begin();
+            _context.TitleBarRecordingPill.Visibility = isRecording ? Visibility.Visible : Visibility.Collapsed;
         }
-        else
-        {
-            _context.RecordingGlowPulseStoryboard.Stop();
-            _context.RecordingGlowBorder.Opacity = 0;
-        }
+
+        // Steady 2px crimson tally frame around the video while recording (no pulse).
+        _context.RecordingGlowPulseStoryboard?.Stop();
+        _context.RecordingGlowBorder.Opacity = isRecording ? 1.0 : 0.0;
     }
 
     public void ApplyRecordingButtonState(bool isRecording)
@@ -98,7 +97,7 @@ internal sealed class RecordingButtonChromeController
         {
             _context.RecordButtonNormalContent.Visibility = Visibility.Collapsed;
             _context.RecordButtonRecordingContent.Visibility = Visibility.Visible;
-            _context.RecordButton.Padding = new Thickness(12, 0, 12, 0);
+            _context.RecordButton.Padding = new Thickness(14, 0, 14, 0);
             _context.RecordButton.Width = double.NaN;
             _context.RecordButton.UpdateLayout();
             var targetWidth = _context.RecordButton.ActualWidth;
@@ -194,6 +193,7 @@ internal sealed class RecordingStatePresentationControllerContext
     public required Action RefreshHdrHintText { get; init; }
     public required Action UpdateDeviceApplyButtonState { get; init; }
     public required Action ApplyWindowTitle { get; init; }
+    public Action<bool>? UpdateRecordingStatsVisibility { get; init; }
 }
 
 internal sealed class RecordingStatePresentationController
@@ -251,6 +251,7 @@ internal sealed class RecordingStatePresentationController
         _context.UpdateDeviceApplyButtonState();
 
         _context.ApplyWindowTitle();
+        _context.UpdateRecordingStatsVisibility?.Invoke(isRecording);
     }
 
     public void HandleRecordingTransitioningChanged()

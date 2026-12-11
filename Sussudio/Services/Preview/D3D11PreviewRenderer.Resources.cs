@@ -1395,6 +1395,7 @@ internal sealed partial class D3D11PreviewRenderer
         DisposeProcessorInputResources();
         DisposeHdrInputResources();
         DisposeNv12ShaderResourceViews();
+        DisposeThumbnailVideoProcessor();
         _outputView?.Dispose();
         _outputView = null;
         _swapChainRTV?.Dispose();
@@ -1480,6 +1481,7 @@ internal sealed partial class D3D11PreviewRenderer
         // Keep every native owner intact until the panel acknowledges detach.
         UnbindSwapChainFromPanel();
         DisposeProcessorResources();
+        DisposeThumbnailResources();
         DisposeFrameCaptureStagingResources();
         DisposeInputTextureResources();
 

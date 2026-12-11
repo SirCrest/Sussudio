@@ -3,12 +3,15 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Numerics;
+using Microsoft.UI.Composition;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Animation;
 using Sussudio.ViewModels;
+using Windows.Foundation;
+using Windows.UI;
 
 namespace Sussudio.Controllers;
 
@@ -19,6 +22,8 @@ internal sealed class ControlBarAnimationControllerContext
 
 internal sealed class ControlBarAnimationController
 {
+    private static readonly TimeSpan PressDuration = TimeSpan.FromMilliseconds(90);
+    private static readonly TimeSpan ReleaseDuration = TimeSpan.FromMilliseconds(120);
     private readonly ControlBarAnimationControllerContext _context;
 
     public ControlBarAnimationController(ControlBarAnimationControllerContext context)
@@ -28,76 +33,40 @@ internal sealed class ControlBarAnimationController
 
     public void AttachHoverAnimations()
     {
+        // Standard buttons rely on crisp background-only visual states (no web-app hover scaling
+        // that blurs 16px glyphs). Only hero transport buttons receive subtle 0.97x tactile press.
         foreach (var button in _context.ControlBarButtons)
         {
-            var isHovered = false;
-            button.RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5);
-            button.RenderTransform = new ScaleTransform { ScaleX = 1, ScaleY = 1 };
-
-            button.PointerEntered += (_, _) =>
+            if (button.Name is not ("RecordButton" or "PreviewButton"))
             {
-                isHovered = true;
-                if (button.RenderTransform is ScaleTransform transform)
-                {
-                    AnimateScale(transform, 1.08, TimeSpan.FromMilliseconds(100));
-                }
-            };
+                continue;
+            }
 
-            button.PointerExited += (_, _) =>
-            {
-                isHovered = false;
-                if (button.RenderTransform is ScaleTransform transform)
-                {
-                    AnimateScale(transform, 1.0, TimeSpan.FromMilliseconds(100));
-                }
-            };
+            var visual = ElementCompositionPreview.GetElementVisual(button);
+            var compositor = visual.Compositor;
+            var centerExpr = compositor.CreateExpressionAnimation(
+                "Vector3(this.Target.Size.X * 0.5f, this.Target.Size.Y * 0.5f, 0.0f)");
+            visual.StartAnimation("CenterPoint", centerExpr);
 
-            button.PointerPressed += (_, _) =>
-            {
-                if (button.RenderTransform is ScaleTransform transform)
-                {
-                    AnimateScale(transform, 0.95, TimeSpan.FromMilliseconds(60));
-                }
-            };
-
-            button.PointerReleased += (_, _) =>
-            {
-                if (button.RenderTransform is ScaleTransform transform)
-                {
-                    AnimateScale(transform, isHovered ? 1.08 : 1.0, TimeSpan.FromMilliseconds(60));
-                }
-            };
+            button.AddHandler(UIElement.PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) =>
+                AnimateScale(visual, 0.97f, PressDuration)), handledEventsToo: true);
+            button.AddHandler(UIElement.PointerReleasedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) =>
+                AnimateScale(visual, 1.0f, ReleaseDuration)), handledEventsToo: true);
+            button.PointerExited += (_, _) => AnimateScale(visual, 1.0f, ReleaseDuration);
+            button.PointerCanceled += (_, _) => AnimateScale(visual, 1.0f, ReleaseDuration);
         }
     }
 
-    private static void AnimateScale(ScaleTransform target, double to, TimeSpan duration)
+    private static void AnimateScale(Visual visual, float to, TimeSpan duration)
     {
-        var easing = new CubicEase { EasingMode = EasingMode.EaseOut };
-
-        var scaleX = new DoubleAnimation
-        {
-            To = to,
-            Duration = new Duration(duration),
-            EasingFunction = easing,
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(scaleX, target);
-        Storyboard.SetTargetProperty(scaleX, "ScaleX");
-
-        var scaleY = new DoubleAnimation
-        {
-            To = to,
-            Duration = new Duration(duration),
-            EasingFunction = easing,
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(scaleY, target);
-        Storyboard.SetTargetProperty(scaleY, "ScaleY");
-
-        var storyboard = new Storyboard();
-        storyboard.Children.Add(scaleX);
-        storyboard.Children.Add(scaleY);
-        storyboard.Begin();
+        var compositor = visual.Compositor;
+        using var easing = compositor.CreateCubicBezierEasingFunction(
+            PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2);
+        using var anim = compositor.CreateVector3KeyFrameAnimation();
+        anim.InsertKeyFrame(1f, new Vector3(to, to, 1f), easing);
+        anim.Duration = duration;
+        anim.StopBehavior = AnimationStopBehavior.LeaveCurrentValue;
+        visual.StartAnimation("Scale", anim);
     }
 }
 
@@ -119,14 +88,9 @@ internal sealed class ShellElevationController
 
     public void Apply()
     {
-        var controlBarShadow = new ThemeShadow();
-        controlBarShadow.Receivers.Add(_context.SettingsOverlayPanel);
-        _context.ControlBarBorder.Shadow = controlBarShadow;
-        _context.ControlBarBorder.Translation = new Vector3(0, 0, 32);
-
-        var recordButtonShadow = new ThemeShadow();
-        _context.RecordButton.Shadow = recordButtonShadow;
-        _context.RecordButton.Translation = new Vector3(0, 0, 16);
+        // Docked matte graphite chrome uses clean surface contrast and 1px hairlines rather than
+        // ThemeShadow Z-translations (which also conflict with Composition Translation animations).
+        _ = _context;
     }
 }
 
@@ -165,30 +129,45 @@ internal sealed class ShellPropertyChangedController
 
 internal sealed class SettingsShelfControllerContext
 {
+    public required DispatcherQueue DispatcherQueue { get; init; }
     public required FrameworkElement SettingsOverlayPanel { get; init; }
+    public required FrameworkElement SettingsShelfSpacer { get; init; }
+    public required PreviewLayoutMotionController PreviewLayoutMotion { get; init; }
+    public Func<bool>? IsFullScreen { get; init; }
+    public FrameworkElement? SettingsActiveIndicator { get; init; }
+    public Button? SettingsToggleButton { get; init; }
 }
 
 internal sealed class SettingsShelfController
 {
+    private const float SlideOffsetY = 16f;
+    private static readonly TimeSpan OpenDuration = TimeSpan.FromMilliseconds(240);
+    private static readonly TimeSpan CloseDuration = TimeSpan.FromMilliseconds(170);
+    private static readonly SolidColorBrush ToggleActiveFill = new(Color.FromArgb(0xFF, 0x23, 0x25, 0x2A));
+    private static readonly SolidColorBrush ToggleIdleFill = new(Color.FromArgb(0x00, 0x00, 0x00, 0x00));
+
     private readonly SettingsShelfControllerContext _context;
+    private Visual? _panelVisual;
+    private Compositor? _compositor;
+    private CompositionScopedBatch? _activeBatch;
+    private TypedEventHandler<object, CompositionBatchCompletedEventArgs>? _completedHandler;
+    private DispatcherQueueTimer? _failsafeTimer;
+    private long _revision;
     private bool _isAnimating;
+    private bool? _targetVisible;
 
     public SettingsShelfController(SettingsShelfControllerContext context)
     {
         _context = context;
+        _context.SettingsOverlayPanel.SizeChanged += OnPanelSizeChanged;
     }
 
     public bool IsAnimating => _isAnimating;
 
-    public bool IsVisible => _context.SettingsOverlayPanel.Visibility == Visibility.Visible;
+    public bool IsVisible => _targetVisible ?? (_context.SettingsOverlayPanel.Visibility == Visibility.Visible);
 
     public void Toggle()
     {
-        if (_isAnimating)
-        {
-            return;
-        }
-
         if (IsVisible)
         {
             Hide();
@@ -201,11 +180,6 @@ internal sealed class SettingsShelfController
 
     public void ApplyVisibility(bool visible)
     {
-        if (_isAnimating)
-        {
-            return;
-        }
-
         if (visible == IsVisible)
         {
             return;
@@ -241,71 +215,259 @@ internal sealed class SettingsShelfController
         => Animate(show: false);
 
     public void ResetAnimationState()
-        => _isAnimating = false;
-
-    private void Animate(bool show)
     {
-        _isAnimating = true;
-        var durationMs = show ? 400 : 300;
-        var easing = new CubicEase { EasingMode = show ? EasingMode.EaseOut : EasingMode.EaseIn };
-        var duration = TimeSpan.FromMilliseconds(durationMs);
+        _revision++;
+        StopBatchAndAnimations();
+        _context.SettingsShelfSpacer.Height = 0;
+        _context.SettingsShelfSpacer.Visibility = Visibility.Collapsed;
+        ResetVisualToSettled(visible: _context.SettingsOverlayPanel.Visibility == Visibility.Visible);
+        UpdateActiveIndicator(_context.SettingsOverlayPanel.Visibility == Visibility.Visible);
+        _isAnimating = false;
+        _targetVisible = null;
+    }
 
-        double targetHeight;
-        if (show)
+    public void RestoreSpacerAfterFullScreen(bool visible)
+    {
+        if (visible)
         {
-            _context.SettingsOverlayPanel.Opacity = 0;
-            _context.SettingsOverlayPanel.Height = double.NaN;
-            _context.SettingsOverlayPanel.Visibility = Visibility.Visible;
-            _context.SettingsOverlayPanel.UpdateLayout();
-            targetHeight = _context.SettingsOverlayPanel.ActualHeight;
-            _context.SettingsOverlayPanel.Height = 0;
+            var height = MeasurePanelHeightWithMargin();
+            _context.SettingsShelfSpacer.Height = height;
+            _context.SettingsShelfSpacer.Visibility = height > 0 ? Visibility.Visible : Visibility.Collapsed;
+            ResetVisualToSettled(visible: true);
+            UpdateActiveIndicator(true);
         }
         else
         {
-            targetHeight = _context.SettingsOverlayPanel.ActualHeight;
-            _context.SettingsOverlayPanel.Height = targetHeight;
+            _context.SettingsShelfSpacer.Height = 0;
+            _context.SettingsShelfSpacer.Visibility = Visibility.Collapsed;
+            UpdateActiveIndicator(false);
+        }
+    }
+
+    private void Animate(bool show)
+    {
+        var currentlyVisible = _context.SettingsOverlayPanel.Visibility == Visibility.Visible;
+        if (!_isAnimating && currentlyVisible == show)
+        {
+            UpdateActiveIndicator(show);
+            return;
         }
 
-        var heightAnim = new DoubleAnimation
+        if (_isAnimating && _targetVisible == show)
         {
-            To = show ? targetHeight : 0,
-            Duration = duration,
-            EasingFunction = easing,
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(heightAnim, _context.SettingsOverlayPanel);
-        Storyboard.SetTargetProperty(heightAnim, "Height");
+            return;
+        }
 
-        var fade = new DoubleAnimation
-        {
-            From = show ? 0 : 1,
-            To = show ? 1 : 0,
-            Duration = duration,
-            EasingFunction = easing
-        };
-        Storyboard.SetTarget(fade, _context.SettingsOverlayPanel);
-        Storyboard.SetTargetProperty(fade, "Opacity");
+        EnsureVisual();
+        var revision = ++_revision;
+        var wasAnimating = _isAnimating;
+        StopBatchOnly();
+        _isAnimating = true;
+        _targetVisible = show;
+        UpdateActiveIndicator(show);
 
-        var storyboard = new Storyboard();
-        storyboard.Children.Add(heightAnim);
-        storyboard.Children.Add(fade);
-        storyboard.Completed += (_, _) =>
+        // Disable hit-testing immediately when hiding so a fading drawer can never eat clicks.
+        _context.SettingsOverlayPanel.IsHitTestVisible = show;
+        if (show)
         {
-            if (show)
+            _context.SettingsOverlayPanel.Visibility = Visibility.Visible;
+        }
+
+        var fullScreen = _context.IsFullScreen?.Invoke() ?? false;
+        var duration = show ? OpenDuration : CloseDuration;
+        var flipDuration = TimeSpan.FromMilliseconds(show ? 320 : 220);
+
+        if (!fullScreen)
+        {
+            var spacerHeight = show ? MeasurePanelHeightWithMargin() : 0.0;
+            _context.PreviewLayoutMotion.AnimateAroundLayoutChange(() =>
             {
-                _context.SettingsOverlayPanel.Height = double.NaN;
-                _context.SettingsOverlayPanel.Opacity = 1;
-            }
-            else
+                _context.SettingsShelfSpacer.Height = spacerHeight;
+                _context.SettingsShelfSpacer.Visibility = show && spacerHeight > 0
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+            }, flipDuration);
+        }
+
+        if (!_context.PreviewLayoutMotion.AnimationsEnabled)
+        {
+            ResetVisualToSettled(show);
+            if (!show)
             {
                 _context.SettingsOverlayPanel.Visibility = Visibility.Collapsed;
-                _context.SettingsOverlayPanel.Height = double.NaN;
-                _context.SettingsOverlayPanel.Opacity = 1;
             }
 
             _isAnimating = false;
-        };
-        storyboard.Begin();
+            _targetVisible = null;
+            return;
+        }
+
+        var visual = _panelVisual!;
+        var compositor = _compositor!;
+        using var easing = show
+            ? compositor.CreateCubicBezierEasingFunction(PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2)
+            : compositor.CreateCubicBezierEasingFunction(new Vector2(0.4f, 0f), new Vector2(1f, 1f));
+
+        using var translateAnim = compositor.CreateScalarKeyFrameAnimation();
+        if (!wasAnimating)
+        {
+            translateAnim.InsertKeyFrame(0f, show ? SlideOffsetY : 0f);
+        }
+
+        translateAnim.InsertKeyFrame(1f, show ? 0f : SlideOffsetY, easing);
+        translateAnim.Duration = duration;
+        translateAnim.StopBehavior = AnimationStopBehavior.LeaveCurrentValue;
+
+        using var opacityAnim = compositor.CreateScalarKeyFrameAnimation();
+        if (!wasAnimating)
+        {
+            opacityAnim.InsertKeyFrame(0f, show ? 0f : 1f);
+        }
+
+        opacityAnim.InsertKeyFrame(1f, show ? 1f : 0f, easing);
+        opacityAnim.Duration = duration;
+        opacityAnim.StopBehavior = AnimationStopBehavior.LeaveCurrentValue;
+
+        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+        _activeBatch = batch;
+        _completedHandler = (_, _) => _context.DispatcherQueue.TryEnqueue(() => CompleteAnimationIfCurrent(revision, show));
+        batch.Completed += _completedHandler;
+        visual.StartAnimation("Translation.Y", translateAnim);
+        visual.StartAnimation("Opacity", opacityAnim);
+        batch.End();
+
+        ArmFailsafeTimer(revision, show, duration);
+    }
+
+    private void CompleteAnimationIfCurrent(long revision, bool show)
+    {
+        if (revision != _revision)
+        {
+            return;
+        }
+
+        StopBatchOnly();
+        if (!show)
+        {
+            _context.SettingsOverlayPanel.Visibility = Visibility.Collapsed;
+            _context.SettingsOverlayPanel.IsHitTestVisible = false;
+            _context.SettingsShelfSpacer.Height = 0;
+            _context.SettingsShelfSpacer.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            _context.SettingsOverlayPanel.IsHitTestVisible = true;
+        }
+
+        ResetVisualToSettled(show);
+        _isAnimating = false;
+        _targetVisible = null;
+    }
+
+    private void ArmFailsafeTimer(long revision, bool show, TimeSpan duration)
+    {
+        _failsafeTimer?.Stop();
+        _failsafeTimer = _context.DispatcherQueue.CreateTimer();
+        _failsafeTimer.Interval = duration + TimeSpan.FromMilliseconds(140);
+        _failsafeTimer.IsRepeating = false;
+        _failsafeTimer.Tick += (_, _) => CompleteAnimationIfCurrent(revision, show);
+        _failsafeTimer.Start();
+    }
+
+    private void OnPanelSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_isAnimating ||
+            (_context.IsFullScreen?.Invoke() ?? false) ||
+            _context.SettingsOverlayPanel.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        var margin = _context.SettingsOverlayPanel.Margin;
+        var totalHeight = e.NewSize.Height + margin.Top + margin.Bottom;
+        if (totalHeight > 0 && Math.Abs(_context.SettingsShelfSpacer.Height - totalHeight) >= 1.0)
+        {
+            _context.SettingsShelfSpacer.Height = totalHeight;
+            _context.SettingsShelfSpacer.Visibility = Visibility.Visible;
+        }
+    }
+
+    private double MeasurePanelHeightWithMargin()
+    {
+        var panel = _context.SettingsOverlayPanel;
+        var availableWidth = panel.Parent is FrameworkElement parent && parent.ActualWidth > 0
+            ? parent.ActualWidth
+            : 1200.0;
+        panel.Measure(new Size(availableWidth, double.PositiveInfinity));
+        var desired = panel.DesiredSize.Height;
+        if (desired > 0)
+        {
+            return desired;
+        }
+
+        var margin = panel.Margin;
+        return Math.Max(0, panel.ActualHeight + margin.Top + margin.Bottom);
+    }
+
+    private void UpdateActiveIndicator(bool active)
+    {
+        if (_context.SettingsActiveIndicator != null)
+        {
+            _context.SettingsActiveIndicator.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        if (_context.SettingsToggleButton != null)
+        {
+            _context.SettingsToggleButton.Background = active ? ToggleActiveFill : ToggleIdleFill;
+        }
+    }
+
+    private void EnsureVisual()
+    {
+        if (_compositor != null)
+        {
+            return;
+        }
+
+        ElementCompositionPreview.SetIsTranslationEnabled(_context.SettingsOverlayPanel, true);
+        _panelVisual = ElementCompositionPreview.GetElementVisual(_context.SettingsOverlayPanel);
+        _compositor = _panelVisual.Compositor;
+    }
+
+    private void StopBatchOnly()
+    {
+        _failsafeTimer?.Stop();
+        _failsafeTimer = null;
+        if (_activeBatch != null)
+        {
+            if (_completedHandler != null)
+            {
+                _activeBatch.Completed -= _completedHandler;
+            }
+
+            _activeBatch.Dispose();
+            _activeBatch = null;
+            _completedHandler = null;
+        }
+    }
+
+    private void StopBatchAndAnimations()
+    {
+        StopBatchOnly();
+        _panelVisual?.StopAnimation("Translation.Y");
+        _panelVisual?.StopAnimation("Opacity");
+    }
+
+    private void ResetVisualToSettled(bool visible)
+    {
+        if (_panelVisual == null)
+        {
+            return;
+        }
+
+        _panelVisual.Properties.InsertVector3("Translation", Vector3.Zero);
+        _panelVisual.Opacity = visible ? 1f : 0f;
+        _context.SettingsOverlayPanel.Opacity = 1.0;
     }
 }
 
@@ -317,6 +479,9 @@ internal sealed class StatusStripPresentationControllerContext
     public required TextBlock DiskSpaceTextBlock { get; init; }
     public required TextBlock RecordingSizeTextBlock { get; init; }
     public required TextBlock RecordingBitrateTextBlock { get; init; }
+    public FrameworkElement? RecordingStatsPanel { get; init; }
+    public Border? StatusIndicatorDot { get; init; }
+    public Border? StatusPillBorder { get; init; }
 }
 
 internal readonly record struct StatusStripPresentationSnapshot(
@@ -331,6 +496,12 @@ internal readonly record struct StatusStripPresentationSnapshot(
 
 internal sealed class StatusStripPresentationController
 {
+    private static readonly SolidColorBrush StatusIdleDotBrush = new(Color.FromArgb(0xFF, 0x46, 0x48, 0x4D));
+    private static readonly SolidColorBrush StatusActiveDotBrush = new(Color.FromArgb(0xFF, 0x3D, 0xD6, 0x8C));
+    private static readonly SolidColorBrush StatusRecordDotBrush = new(Color.FromArgb(0xFF, 0xF2, 0x35, 0x3B));
+    private static readonly SolidColorBrush StatusWarnDotBrush = new(Color.FromArgb(0xFF, 0xF0, 0xB4, 0x3C));
+    private static readonly SolidColorBrush StatusErrorDotBrush = new(Color.FromArgb(0xFF, 0xF2, 0x35, 0x3B));
+
     private readonly StatusStripPresentationControllerContext _context;
 
     public StatusStripPresentationController(StatusStripPresentationControllerContext context)
@@ -341,12 +512,23 @@ internal sealed class StatusStripPresentationController
 
     public void ApplyInitial(StatusStripPresentationSnapshot snapshot)
     {
-        UpdateStatusText(snapshot.StatusText);
+        UpdateStatusText(snapshot.StatusText, snapshot.IsRecording);
         UpdateRecordingTime(snapshot.RecordingTime);
         UpdateDiskSpace(snapshot.DiskSpaceInfo);
         UpdateRecordingSize(snapshot.RecordingSizeInfo);
         UpdateRecordingBitrate(snapshot.RecordingBitrateInfo);
+        UpdateRecordingStatsVisibility(snapshot.IsRecording);
         UpdateDiskWarning(snapshot.IsDiskWarningActive);
+    }
+
+    public void UpdateRecordingStatsVisibility(bool isRecording)
+    {
+        if (_context.RecordingStatsPanel != null)
+        {
+            _context.RecordingStatsPanel.Visibility = isRecording
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
     }
 
     public static bool HandlesProperty(string? propertyName)
@@ -366,7 +548,7 @@ internal sealed class StatusStripPresentationController
         switch (propertyName)
         {
             case nameof(MainViewModel.StatusText):
-                UpdateStatusText(snapshot.StatusText);
+                UpdateStatusText(snapshot.StatusText, snapshot.IsRecording);
                 return true;
 
             case nameof(MainViewModel.RecordingTime):
@@ -403,10 +585,83 @@ internal sealed class StatusStripPresentationController
         }
     }
 
-    private void UpdateStatusText(string statusText)
+    private void UpdateStatusText(string statusText, bool isRecording)
     {
         _context.StatusTextBlock.Text = statusText;
+        _context.StatusTextBlock.Visibility = IsRoutineStatusChatter(statusText)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        UpdateStatusTone(statusText, isRecording);
         UpdateStatusToolTip();
+    }
+
+    private static bool IsRoutineStatusChatter(string? statusText)
+    {
+        if (string.IsNullOrWhiteSpace(statusText))
+        {
+            return true;
+        }
+
+        var trimmed = statusText.Trim();
+        return string.Equals(trimmed, "Ready", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "Preview started", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "Preview stopped", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "Preview starting...", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "Starting preview...", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "Stopping preview...", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "Recording", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "Recording...", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void UpdateStatusTone(string statusText, bool isRecording)
+    {
+        if (_context.StatusIndicatorDot == null && _context.StatusPillBorder == null)
+        {
+            return;
+        }
+
+        var text = statusText ?? string.Empty;
+        var isIdle = string.IsNullOrWhiteSpace(text) ||
+                     string.Equals(text, "Ready", StringComparison.OrdinalIgnoreCase);
+
+        SolidColorBrush dotBrush;
+        if (isRecording)
+        {
+            dotBrush = StatusRecordDotBrush;
+        }
+        else if (isIdle)
+        {
+            dotBrush = StatusIdleDotBrush;
+        }
+        else if (text.Contains("fail", StringComparison.OrdinalIgnoreCase) ||
+                 text.Contains("error", StringComparison.OrdinalIgnoreCase) ||
+                 text.Contains("unavailable", StringComparison.OrdinalIgnoreCase) ||
+                 text.Contains("timed out", StringComparison.OrdinalIgnoreCase))
+        {
+            dotBrush = StatusErrorDotBrush;
+        }
+        else if (text.Contains("warn", StringComparison.OrdinalIgnoreCase) ||
+                 text.Contains("cancel", StringComparison.OrdinalIgnoreCase) ||
+                 text.Contains("paused", StringComparison.OrdinalIgnoreCase) ||
+                 text.StartsWith("no ", StringComparison.OrdinalIgnoreCase) ||
+                 text.Contains(" no ", StringComparison.OrdinalIgnoreCase))
+        {
+            dotBrush = StatusWarnDotBrush;
+        }
+        else
+        {
+            dotBrush = StatusActiveDotBrush;
+        }
+
+        if (_context.StatusIndicatorDot != null)
+        {
+            _context.StatusIndicatorDot.Background = dotBrush;
+        }
+
+        if (_context.StatusPillBorder != null)
+        {
+            _context.StatusPillBorder.Opacity = isIdle ? 0.65 : 1.0;
+        }
     }
 
     // The status line is one ellipsis-trimmed row, so a long message is cut off. Offer the
@@ -674,6 +929,7 @@ internal sealed class LiveSignalInfoControllerContext
     public required TextBlock LiveResolutionTextBlock { get; init; }
     public required TextBlock LiveFrameRateTextBlock { get; init; }
     public required TextBlock LivePixelFormatTextBlock { get; init; }
+    public FrameworkElement? SignalDot { get; init; }
 }
 
 internal sealed class LiveSignalInfoController
@@ -798,73 +1054,65 @@ internal sealed class LiveSignalInfoController
         _hideDebounceTimer = null;
     }
 
+    private static readonly SolidColorBrush SignalLockedDotBrush = new(Color.FromArgb(0xFF, 0x3D, 0xD6, 0x8C));
+    private static readonly SolidColorBrush SignalIdleDotBrush = new(Color.FromArgb(0xFF, 0x46, 0x48, 0x4D));
+
     private void AnimateIn()
     {
-        _context.LiveSignalInfoPanel.Opacity = 0;
+        if (_context.SignalDot is Border dot)
+        {
+            dot.Background = SignalLockedDotBrush;
+        }
+        else if (_context.SignalDot is Microsoft.UI.Xaml.Shapes.Shape shape)
+        {
+            shape.Fill = SignalLockedDotBrush;
+        }
+
+        _context.LiveSignalInfoScale.ScaleX = 1.0;
+        _context.LiveSignalInfoScale.ScaleY = 1.0;
+        _context.LiveSignalInfoPanel.Opacity = 1.0;
         _context.LiveSignalInfoPanel.Visibility = Visibility.Visible;
 
-        var easing = new CubicEase { EasingMode = EasingMode.EaseOut };
-        var storyboard = new Storyboard();
-
-        var fade = new DoubleAnimation
-        {
-            From = 0,
-            To = 1,
-            Duration = TimeSpan.FromMilliseconds(450),
-            EasingFunction = easing,
-        };
-        Storyboard.SetTarget(fade, _context.LiveSignalInfoPanel);
-        Storyboard.SetTargetProperty(fade, "Opacity");
-        storyboard.Children.Add(fade);
-
-        var scaleX = new DoubleAnimation
-        {
-            From = 0.92,
-            To = 1.0,
-            Duration = TimeSpan.FromMilliseconds(450),
-            EasingFunction = easing,
-            EnableDependentAnimation = true,
-        };
-        Storyboard.SetTarget(scaleX, _context.LiveSignalInfoScale);
-        Storyboard.SetTargetProperty(scaleX, "ScaleX");
-        storyboard.Children.Add(scaleX);
-
-        var scaleY = new DoubleAnimation
-        {
-            From = 0.92,
-            To = 1.0,
-            Duration = TimeSpan.FromMilliseconds(450),
-            EasingFunction = easing,
-            EnableDependentAnimation = true,
-        };
-        Storyboard.SetTarget(scaleY, _context.LiveSignalInfoScale);
-        Storyboard.SetTargetProperty(scaleY, "ScaleY");
-        storyboard.Children.Add(scaleY);
-
-        storyboard.Begin();
+        var visual = ElementCompositionPreview.GetElementVisual(_context.LiveSignalInfoPanel);
+        var compositor = visual.Compositor;
+        using var easing = compositor.CreateCubicBezierEasingFunction(
+            PreviewLayoutMotionController.EaseOutExpoP1, PreviewLayoutMotionController.EaseOutExpoP2);
+        using var opacityAnim = compositor.CreateScalarKeyFrameAnimation();
+        opacityAnim.InsertKeyFrame(0f, 0f);
+        opacityAnim.InsertKeyFrame(1f, 1f, easing);
+        opacityAnim.Duration = TimeSpan.FromMilliseconds(180);
+        visual.StartAnimation("Opacity", opacityAnim);
     }
 
     private void AnimateOut()
     {
-        var easing = new CubicEase { EasingMode = EasingMode.EaseIn };
-        var storyboard = new Storyboard();
-
-        var fade = new DoubleAnimation
+        if (_context.SignalDot is Border dot)
         {
-            From = 1,
-            To = 0,
-            Duration = TimeSpan.FromMilliseconds(300),
-            EasingFunction = easing,
-        };
-        Storyboard.SetTarget(fade, _context.LiveSignalInfoPanel);
-        Storyboard.SetTargetProperty(fade, "Opacity");
-        storyboard.Children.Add(fade);
-
-        storyboard.Completed += (_, _) =>
+            dot.Background = SignalIdleDotBrush;
+        }
+        else if (_context.SignalDot is Microsoft.UI.Xaml.Shapes.Shape shape)
         {
-            _context.LiveSignalInfoPanel.Visibility = Visibility.Collapsed;
-        };
+            shape.Fill = SignalIdleDotBrush;
+        }
 
-        storyboard.Begin();
+        var visual = ElementCompositionPreview.GetElementVisual(_context.LiveSignalInfoPanel);
+        var compositor = visual.Compositor;
+        using var easing = compositor.CreateCubicBezierEasingFunction(
+            new Vector2(0.4f, 0f), new Vector2(1f, 1f));
+        using var opacityAnim = compositor.CreateScalarKeyFrameAnimation();
+        opacityAnim.InsertKeyFrame(1f, 0f, easing);
+        opacityAnim.Duration = TimeSpan.FromMilliseconds(130);
+
+        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+        batch.Completed += (_, _) => _context.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_visible)
+            {
+                _context.LiveSignalInfoPanel.Visibility = Visibility.Collapsed;
+                visual.Opacity = 1f;
+            }
+        });
+        visual.StartAnimation("Opacity", opacityAnim);
+        batch.End();
     }
 }

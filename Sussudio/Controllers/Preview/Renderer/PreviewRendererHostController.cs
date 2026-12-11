@@ -160,6 +160,9 @@ internal sealed class PreviewRendererHostController
     public void OnPanelSizeChanged(double width, double height, double scale)
         => _d3d11Renderer?.OnPanelSizeChanged(width, height, scale);
 
+    public void SetLayoutTransitionActive(bool active)
+        => _d3d11Renderer?.SetLayoutTransitionActive(active);
+
     public void SetHdrPassthroughEnabled(bool enabled)
         => _d3d11Renderer?.SetHdrPassthroughEnabled(enabled);
 
@@ -237,6 +240,7 @@ internal sealed class PreviewRendererHostController
 
         renderer.FirstFrameRendered -= OnD3DRendererFirstFrameRendered;
         renderer.RenderThreadFailed -= OnD3DRendererRenderThreadFailed;
+        renderer.SetThumbnailCaptureCallbacks(null, null);
         _context.GetPreviewSwapChainPanel().SizeChanged -= _context.PreviewSwapChainPanelSizeChangedHandler;
         _context.ViewModel.SetPreviewFrameSink(null);
         // Safe because CaptureService keeps its SharedD3DDeviceManager alive across reinits:
@@ -392,6 +396,7 @@ internal sealed class PreviewRendererHostController
         // itself, and its late callbacks reach no handler. Every caller detaches the frame sink next.
         renderer.FirstFrameRendered -= OnD3DRendererFirstFrameRendered;
         renderer.RenderThreadFailed -= OnD3DRendererRenderThreadFailed;
+        renderer.SetThumbnailCaptureCallbacks(null, null);
         var panel = _context.GetPreviewSwapChainPanel();
         panel.SizeChanged -= _context.PreviewSwapChainPanelSizeChangedHandler;
         _panelHeldByAbandonedRenderer = panel;
@@ -436,6 +441,9 @@ internal sealed class PreviewRendererHostController
         var renderer = new D3D11PreviewRenderer(_context.GetPreviewSwapChainPanel(), _context.DispatcherQueue);
         renderer.FirstFrameRendered += OnD3DRendererFirstFrameRendered;
         renderer.RenderThreadFailed += OnD3DRendererRenderThreadFailed;
+        renderer.SetThumbnailCaptureCallbacks(
+            _context.ViewModel.ResolveFlashbackThumbnailCaptureIntervalMs,
+            _context.ViewModel.SubmitLiveFlashbackThumbnail);
         _d3d11Renderer = renderer;
         return renderer;
     }

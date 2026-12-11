@@ -128,14 +128,20 @@ internal readonly record struct FlashbackBufferStatus(
     TimeSpan BufferDuration,
     TimeSpan FilledDuration,
     long DiskBytes,
-    bool IsDiskWarningActive)
+    bool IsDiskWarningActive,
+    TimeSpan ValidStartPts = default,
+    TimeSpan LatestPts = default,
+    string? SessionId = null)
 {
     public static FlashbackBufferStatus Inactive { get; } = new(
         false,
         TimeSpan.Zero,
         TimeSpan.Zero,
         0,
-        false);
+        false,
+        TimeSpan.Zero,
+        TimeSpan.Zero,
+        null);
 }
 
 /// <summary>
@@ -360,7 +366,10 @@ public sealed class CaptureSessionCoordinator : IDisposable, IAsyncDisposable
             bufferManager.Options.BufferDuration,
             bufferManager.BufferedDuration,
             _captureService.FlashbackDiskBytes,
-            bufferManager.IsDiskWarningActive);
+            bufferManager.IsDiskWarningActive,
+            bufferManager.ValidStartPts,
+            bufferManager.LatestPts,
+            bufferManager.SessionId);
     }
 
     internal FlashbackPlaybackSnapshot GetFlashbackPlaybackSnapshot()

@@ -1,9 +1,13 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Numerics;
 using System.Threading.Tasks;
+using Microsoft.UI.Composition;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Sussudio.Services.Runtime;
@@ -76,6 +80,7 @@ internal sealed class LaunchStartupController
 
 internal sealed class LaunchEntranceAnimationControllerContext
 {
+    public required DispatcherQueue DispatcherQueue { get; init; }
     public required UIElement SplashContent { get; init; }
     public required UIElement SplashOverlay { get; init; }
     public required ScaleTransform SplashScale { get; init; }
@@ -86,9 +91,10 @@ internal sealed class LaunchEntranceAnimationControllerContext
 
 internal sealed class LaunchEntranceAnimationController
 {
-    private const int SplashDismissDurationMs = 120;
+    private const int SplashDismissDurationMs = 140;
 
     private readonly LaunchEntranceAnimationControllerContext _context;
+    private DispatcherQueueTimer? _dismissFailsafeTimer;
     private bool _started;
     private bool _dismissed;
 
@@ -143,50 +149,50 @@ internal sealed class LaunchEntranceAnimationController
         StartupTiming.MarkOnce("splash_dismissed", $"reason={reason}");
         Logger.Log($"LAUNCH_SPLASH_DISMISSED reason={reason}");
 
-        var easing = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var overlayVisual = ElementCompositionPreview.GetElementVisual(_context.SplashOverlay);
+        var contentVisual = ElementCompositionPreview.GetElementVisual(_context.SplashContent);
+        var compositor = overlayVisual.Compositor;
         var duration = TimeSpan.FromMilliseconds(SplashDismissDurationMs);
 
-        var splashFade = new DoubleAnimation
-        {
-            From = _context.SplashOverlay.Opacity,
-            To = 0,
-            Duration = duration,
-            EasingFunction = easing
-        };
-        Storyboard.SetTarget(splashFade, _context.SplashOverlay);
-        Storyboard.SetTargetProperty(splashFade, "Opacity");
+        using var easeOut = compositor.CreateCubicBezierEasingFunction(
+            new Vector2(0.16f, 1f), new Vector2(0.3f, 1f));
 
-        var splashScaleX = new DoubleAnimation
-        {
-            From = 1.0,
-            To = 0.98,
-            Duration = duration,
-            EasingFunction = easing,
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(splashScaleX, _context.SplashScale);
-        Storyboard.SetTargetProperty(splashScaleX, "ScaleX");
+        var centerExpr = compositor.CreateExpressionAnimation(
+            "Vector3(this.Target.Size.X * 0.5f, this.Target.Size.Y * 0.5f, 0.0f)");
+        contentVisual.StartAnimation("CenterPoint", centerExpr);
 
-        var splashScaleY = new DoubleAnimation
-        {
-            From = 1.0,
-            To = 0.98,
-            Duration = duration,
-            EasingFunction = easing,
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(splashScaleY, _context.SplashScale);
-        Storyboard.SetTargetProperty(splashScaleY, "ScaleY");
+        using var fade = compositor.CreateScalarKeyFrameAnimation();
+        fade.InsertKeyFrame(0f, overlayVisual.Opacity);
+        fade.InsertKeyFrame(1f, 0f, easeOut);
+        fade.Duration = duration;
 
-        var storyboard = new Storyboard();
-        storyboard.Children.Add(splashFade);
-        storyboard.Children.Add(splashScaleX);
-        storyboard.Children.Add(splashScaleY);
-        storyboard.Completed += (_, _) =>
+        using var scale = compositor.CreateVector3KeyFrameAnimation();
+        scale.InsertKeyFrame(0f, Vector3.One);
+        scale.InsertKeyFrame(1f, new Vector3(0.975f, 0.975f, 1f), easeOut);
+        scale.Duration = duration;
+
+        void FinalizeCollapse()
         {
+            _dismissFailsafeTimer?.Stop();
+            _dismissFailsafeTimer = null;
             _context.SplashOverlay.Visibility = Visibility.Collapsed;
-        };
-        storyboard.Begin();
+            overlayVisual.StopAnimation("Opacity");
+            overlayVisual.Opacity = 1f;
+            contentVisual.StopAnimation("Scale");
+            contentVisual.Scale = Vector3.One;
+        }
+
+        _dismissFailsafeTimer = _context.DispatcherQueue.CreateTimer();
+        _dismissFailsafeTimer.Interval = TimeSpan.FromMilliseconds(SplashDismissDurationMs + 160);
+        _dismissFailsafeTimer.IsRepeating = false;
+        _dismissFailsafeTimer.Tick += (_, _) => FinalizeCollapse();
+        _dismissFailsafeTimer.Start();
+
+        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+        batch.Completed += (_, _) => _context.DispatcherQueue.TryEnqueue(FinalizeCollapse);
+        overlayVisual.StartAnimation("Opacity", fade);
+        contentVisual.StartAnimation("Scale", scale);
+        batch.End();
     }
 }
 
@@ -310,11 +316,11 @@ internal static class SplashLoadingPhraseCatalog
 {
     private static readonly string[] DefaultSplashLoadingPhrases =
     {
-        "Reticulating splines",
-        "Re-rounding corners",
-        "Warming the silicon",
-        "Calibrating HDR",
-        "Summoning Phil",
+        "Initializing capture pipeline",
+        "Preparing video surface",
+        "Syncing audio endpoints",
+        "Checking hardware encoders",
+        "Ready",
     };
 
     private static string[]? _cachedSplashPhrases;

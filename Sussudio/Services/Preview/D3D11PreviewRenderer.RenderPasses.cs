@@ -487,6 +487,8 @@ internal sealed partial class D3D11PreviewRenderer
                     throw NativeCallFailed("VideoProcessorBlt", bltResult);
                 }
 
+                TryCaptureVideoProcessorThumbnail(frame);
+
                 PresentAndTrackFrame(
                     frame,
                     "VideoProcessor",
@@ -583,6 +585,8 @@ internal sealed partial class D3D11PreviewRenderer
             {
                 EndGpuTiming(gpuTimingSlot);
             }
+
+            TryCaptureShaderThumbnail(_nv12PS, _nv12YSRV, _nv12UVSRV, frame.Width, frame.Height);
 
             _deviceContext.PSSetShaderResources(0, 2, _srvNullArray2);
 
@@ -712,6 +716,11 @@ internal sealed partial class D3D11PreviewRenderer
                 EndGpuTiming(gpuTimingSlot);
             }
 
+            if (_hdrTonemapPS != null)
+            {
+                TryCaptureShaderThumbnail(_hdrTonemapPS, hdrYPlaneSRV, hdrUVPlaneSRV, frame.Width, frame.Height);
+            }
+
             _deviceContext.PSSetShaderResources(0, 2, _srvNullArray2);
 
             var passthrough = ReferenceEquals(pixelShader, _hdrPassthroughPS);
@@ -759,6 +768,7 @@ internal sealed partial class D3D11PreviewRenderer
         }
 
         _frameLatencyTokenAcquired = false;
+        TryDrainPendingThumbnailReadback();
         NotifyFirstFrameRendered(firstFrameMessage);
 
         Interlocked.Increment(ref _framesRendered);

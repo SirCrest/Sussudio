@@ -231,8 +231,8 @@ internal sealed class AudioMeterController
 
         _audioMeterColorBrush = (LinearGradientBrush)_context.AudioMeterFill.Background;
 
-        SetupRoundedContentClip(_context.AudioMeterContent, 3f);
-        SetupRoundedContentClip(_context.MicMeterContent, 3f);
+        SetupRoundedContentClip(_context.AudioMeterContent, 2.5f);
+        SetupRoundedContentClip(_context.MicMeterContent, 2.5f);
     }
 
     public void AnimateTick()
@@ -311,11 +311,12 @@ internal sealed class AudioMeterController
                 _micMeterDisplayLevel = 0;
             }
 
-            var micTrackWidth = _context.MicMeterTrack.ActualWidth - 2;
+            var micTrackWidth = _context.MicMeterTrack.ActualWidth;
             if (micTrackWidth > 0)
             {
+                var micTrackHeight = _context.MicMeterTrack.ActualHeight > 0 ? _context.MicMeterTrack.ActualHeight : 5;
                 var micFillWidth = _micMeterDisplayLevel * micTrackWidth;
-                _context.MicMeterClip.Rect = new Windows.Foundation.Rect(0, 0, micFillWidth, 8);
+                _context.MicMeterClip.Rect = new Windows.Foundation.Rect(0, 0, micFillWidth, micTrackHeight);
             }
         }
         else if (_micMeterDisplayLevel != 0 || _micMeterTargetLevel != 0)

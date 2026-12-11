@@ -356,6 +356,22 @@ internal sealed class NativeWindowBootstrapController
         appWindow.Resize(new Windows.Graphics.SizeInt32(1950, 1450));
         appWindow.SetIcon("Assets\\AppIcon.ico");
 
+        window.ExtendsContentIntoTitleBar = true;
+        if (AppWindowTitleBar.IsCustomizationSupported())
+        {
+            // Do not set appWindow.TitleBar.ExtendsContentIntoTitleBar separately when
+            // Window.ExtendsContentIntoTitleBar + SetTitleBar are active; only style caption buttons.
+            var titleBar = appWindow.TitleBar;
+            titleBar.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
+            titleBar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+            titleBar.ButtonForegroundColor = Windows.UI.Color.FromArgb(0xFF, 0xA3, 0xA5, 0xAB);
+            titleBar.ButtonInactiveForegroundColor = Windows.UI.Color.FromArgb(0xFF, 0x46, 0x48, 0x4D);
+            titleBar.ButtonHoverBackgroundColor = Windows.UI.Color.FromArgb(0xFF, 0x23, 0x25, 0x2A);
+            titleBar.ButtonHoverForegroundColor = Windows.UI.Color.FromArgb(0xFF, 0xED, 0xEE, 0xF0);
+            titleBar.ButtonPressedBackgroundColor = Windows.UI.Color.FromArgb(0xFF, 0x18, 0x19, 0x1C);
+            titleBar.ButtonPressedForegroundColor = Windows.UI.Color.FromArgb(0xFF, 0xA3, 0xA5, 0xAB);
+        }
+
         return new NativeWindowBootstrapResult(hwnd, appWindow);
     }
 

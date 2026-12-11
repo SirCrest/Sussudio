@@ -14,6 +14,13 @@ namespace Sussudio.ViewModels;
 public partial class MainViewModel
 {
     private readonly BitrateSampleWindow _flashbackBitrateSamples = new(BitrateWindowMs);
+    private readonly FlashbackThumbnailStripStore _flashbackThumbnailStrip = new();
+    // Lock-free state read by the D3D11 render thread (120-240 Hz) so live thumbnail gating
+    // never touches FlashbackBufferManager._indexLock on the preview hot path.
+    // _liveThumbnailCaptureIntervalMs: > 0 = adaptive interval ms, 0 = prime at 750 ms, -1 = suppressed.
+    private int _flashbackEnabledFlag = 1;
+    private int _liveThumbnailCaptureIntervalMs;
+    private int _liveThumbnailCommitInFlight;
     private const int FlashbackCycleBeforeReinitializeTimeoutMs = 30000;
     private CancellationTokenSource? _exportCts;
     private readonly SemaphoreSlim _flashbackExportRequestGate = new(1, 1);
@@ -93,8 +100,11 @@ public partial class MainViewModel
 
     partial void OnIsFlashbackEnabledChanged(bool value)
     {
+        Volatile.Write(ref _flashbackEnabledFlag, value ? 1 : 0);
+        Volatile.Write(ref _liveThumbnailCaptureIntervalMs, value ? 0 : -1);
         if (!value)
         {
+            _flashbackThumbnailStrip?.Clear();
             IsFlashbackTimelineVisible = false;
             // A stale "not running" banner would be confusing once the user has
             // explicitly turned flashback off; the transient snap notice is left
@@ -411,6 +421,98 @@ public partial class MainViewModel
         _recordingSettingsController.OnSelectionChanged(RecordingSettingsChangeKind.EncoderParameters, "split encode");
     }
 
+    internal FlashbackThumbnailStripStore FlashbackThumbnailStrip => _flashbackThumbnailStrip;
+
+    internal FlashbackBufferStatus GetFlashbackBufferStatus()
+        => _sessionCoordinator.GetFlashbackBufferStatus();
+
+    /// <summary>
+    /// Accepts a downscaled BGRA8 preview thumbnail from the D3D11 preview renderer and
+    /// hands off Flashback coordinator/PTS lookup to the ThreadPool so the preview render
+    /// thread never contends on Flashback buffer locks (e.g. during segment purges).
+    /// </summary>
+    internal void SubmitLiveFlashbackThumbnail(int width, int height, byte[] bgraPixels)
+    {
+        if (Volatile.Read(ref _disposeState) != 0 || Volatile.Read(ref _flashbackEnabledFlag) == 0)
+        {
+            return;
+        }
+
+        // Single in-flight worker guard: drop cleanly if a prior commit is waiting on buffer I/O.
+        if (Interlocked.CompareExchange(ref _liveThumbnailCommitInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
+        if (!ThreadPool.QueueUserWorkItem(
+                static state => state.Self.CommitLiveFlashbackThumbnailOnWorker(state.Width, state.Height, state.Pixels),
+                (Self: this, Width: width, Height: height, Pixels: bgraPixels),
+                preferLocal: false))
+        {
+            Volatile.Write(ref _liveThumbnailCommitInFlight, 0);
+        }
+    }
+
+    private void CommitLiveFlashbackThumbnailOnWorker(int width, int height, byte[] bgraPixels)
+    {
+        try
+        {
+            if (Volatile.Read(ref _disposeState) != 0 || Volatile.Read(ref _flashbackEnabledFlag) == 0)
+            {
+                Volatile.Write(ref _liveThumbnailCaptureIntervalMs, -1);
+                return;
+            }
+
+            var status = _sessionCoordinator.GetFlashbackBufferStatus();
+            if (!status.IsActive || string.IsNullOrWhiteSpace(status.SessionId))
+            {
+                // Back off gently while Flashback is enabled but waiting for backend activation.
+                Volatile.Write(ref _liveThumbnailCaptureIntervalMs, 2000);
+                return;
+            }
+
+            var playback = _sessionCoordinator.GetFlashbackPlaybackSnapshot();
+            if (playback.IsActive && playback.State != FlashbackPlaybackState.Live)
+            {
+                Volatile.Write(ref _liveThumbnailCaptureIntervalMs, -1);
+                return;
+            }
+
+            _flashbackThumbnailStrip.SyncSession(status.SessionId, status.ValidStartPts, status.LatestPts);
+            _flashbackThumbnailStrip.AddSample(status.SessionId, status.LatestPts, width, height, bgraPixels);
+            _flashbackThumbnailStrip.PruneBefore(status.ValidStartPts);
+
+            var nextInterval = FlashbackThumbnailStripStore.ComputeCaptureIntervalMs(
+                status.FilledDuration,
+                status.BufferDuration);
+            Volatile.Write(ref _liveThumbnailCaptureIntervalMs, nextInterval);
+        }
+        catch (Exception)
+        {
+            // Best-effort UI enrichment: never propagate thumbnail failures.
+        }
+        finally
+        {
+            Volatile.Write(ref _liveThumbnailCommitInFlight, 0);
+        }
+    }
+
+    internal int ResolveFlashbackThumbnailCaptureIntervalMs()
+    {
+        if (Volatile.Read(ref _disposeState) != 0 || Volatile.Read(ref _flashbackEnabledFlag) == 0)
+        {
+            return 0;
+        }
+
+        var intervalMs = Volatile.Read(ref _liveThumbnailCaptureIntervalMs);
+        if (intervalMs < 0)
+        {
+            return 0;
+        }
+
+        return intervalMs > 0 ? intervalMs : 750;
+    }
+
     /// <summary>
     /// Updates flashback buffer status properties from the buffer manager.
     /// Called from a periodic timer on the UI thread.
@@ -430,9 +532,13 @@ public partial class MainViewModel
             FlashbackInPoint = null;
             FlashbackOutPoint = null;
             _flashbackBitrateSamples.Clear();
+            _flashbackThumbnailStrip?.Clear();
+            Volatile.Write(ref _liveThumbnailCaptureIntervalMs, IsFlashbackEnabled ? 2000 : -1);
 
             return;
         }
+
+        _flashbackThumbnailStrip?.SyncSession(bufferStatus.SessionId, bufferStatus.ValidStartPts, bufferStatus.LatestPts);
 
         // Re-attempt per poll tick: polling starts before the controller is
         // initialized (and the controller is rebuilt on backend cycles), so the
@@ -450,6 +556,11 @@ public partial class MainViewModel
         UpdateFlashbackBitrate();
 
         RefreshFlashbackPlaybackState();
+
+        var liveInterval = FlashbackState == FlashbackPlaybackState.Live && IsFlashbackEnabled
+            ? FlashbackThumbnailStripStore.ComputeCaptureIntervalMs(bufferStatus.FilledDuration, bufferStatus.BufferDuration)
+            : -1;
+        Volatile.Write(ref _liveThumbnailCaptureIntervalMs, liveInterval);
     }
 
     /// <summary>
@@ -469,11 +580,24 @@ public partial class MainViewModel
             FlashbackGapFromLive = playback.GapFromLive;
             FlashbackInPoint = playback.InPoint;
             FlashbackOutPoint = playback.OutPoint;
+
+            if (playback.State != FlashbackPlaybackState.Live)
+            {
+                Volatile.Write(ref _liveThumbnailCaptureIntervalMs, -1);
+            }
+            else if (Volatile.Read(ref _liveThumbnailCaptureIntervalMs) < 0 && IsFlashbackEnabled)
+            {
+                Volatile.Write(ref _liveThumbnailCaptureIntervalMs, 0);
+            }
         }
         else
         {
             if (FlashbackState != FlashbackPlaybackState.Live)
                 FlashbackState = FlashbackPlaybackState.Live;
+            if (Volatile.Read(ref _liveThumbnailCaptureIntervalMs) < 0 && IsFlashbackEnabled)
+            {
+                Volatile.Write(ref _liveThumbnailCaptureIntervalMs, 0);
+            }
         }
     }
 

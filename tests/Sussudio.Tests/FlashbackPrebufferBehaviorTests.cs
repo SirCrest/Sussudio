@@ -23,6 +23,31 @@ public sealed class FlashbackPrebufferBehaviorTests : IClassFixture<BundledRunti
 
     public FlashbackPrebufferBehaviorTests(BundledRuntime runtime) => _runtime = runtime;
 
+    [Theory]
+    [InlineData(0, 16, 128, 16)]
+    [InlineData(10, 16, 128, 26)]
+    [InlineData(16, 16, 128, 32)]
+    [InlineData(24, 16, 128, 40)]
+    [InlineData(120, 16, 128, 128)]
+    [InlineData(128, 16, 128, 0)]
+    [InlineData(130, 16, 128, 0)]
+    [InlineData(10, 0, 128, 0)]
+    public void AudioTopUpStashCeilingAddsAdditionalBudgetAboveExistingStash(
+        int existingStashCount,
+        int maxAdditional,
+        int maxTotal,
+        int expectedCeiling)
+    {
+        var controllerType = SussudioAssembly.Load().GetType("Sussudio.Services.Flashback.FlashbackPlaybackController", throwOnError: true)!;
+        var method = controllerType.GetMethod(
+            "ComputeAudioTopUpStashCeiling",
+            BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+
+        var ceiling = (int)method.Invoke(null, new object[] { existingStashCount, maxAdditional, maxTotal })!;
+
+        Assert.Equal(expectedCeiling, ceiling);
+    }
+
     [Fact]
     public void PrimingStashesPassedVideoPacketsAndFeedsThemBeforeTheDemuxer()
     {
