@@ -1883,7 +1883,9 @@ public partial class CaptureService
         _telemetryPollCts = cts;
         _telemetryPollTask = Task.Run(async () =>
         {
+            const int maxFirstFrameDeferTicks = 4;
             var sourceTelemetryTick = 0;
+            var deferredForFirstFrameTicks = 0;
             while (!cts.Token.IsCancellationRequested)
             {
                 try
@@ -1894,10 +1896,22 @@ public partial class CaptureService
                         break;
                     }
 
-                    if (Volatile.Read(ref _sourceTelemetryPollingRequested) &&
-                        sourceTelemetryTick++ % SourceTelemetryRefreshEveryTicks == 0)
+                    if (Volatile.Read(ref _sourceTelemetryPollingRequested))
                     {
-                        await RefreshSourceTelemetryAsync(cts.Token, generation, requirePollingDemand: true).ConfigureAwait(false);
+                        // Avoid issuing USB XU control transfers while the capture device is
+                        // still locking onto its first valid UVC frame; cap the defer window
+                        // so no-signal states still poll normally.
+                        var activeCapture = _videoPipeline.Capture;
+                        if (activeCapture != null &&
+                            !activeCapture.HasDeliveredValidVideoFrame &&
+                            deferredForFirstFrameTicks < maxFirstFrameDeferTicks)
+                        {
+                            deferredForFirstFrameTicks++;
+                        }
+                        else if (sourceTelemetryTick++ % SourceTelemetryRefreshEveryTicks == 0)
+                        {
+                            await RefreshSourceTelemetryAsync(cts.Token, generation, requirePollingDemand: true).ConfigureAwait(false);
+                        }
                     }
                 }
                 catch (OperationCanceledException)

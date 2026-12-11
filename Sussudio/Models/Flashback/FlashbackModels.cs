@@ -17,6 +17,13 @@ internal sealed record FlashbackBufferOptions
     public TimeSpan SegmentDuration { get; init; } = TimeSpan.FromMinutes(10);
 
     /// <summary>
+    /// When true, Initialize() creates the new session directory synchronously and runs
+    /// stale session cleanup / cache-budget enforcement asynchronously so startup does not
+    /// block on recursive temp-directory deletions.
+    /// </summary>
+    public bool DeferStartupHousekeeping { get; init; }
+
+    /// <summary>
     /// Test seam for the free-disk-space probe. When null (the production
     /// default), FlashbackBufferManager falls back to
     /// FlashbackStartupCacheCleanup.TryGetTempDriveAvailableFreeBytes against

@@ -371,7 +371,6 @@ internal sealed class PreviewButtonPresentationController
 
 internal sealed class PreviewFadeInControllerContext
 {
-    public required DispatcherQueue DispatcherQueue { get; init; }
     public required Func<D3D11PreviewRenderer?> GetRenderer { get; init; }
     public required Func<Task> AnimatePreviewInAsync { get; init; }
     public required Action StartPreviewAudioFadeIn { get; init; }
@@ -379,10 +378,7 @@ internal sealed class PreviewFadeInControllerContext
 
 internal sealed class PreviewFadeInController
 {
-    private const int PreviewFadeInFrameThreshold = 3;
-
     private readonly PreviewFadeInControllerContext _context;
-    private DispatcherQueueTimer? _timer;
 
     public PreviewFadeInController(PreviewFadeInControllerContext context)
     {
@@ -391,55 +387,17 @@ internal sealed class PreviewFadeInController
 
     public void Schedule()
     {
-        Stop();
-
-        var renderer = _context.GetRenderer();
-        if (renderer == null)
-        {
-            _timer = _context.DispatcherQueue.CreateTimer();
-            _timer.Interval = TimeSpan.FromMilliseconds(50);
-            _timer.IsRepeating = false;
-            _timer.Tick += (_, _) =>
-            {
-                Stop();
-                _ = _context.AnimatePreviewInAsync();
-                _context.StartPreviewAudioFadeIn();
-            };
-            _timer.Start();
-            return;
-        }
-
-        var baselineFrames = renderer.FramesRendered;
-        _timer = _context.DispatcherQueue.CreateTimer();
-        _timer.Interval = TimeSpan.FromMilliseconds(16);
-        _timer.IsRepeating = true;
-        _timer.Tick += (_, _) =>
-        {
-            var current = _context.GetRenderer();
-            if (current == null || current != renderer)
-            {
-                Stop();
-                _ = _context.AnimatePreviewInAsync();
-                _context.StartPreviewAudioFadeIn();
-                return;
-            }
-
-            var rendered = current.FramesRendered - baselineFrames;
-            if (rendered >= PreviewFadeInFrameThreshold)
-            {
-                Stop();
-                Logger.Log($"PREVIEW_FADE_IN_READY framesRendered={rendered} baseline={baselineFrames}");
-                _ = _context.AnimatePreviewInAsync();
-                _context.StartPreviewAudioFadeIn();
-            }
-        };
-        _timer.Start();
+        // ConfirmFirstVisual fires after SwapChain.Present succeeds on the first live frame,
+        // so reveal the surface and start audio fade-in immediately rather than polling for
+        // extra frames before showing the already-presented frame.
+        var framesRendered = _context.GetRenderer()?.FramesRendered ?? 0;
+        Logger.Log($"PREVIEW_FADE_IN_READY framesRendered={framesRendered} immediate=true");
+        _ = _context.AnimatePreviewInAsync();
+        _context.StartPreviewAudioFadeIn();
     }
 
     public void Stop()
     {
-        _timer?.Stop();
-        _timer = null;
     }
 }
 
@@ -450,6 +408,7 @@ internal sealed class PreviewTransitionAnimationControllerContext
     public required UIElement PreviewContentGrid { get; init; }
     public required ScaleTransform PreviewContentScale { get; init; }
     public required UIElement NoDevicePlaceholder { get; init; }
+    public required Func<bool> IsSplashActive { get; init; }
     public required Action StopPreviewFadeInTimer { get; init; }
     public required Action StartPreviewStartupOverlay { get; init; }
     public required Action StopPreviewStartupOverlay { get; init; }
@@ -470,7 +429,7 @@ internal sealed class PreviewTransitionAnimationController
         _context = context;
     }
 
-    public void AddPreviewShellEntranceAnimations(Storyboard storyboard, EasingFunctionBase easing, int beginMs, int durationMs)
+    private void AddPreviewShellEntranceAnimations(Storyboard storyboard, EasingFunctionBase easing, int beginMs, int durationMs)
     {
         var beginTime = TimeSpan.FromMilliseconds(beginMs);
         var duration = TimeSpan.FromMilliseconds(durationMs);
@@ -526,10 +485,23 @@ internal sealed class PreviewTransitionAnimationController
 
     public Task AnimatePreviewInAsync()
     {
-        _context.FadeInVideoFrameShadow(0, 400);
+        if (_context.IsSplashActive())
+        {
+            // During initial launch, SplashOverlay itself owns the reveal crossfade.
+            // Keep the live video at full opacity underneath so the splash dissolves directly
+            // onto live frames without a second staggered fade-in.
+            _context.PreviewBorder.Opacity = 1.0;
+            _context.PreviewBorderScale.ScaleX = 1.0;
+            _context.PreviewBorderScale.ScaleY = 1.0;
+            ResetPreviewContentTransform();
+            _context.FadeInVideoFrameShadow(0, 150);
+            return Task.CompletedTask;
+        }
+
+        _context.FadeInVideoFrameShadow(0, 200);
         return Task.WhenAll(
-            AnimatePreviewShellInAsync(350),
-            AnimatePreviewTransitionAsync(1.0, 1.0, 250, EasingMode.EaseOut));
+            AnimatePreviewShellInAsync(120),
+            AnimatePreviewTransitionAsync(1.0, 1.0, 120, EasingMode.EaseOut));
     }
 
     public Task AnimatePreviewShellInAsync(int durationMs)
@@ -553,6 +525,16 @@ internal sealed class PreviewTransitionAnimationController
     public void PrepareStartupPresentation()
     {
         _context.StopPreviewFadeInTimer();
+        if (_context.IsSplashActive())
+        {
+            // SplashOverlay covers the window during initial launch; collapse the placeholder
+            // synchronously and keep the preview surface ready for immediate first-frame reveal.
+            _context.NoDevicePlaceholder.Visibility = Visibility.Collapsed;
+            _context.NoDevicePlaceholder.Opacity = 1.0;
+            ResetPreviewContentTransform();
+            return;
+        }
+
         FadeOutElement(_context.NoDevicePlaceholder);
         _context.StartPreviewStartupOverlay();
         _context.PreviewContentGrid.Opacity = 0.0;
@@ -565,7 +547,17 @@ internal sealed class PreviewTransitionAnimationController
         _context.StopPreviewStartupOverlay();
         _context.StopPreviewFadeInTimer();
         ResetPreviewContentTransform();
-        _ = AnimatePreviewShellInAsync(300);
+        if (_context.IsSplashActive())
+        {
+            _context.PreviewBorder.Opacity = 1.0;
+            _context.PreviewBorderScale.ScaleX = 1.0;
+            _context.PreviewBorderScale.ScaleY = 1.0;
+            _context.NoDevicePlaceholder.Opacity = 1.0;
+            _context.NoDevicePlaceholder.Visibility = Visibility.Visible;
+            return;
+        }
+
+        _ = AnimatePreviewShellInAsync(150);
         FadeInElement(_context.NoDevicePlaceholder);
     }
 

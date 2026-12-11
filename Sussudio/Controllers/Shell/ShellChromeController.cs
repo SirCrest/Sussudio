@@ -26,8 +26,6 @@ internal sealed class ControlBarAnimationController
         _context = context;
     }
 
-    public IReadOnlyList<FrameworkElement> EntranceButtons => _context.ControlBarButtons;
-
     public void AttachHoverAnimations()
     {
         foreach (var button in _context.ControlBarButtons)

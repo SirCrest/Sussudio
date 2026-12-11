@@ -477,7 +477,7 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
             return;
         }
 
-        if (_nv12PS == null)
+        if (_nv12ShaderCompileFailed)
         {
             if (!_loggedNv12ShaderMissing)
             {
@@ -2744,6 +2744,7 @@ public readonly record struct PresentCadenceMetrics(
             return;
         }
 
+        StartupTiming.MarkOnce("first_frame_rendered");
         Logger.Log(message);
         if (!_dispatcherQueue.TryEnqueue(() => FirstFrameRendered?.Invoke()))
         {

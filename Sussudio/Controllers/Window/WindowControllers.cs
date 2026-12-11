@@ -9,6 +9,7 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Sussudio.Models;
 using Sussudio.Services.Automation;
+using Sussudio.Services.Capture;
 using Sussudio.Services.Contracts;
 using Sussudio.Services.Recording;
 using Sussudio.Services.Runtime;
@@ -26,6 +27,9 @@ internal sealed class WindowAutomationHostLifecycleController : IAsyncDisposable
     private readonly NamedPipeAutomationServer _pipeServer;
     private readonly bool _tokenRequired;
     private readonly string _pipeName;
+    private readonly object _lifecycleLock = new();
+    private Task? _startTask;
+    private bool _disposed;
     private int _started;
 
     public WindowAutomationHostLifecycleController(
@@ -67,21 +71,68 @@ internal sealed class WindowAutomationHostLifecycleController : IAsyncDisposable
             return;
         }
 
-        if (_pipeServer.Start())
+        lock (_lifecycleLock)
         {
-            _diagnosticsHub.Start();
-            Logger.Log(
-                $"Automation control ready on pipe '{_pipeName}' (token required={_tokenRequired}).");
+            if (_disposed)
+            {
+                return;
+            }
+
+            _startTask = Task.Run(StartCore);
         }
-        else
+    }
+
+    private void StartCore()
+    {
+        lock (_lifecycleLock)
         {
-            Logger.Log(
-                $"Automation control disabled on pipe '{_pipeName}' (token required={_tokenRequired}).");
+            if (_disposed)
+            {
+                return;
+            }
+        }
+
+        try
+        {
+            if (_pipeServer.Start())
+            {
+                _diagnosticsHub.Start();
+                Logger.Log(
+                    $"Automation control ready on pipe '{_pipeName}' (token required={_tokenRequired}).");
+            }
+            else
+            {
+                Logger.Log(
+                    $"Automation control disabled on pipe '{_pipeName}' (token required={_tokenRequired}).");
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"Automation startup failed on pipe '{_pipeName}': {ex.Message}");
         }
     }
 
     public async ValueTask DisposeAsync()
     {
+        Task? pendingStart;
+        lock (_lifecycleLock)
+        {
+            _disposed = true;
+            pendingStart = _startTask;
+        }
+
+        if (pendingStart != null)
+        {
+            try
+            {
+                await pendingStart.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Automation startup wait during shutdown failed: {ex.Message}");
+            }
+        }
+
         try
         {
             await _pipeServer.DisposeAsync();
@@ -331,6 +382,7 @@ internal sealed class NativeWindowBootstrapController
         {
             CancelPendingFirstFrameReveal();
             SetCloaked(hwnd, cloaked: false);
+            StartupTiming.MarkOnce("window_revealed");
         };
         _pendingFirstFrameReveal = revealOnFirstFrame;
         Microsoft.UI.Xaml.Media.CompositionTarget.Rendering += revealOnFirstFrame;
@@ -969,6 +1021,7 @@ internal sealed class WindowShutdownCleanupController
         await _context.DisposeAutomationHostAsync().ConfigureAwait(false);
 
         _context.DisposeNvmlMonitor();
+        CaptureService.DisposeUnconsumedPrewarmedSharedD3D();
 
         try
         {

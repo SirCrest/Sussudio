@@ -2091,7 +2091,7 @@
             <StackPanel x:Name="SplashContent"
                         HorizontalAlignment="Center" VerticalAlignment="Center"
                         Spacing="6"
-                        Opacity="0">
+                        Opacity="1">
                 <TextBlock Text="Sussudio"
                            FontSize="42"
                            FontWeight="Bold"

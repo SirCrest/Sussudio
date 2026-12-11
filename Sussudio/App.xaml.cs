@@ -4,6 +4,8 @@ using System.IO;
 using System.Reflection;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
+using Sussudio.Controllers;
+using Sussudio.Services.Capture;
 using Sussudio.Services.Performance;
 using Sussudio.Services.Runtime;
 
@@ -28,6 +30,7 @@ namespace Sussudio
                 logRoot = string.Empty;
             }
             Logger.Initialize(logRoot);
+            StartupTiming.MarkOnce("app_ctor_start");
             // Capture launch values before any automation command can change a knob; start the GC pause listener.
             TuningKnobs.CaptureLaunchValues();
             ProcessSensors.EnsureStarted();
@@ -36,10 +39,13 @@ namespace Sussudio
             UnhandledException += App_UnhandledException;
             AppDomain.CurrentDomain.UnhandledException += CurrentDomain_UnhandledException;
 
-            Logger.LogSystemInfo();
+            // System info (DXGI adapter enum + registry CPU probe) and 120+ MB FFmpeg DLL loading
+            // do not need to block MainWindow construction. Keep missing-runtime detection synchronous
+            // so a broken install still fails fast at startup.
+            _ = Task.Run(Logger.LogSystemInfo);
             try
             {
-                FfmpegRuntimeInit.EnsureInitialized(requireNativeRuntime: true);
+                FfmpegRuntimeInit.EnsureRuntimePresentAndStartBackgroundInit();
             }
             catch (Exception ex)
             {
@@ -52,6 +58,7 @@ namespace Sussudio
                 Logger.LogFatalBreadcrumb("FFMPEG_RUNTIME_MISSING_AT_STARTUP", ex);
                 throw;
             }
+            StartupTiming.MarkOnce("app_ctor_done");
         }
 
         private static bool IsRecoverableUnhandled(Exception ex)
@@ -199,6 +206,26 @@ namespace Sussudio
 
         protected override void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)
         {
+            StartupTiming.MarkOnce("on_launched_start");
+            // Kick off settings read, MF/WASAPI device discovery, SharedD3DDeviceManager
+            // creation, and splash phrase loading on worker threads so they overlap with
+            // XAML MainWindow construction.
+            SettingsService.BeginStartupPrewarm();
+            DeviceService.BeginStartupPrewarm();
+            CaptureService.BeginSharedD3DStartupPrewarm();
+            _ = Task.Run(SplashLoadingPhraseCatalog.Load);
+
+            _window = new MainWindow();
+            StartupTiming.MarkOnce("main_window_ctor_done");
+            _window.Activate();
+            StartupTiming.MarkOnce("window_activated");
+
+            _ = Task.Run(LogAppStartMetadata);
+            // WinAppSDK terminates the dispatcher thread once the last window closes, so no extra Exit call is needed here.
+        }
+
+        private static void LogAppStartMetadata()
+        {
             try
             {
                 var exePath = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName ?? "unknown";
@@ -229,10 +256,6 @@ namespace Sussudio
             {
                 Logger.Log($"Suppressed exception in App.OnLaunched startup logging: {ex.Message}");
             }
-
-            _window = new MainWindow();
-            _window.Activate();
-            // WinAppSDK terminates the dispatcher thread once the last window closes, so no extra Exit call is needed here.
         }
     }
 }

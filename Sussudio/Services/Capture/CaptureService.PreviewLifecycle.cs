@@ -80,7 +80,12 @@ public partial class CaptureService
                 transitionToken).ConfigureAwait(false);
 
             _isVideoPreviewActive = true;
+            StartupTiming.MarkOnce("preview_pipeline_started");
             StartTelemetryPoll();
+            if (_videoPipeline.Capture != null)
+            {
+                ScheduleDeferredFlashbackPreviewBackendStart(_videoPipeline.Capture, settings);
+            }
             StatusChanged?.Invoke(this, StatusMessages.PreviewStarted);
         }, cancellationToken, finishesRetainedCleanup: CaptureCleanupScope.PreviewPipeline);
 
@@ -104,6 +109,7 @@ public partial class CaptureService
             }
 
             transitionToken.ThrowIfCancellationRequested();
+            CancelDeferredFlashbackStartup();
 
             var commitStoppedState = false;
             Exception? stopFailure = null;
@@ -344,13 +350,14 @@ public partial class CaptureService
                 }
             }
 
-            // Start flashback AFTER all preview components are running.
-            // This eliminates the ~840ms A/V sync drift caused by WASAPI audio
-            // flowing before the source reader delivers its first video frame.
-            await EnsureFlashbackPreviewBackendAsync(unifiedVideoCapture, settings, transitionToken).ConfigureAwait(false);
+            // Flashback starts asynchronously right after StartVideoPreviewAsync returns
+            // (see ScheduleDeferredFlashbackPreviewBackendStart) so D3D11PreviewRenderer
+            // attaches immediately and displays the first capture frame without blocking
+            // ~1s on A/V readiness polling, temp cleanup, and NVENC open.
         }
         catch (Exception ex)
         {
+            CancelDeferredFlashbackStartup();
             Logger.Log($"Unified preview start failed: {ex.Message}");
             var previewStartRollbackToken = CancellationToken.None;
             // The rollback tears down a half-started preview pipeline. Cleanup stays pending from here to the
@@ -390,6 +397,7 @@ public partial class CaptureService
         CancellationToken transitionToken,
         bool purgeFlashbackSegments)
     {
+        CancelDeferredFlashbackStartup();
         MarkCleanupRequired(CaptureCleanupScope.PreviewPipeline);
         await StopPreviewRendererBeforeCaptureCleanupAsync(transitionToken).ConfigureAwait(false);
         _recordingBackend.ClearPendingLibAvDrainIfCompletedSuccessfully();

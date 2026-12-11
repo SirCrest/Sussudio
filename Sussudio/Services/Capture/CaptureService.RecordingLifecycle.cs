@@ -21,6 +21,7 @@ public partial class CaptureService
     // even after capture resources have been torn down.
     private string? _lastOutputPath;
     private readonly object _recordingOutcomeLock = new();
+    private long _recordingActivityGeneration;
     private string _lastFinalizeStatus = "None";
     private DateTimeOffset? _lastFinalizeUtc;
     private IReadOnlyList<string> _lastPreservedArtifacts = Array.Empty<string>();
@@ -44,16 +45,53 @@ public partial class CaptureService
     private long _recordingMicrophoneDiscontinuitiesFinal;
     private string? _activeRecordingRecoveryJournalPath;
 
-    internal RecordingFailureRecoveryState? RestoreLastRecordingFailure(string? outputDirectory)
+    internal long CaptureRecordingActivityGeneration()
     {
-        var recovery = RecordingFinalizationRecoveryArtifacts.TryLoadLatest(outputDirectory);
-        if (recovery == null)
+        if (_recordingOutcomeLock is { } outcomeLock)
         {
-            return null;
+            lock (outcomeLock)
+            {
+                return Interlocked.Read(ref _recordingActivityGeneration);
+            }
         }
+
+        return Interlocked.Read(ref _recordingActivityGeneration);
+    }
+
+    internal void NotifyRecordingActivityStarted()
+    {
+        if (_recordingOutcomeLock is { } outcomeLock)
+        {
+            lock (outcomeLock)
+            {
+                Interlocked.Increment(ref _recordingActivityGeneration);
+            }
+            return;
+        }
+
+        Interlocked.Increment(ref _recordingActivityGeneration);
+    }
+
+    internal bool TryApplyRestoredRecordingFailure(
+        RecordingFailureRecoveryState recovery,
+        long expectedRecordingActivityGeneration)
+    {
+        ArgumentNullException.ThrowIfNull(recovery);
 
         lock (_recordingOutcomeLock)
         {
+            var currentGeneration = Interlocked.Read(ref _recordingActivityGeneration);
+            if (currentGeneration != expectedRecordingActivityGeneration ||
+                _recordingLifecyclePhase != RecordingLifecyclePhase.Idle ||
+                _isRecording)
+            {
+                Logger.Log(
+                    "RECORDING_FAILURE_RECOVERY_SKIPPED_STALE " +
+                    $"expectedGen={expectedRecordingActivityGeneration} currentGen={currentGeneration} " +
+                    $"phase={_recordingLifecyclePhase} isRecording={_isRecording} marker='{recovery.MarkerPath}'");
+                return false;
+            }
+
             _lastOutputPath = recovery.OutputPath;
             _lastFinalizeStatus = recovery.Reason;
             _lastFinalizeUtc = recovery.RecordedUtc;
@@ -71,23 +109,25 @@ public partial class CaptureService
             _lastObservedRecordingTracks = Array.Empty<string>();
             _recordingFinalizationProgressStage = "Failed";
             _lastRecordingFinalizationProgressUtc = recovery.RecordedUtc;
-        }
 
-        lock (_recordingFailureTelemetryLock)
-        {
-            _lastRecordingEncodingFailed = true;
-            _lastRecordingEncodingFailureType = "RecoveredFinalizationFailure";
-            _lastRecordingEncodingFailureMessage = recovery.Reason;
+            lock (_recordingFailureTelemetryLock)
+            {
+                _lastRecordingEncodingFailed = true;
+                _lastRecordingEncodingFailureType = "RecoveredFinalizationFailure";
+                _lastRecordingEncodingFailureMessage = recovery.Reason;
+            }
         }
 
         Logger.Log(
             "RECORDING_FAILURE_RECOVERY_RESTORED " +
             $"marker='{recovery.MarkerPath}' output='{recovery.OutputPath}'");
-        return recovery;
+        return true;
     }
 
     public Task StartRecordingAsync(CaptureSettings settings, CancellationToken cancellationToken = default)
-        => RunTransitionAsync(CaptureSessionState.Recording, async transitionToken =>
+    {
+        NotifyRecordingActivityStarted();
+        return RunTransitionAsync(CaptureSessionState.Recording, async transitionToken =>
         {
             EnsureInitialized();
             if (_isRecording)
@@ -118,6 +158,19 @@ public partial class CaptureService
             {
                 await DisposeUnusableFlashbackRecordingBackendAsync(transitionToken).ConfigureAwait(false);
 
+                // If preview started Flashback asynchronously and the user hit Record before
+                // the deferred startup finished, complete Flashback backend startup now so
+                // recording still uses the Flashback backend as configured.
+                if (_flashbackEnabled &&
+                    _flashbackBackend.Sink == null &&
+                    _isVideoPreviewActive &&
+                    _videoPipeline.Capture != null)
+                {
+                    CancelDeferredFlashbackStartup();
+                    await EnsureFlashbackPreviewBackendAsync(_videoPipeline.Capture, settings, transitionToken)
+                        .ConfigureAwait(false);
+                }
+
                 if (_flashbackEnabled && _flashbackBackend.Sink != null)
                 {
                     await StartFlashbackRecordingAsync(settings, transitionToken, rollback).ConfigureAwait(false);
@@ -136,6 +189,7 @@ public partial class CaptureService
                 Volatile.Write(ref _recordingAudioStartInProgress, 0);
             }
         }, cancellationToken);
+    }
 
     // Public path used by normal recording-stop (UI Stop button, automation StopRecording).
     public Task StopRecordingAsync(CancellationToken cancellationToken = default)
@@ -671,6 +725,7 @@ public partial class CaptureService
         Volatile.Write(ref _recordingFaultAttributionActive, 1);
         lock (_recordingOutcomeLock)
         {
+            Interlocked.Increment(ref _recordingActivityGeneration);
             _recordingLifecyclePhase = RecordingLifecyclePhase.Recording;
             _lastFinalizeOutcome = RecordingFinalizeOutcome.None;
             _lastOutputPath = recordingContext.FinalOutputPath;
@@ -693,6 +748,7 @@ public partial class CaptureService
     {
         lock (_recordingOutcomeLock)
         {
+            Interlocked.Increment(ref _recordingActivityGeneration);
             _recordingLifecyclePhase = RecordingLifecyclePhase.Finalizing;
             _lastFinalizeOutcome = RecordingFinalizeOutcome.None;
             _lastFinalizeStatus = "Finalizing recording";
@@ -727,6 +783,7 @@ public partial class CaptureService
     {
         lock (_recordingOutcomeLock)
         {
+            Interlocked.Increment(ref _recordingActivityGeneration);
             if (updateOutputPath)
             {
                 _lastOutputPath = result.OutputPath;

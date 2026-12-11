@@ -143,8 +143,24 @@ public partial class MainViewModel
         Interlocked.Increment(ref _audioDeviceRefreshGeneration);
         ReplaceCollection(AudioInputDevices, selection.AvailableDevices);
         ReplaceCollection(MicrophoneDevices, selection.AvailableDevices);
-        SelectedAudioInputDevice = selection.SelectedAudioInputDevice;
-        SelectedMicrophoneDevice = selection.SelectedMicrophoneDevice;
+        // During initial startup scan, the video device is selected immediately afterward;
+        // suppress an intermediate settings write with SelectedDevice == null so startup
+        // does not redundantly rewrite settings.json twice on the UI thread.
+        var suppressIntermediateSave = SelectedDevice == null && videoDevices.Count > 0;
+        var previousLoadingSettings = _isLoadingSettings;
+        if (suppressIntermediateSave)
+        {
+            _isLoadingSettings = true;
+        }
+        try
+        {
+            SelectedAudioInputDevice = selection.SelectedAudioInputDevice;
+            SelectedMicrophoneDevice = selection.SelectedMicrophoneDevice;
+        }
+        finally
+        {
+            _isLoadingSettings = previousLoadingSettings;
+        }
 
         if (selection.ShouldLogSavedAudioFallback)
         {

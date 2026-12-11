@@ -679,15 +679,14 @@ internal sealed class FlashbackBufferManager : IDisposable
         var sessionDirectory = FlashbackSessionRecoveryScanner.BuildSessionDirectory(tempDirectory, sessionId);
         Directory.CreateDirectory(sessionDirectory);
 
-        // Startup housekeeping: drop orphaned export temp files, stale root
-        // segment files, stale session directories, and enforce the cache budget.
-        FlashbackExportOutputTransaction.CleanupOrphanedTempFiles(tempDirectory);
-        FlashbackStartupCacheCleanup.CleanupStaleRootSegmentFiles(tempDirectory);
-        FlashbackStartupCacheCleanup.CleanupStaleSessionDirectories(tempDirectory, sessionDirectory);
-        var cacheCleanup = FlashbackStartupSessionCacheBudget.CleanupSessionCacheBudget(
-            tempDirectory,
-            sessionDirectory,
-            FlashbackStartupSessionCacheBudget.CalculateStartupTempCacheBudgetBytes(_options.MaxDiskBytes));
+        var cacheBudgetBytes = FlashbackStartupSessionCacheBudget.CalculateStartupTempCacheBudgetBytes(_options.MaxDiskBytes);
+        FlashbackStartupSessionCacheBudget.StartupCacheCleanupResult? cacheCleanup = null;
+        if (!_options.DeferStartupHousekeeping)
+        {
+            // Startup housekeeping: drop orphaned export temp files, stale root
+            // segment files, stale session directories, and enforce the cache budget.
+            cacheCleanup = RunStartupHousekeeping(tempDirectory, sessionDirectory, cacheBudgetBytes);
+        }
 
         lock (_indexLock)
         {
@@ -705,11 +704,11 @@ internal sealed class FlashbackBufferManager : IDisposable
             Interlocked.Exchange(ref _validStartPtsTicks, 0);
             _totalDiskBytes = 0;
             _totalBytesWritten = 0;
-            Interlocked.Exchange(ref _startupCacheBudgetBytes, cacheCleanup.BudgetBytes);
-            Interlocked.Exchange(ref _startupCacheBytes, cacheCleanup.RemainingBytes);
-            Interlocked.Exchange(ref _startupCacheSessionCount, cacheCleanup.SessionCount);
-            Interlocked.Exchange(ref _startupCacheDeletedSessionCount, cacheCleanup.DeletedSessionCount);
-            Interlocked.Exchange(ref _startupCacheFreedBytes, cacheCleanup.FreedBytes);
+            Interlocked.Exchange(ref _startupCacheBudgetBytes, cacheCleanup?.BudgetBytes ?? cacheBudgetBytes);
+            Interlocked.Exchange(ref _startupCacheBytes, cacheCleanup?.RemainingBytes ?? 0);
+            Interlocked.Exchange(ref _startupCacheSessionCount, cacheCleanup?.SessionCount ?? 0);
+            Interlocked.Exchange(ref _startupCacheDeletedSessionCount, cacheCleanup?.DeletedSessionCount ?? 0);
+            Interlocked.Exchange(ref _startupCacheFreedBytes, cacheCleanup?.FreedBytes ?? 0);
             _recordingStartPts = TimeSpan.Zero;
             _recordingEndPts = TimeSpan.Zero;
             _previousActiveSegmentBytes = 0;
@@ -722,6 +721,53 @@ internal sealed class FlashbackBufferManager : IDisposable
 
             Logger.Log(
                 $"FLASHBACK_BUFFER_INIT session='{sessionId}' temp_dir='{tempDirectory}' session_dir='{sessionDirectory}'");
+        }
+
+        if (_options.DeferStartupHousekeeping)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(
+                static state => state.Manager.RunDeferredStartupHousekeeping(state.TempDirectory, state.SessionDirectory, state.CacheBudgetBytes),
+                (Manager: this, TempDirectory: tempDirectory, SessionDirectory: sessionDirectory, CacheBudgetBytes: cacheBudgetBytes),
+                preferLocal: false);
+        }
+    }
+
+    private static FlashbackStartupSessionCacheBudget.StartupCacheCleanupResult RunStartupHousekeeping(
+        string tempDirectory,
+        string sessionDirectory,
+        long cacheBudgetBytes)
+    {
+        FlashbackExportOutputTransaction.CleanupOrphanedTempFiles(tempDirectory);
+        FlashbackStartupCacheCleanup.CleanupStaleRootSegmentFiles(tempDirectory);
+        FlashbackStartupCacheCleanup.CleanupStaleSessionDirectories(tempDirectory, sessionDirectory);
+        return FlashbackStartupSessionCacheBudget.CleanupSessionCacheBudget(
+            tempDirectory,
+            sessionDirectory,
+            cacheBudgetBytes);
+    }
+
+    private void RunDeferredStartupHousekeeping(
+        string tempDirectory,
+        string sessionDirectory,
+        long cacheBudgetBytes)
+    {
+        try
+        {
+            var cacheCleanup = RunStartupHousekeeping(tempDirectory, sessionDirectory, cacheBudgetBytes);
+            if (_disposed)
+            {
+                return;
+            }
+
+            Interlocked.Exchange(ref _startupCacheBudgetBytes, cacheCleanup.BudgetBytes);
+            Interlocked.Exchange(ref _startupCacheBytes, cacheCleanup.RemainingBytes);
+            Interlocked.Exchange(ref _startupCacheSessionCount, cacheCleanup.SessionCount);
+            Interlocked.Exchange(ref _startupCacheDeletedSessionCount, cacheCleanup.DeletedSessionCount);
+            Interlocked.Exchange(ref _startupCacheFreedBytes, cacheCleanup.FreedBytes);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"FLASHBACK_STARTUP_HOUSEKEEPING_WARN type={ex.GetType().Name} msg='{ex.Message}'");
         }
     }
 

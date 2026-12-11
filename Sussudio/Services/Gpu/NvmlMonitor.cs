@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using Sussudio.Services.Performance;
 
 namespace Sussudio.Services.Gpu;
@@ -49,11 +50,16 @@ public enum NvmlPollingDemand
 // capture, preview, or recording.
 public sealed class NvmlMonitor : IDisposable
 {
-    private readonly bool _available;
-    private readonly IntPtr _device;
-    private readonly string? _gpuName;
-    private readonly Timer? _pollTimer;
+    private const int InitPending = 0;
+    private const int InitAvailable = 1;
+    private const int InitUnavailable = 2;
+
+    private int _initState;
+    private IntPtr _device;
+    private string? _gpuName;
+    private Timer? _pollTimer;
     private readonly int _pollIntervalMs;
+    private readonly Task _initTask;
     private NvmlSnapshot? _latestSnapshot;
     private int _pollInProgress;
     private readonly object _demandGate = new();
@@ -63,12 +69,26 @@ public sealed class NvmlMonitor : IDisposable
     public NvmlMonitor(int pollIntervalMs = 1000)
     {
         _pollIntervalMs = Math.Max(250, pollIntervalMs);
+        // Load nvml.dll and initialize NVML off the UI thread so MainWindow construction
+        // does not pay ~60-90 ms of synchronous NVIDIA driver initialization.
+        _initTask = Task.Run(InitializeNative);
+    }
+
+    private void InitializeNative()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            Volatile.Write(ref _initState, InitUnavailable);
+            return;
+        }
+
+        var nvmlInitialized = false;
         try
         {
             if (!TryLoadNativeLibrary())
             {
                 Logger.Log("NVML_MONITOR_INIT unavailable=true reason=nvml.dll_not_found");
-                _available = false;
+                Volatile.Write(ref _initState, InitUnavailable);
                 return;
             }
 
@@ -76,41 +96,69 @@ public sealed class NvmlMonitor : IDisposable
             if (initResult != NVML_SUCCESS)
             {
                 Logger.Log($"NVML_MONITOR_INIT unavailable=true reason=nvmlInit_failed code={initResult}");
-                _available = false;
+                Volatile.Write(ref _initState, InitUnavailable);
                 return;
             }
 
+            nvmlInitialized = true;
             var getDeviceResult = nvmlDeviceGetHandleByIndex_v2(0, out var device);
             if (getDeviceResult != NVML_SUCCESS)
             {
                 Logger.Log($"NVML_MONITOR_INIT unavailable=true reason=nvmlDeviceGetHandle_failed code={getDeviceResult}");
                 nvmlShutdown();
-                _available = false;
+                nvmlInitialized = false;
+                Volatile.Write(ref _initState, InitUnavailable);
                 return;
             }
 
-            _device = device;
-            _gpuName = GetDeviceName(device);
-            _available = true;
+            var gpuName = GetDeviceName(device);
+            var disposedDuringInit = false;
+            lock (_demandGate)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    disposedDuringInit = true;
+                }
+                else
+                {
+                    _device = device;
+                    _gpuName = gpuName;
+                    // Avoid polling synchronously during startup/GPU pipeline transitions.
+                    // NVML driver calls can raise corrupted-state access violations that
+                    // bypass managed catch blocks; keep polling serialized and delayed.
+                    // The timer stays parked until SetPollingDemand(..., true) arrives.
+                    _pollTimer = new Timer(Poll, null, Timeout.Infinite, Timeout.Infinite);
+                    Volatile.Write(ref _initState, InitAvailable);
+                    if (_pollingDemand != NvmlPollingDemand.None)
+                    {
+                        _pollTimer.Change(0, _pollIntervalMs);
+                    }
+                }
+            }
 
-            Logger.Log($"NVML_MONITOR_INIT available=true gpu='{_gpuName}'");
+            if (disposedDuringInit)
+            {
+                nvmlShutdown();
+                Volatile.Write(ref _initState, InitUnavailable);
+                return;
+            }
 
-            // Avoid polling synchronously during startup/GPU pipeline transitions.
-            // NVML driver calls can raise corrupted-state access violations that
-            // bypass managed catch blocks; keep polling serialized and delayed.
-            // The stats dock is the only consumer, so the timer stays parked until
-            // SetPollingDemand(true): ten driver calls per tick are not spent while
-            // nothing displays them.
-            _pollTimer = new Timer(Poll, null, Timeout.Infinite, Timeout.Infinite);
+            Logger.Log($"NVML_MONITOR_INIT available=true gpu='{gpuName}'");
         }
         catch (Exception ex)
         {
+            if (nvmlInitialized)
+            {
+                try { nvmlShutdown(); }
+                catch { /* best-effort cleanup after partial init failure */ }
+            }
+
             Logger.Log($"NVML_MONITOR_INIT unavailable=true reason=exception type={ex.GetType().Name} msg={ex.Message}");
-            _available = false;
+            Volatile.Write(ref _initState, InitUnavailable);
         }
     }
 
-    public bool IsAvailable => _available;
+    public bool IsAvailable => Volatile.Read(ref _initState) == InitAvailable;
 
     public NvmlSnapshot? GetLatestSnapshot() => Volatile.Read(ref _latestSnapshot);
 
@@ -135,7 +183,7 @@ public sealed class NvmlMonitor : IDisposable
     /// </summary>
     public bool SetPollingDemand(NvmlPollingDemand source, bool active)
     {
-        if (!_available || Volatile.Read(ref _disposed) != 0 || _pollTimer == null)
+        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _initState) == InitUnavailable)
         {
             return false;
         }
@@ -143,7 +191,7 @@ public sealed class NvmlMonitor : IDisposable
         NvmlPollingDemand next;
         lock (_demandGate)
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _initState) == InitUnavailable)
             {
                 return false;
             }
@@ -158,7 +206,7 @@ public sealed class NvmlMonitor : IDisposable
             _pollingDemand = next;
             var wasPolling = previous != NvmlPollingDemand.None;
             var polling = next != NvmlPollingDemand.None;
-            if (wasPolling != polling)
+            if (wasPolling != polling && _pollTimer != null)
             {
                 try
                 {
@@ -185,7 +233,7 @@ public sealed class NvmlMonitor : IDisposable
 
     private void Poll(object? state)
     {
-        if (!_available || Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref _initState) != InitAvailable || Volatile.Read(ref _disposed) != 0)
             return;
 
         if (Interlocked.Exchange(ref _pollInProgress, 1) != 0)
@@ -282,11 +330,16 @@ public sealed class NvmlMonitor : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
+        // Wait briefly for background initialization to finish so nvmlShutdown never
+        // races with an in-flight nvmlInit_v2 or device handle query.
+        var initDrained = _initTask.Wait(TimeSpan.FromSeconds(2));
+
         Timer? timer;
         lock (_demandGate)
         {
             _pollingDemand = NvmlPollingDemand.None;
             timer = _pollTimer;
+            _pollTimer = null;
         }
 
         var timerDrained = true;
@@ -313,15 +366,15 @@ public sealed class NvmlMonitor : IDisposable
             }
         }
 
-        if (_available)
+        if (Volatile.Read(ref _initState) == InitAvailable)
         {
-            if (timerDrained && Volatile.Read(ref _pollInProgress) == 0)
+            if (initDrained && timerDrained && Volatile.Read(ref _pollInProgress) == 0)
             {
                 nvmlShutdown();
             }
             else
             {
-                // Calling nvmlShutdown while a Poll() driver call is still in flight can
+                // Calling nvmlShutdown while a Poll() or init driver call is still in flight can
                 // trigger an uncatchable AccessViolationException in nvml.dll.
                 Logger.Log("NVML_MONITOR_SHUTDOWN_SKIPPED reason=poll_in_flight");
             }

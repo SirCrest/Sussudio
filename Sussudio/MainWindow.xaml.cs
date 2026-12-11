@@ -1422,16 +1422,9 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             SplashContent = SplashContent,
             SplashOverlay = SplashOverlay,
             SplashScale = SplashScale,
-            ControlBarBorder = ControlBarBorder,
-            StatsRow = StatsRow,
-            PreviewBorder = PreviewBorder,
-            PreviewBorderScale = PreviewBorderScale,
-            GetEntranceButtons = () => _controlBarAnimationController.EntranceButtons,
-            IsPreviewFirstVisualConfirmed = () => IsPreviewFirstVisualConfirmed,
             StartSplashLoadingPhrases = () => _splashLoadingPhraseController.Start(),
             StopSplashLoadingPhrases = () => _splashLoadingPhraseController.Stop(),
-            AddPreviewShellEntranceAnimations = AddPreviewShellEntranceAnimations,
-            FadeInControlBarShadow = () => FadeInControlBarShadow(delayMs: 400, durationMs: 500),
+            FadeInControlBarShadow = () => FadeInControlBarShadow(delayMs: 0, durationMs: 180),
         });
     }
 
@@ -1440,6 +1433,12 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
 
     private void PlaySplashAndEntrance()
         => _launchEntranceAnimationController.PlaySplashAndEntrance();
+
+    private bool IsLaunchSplashActive
+        => _launchEntranceAnimationController?.IsSplashActive == true;
+
+    private void DismissLaunchSplash(string reason)
+        => _launchEntranceAnimationController?.DismissSplash(reason);
 
     private void InitializeLaunchStartupController()
     {
@@ -1455,6 +1454,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             IsPreviewing = () => ViewModel.IsPreviewing,
             IsPreviewFirstVisualConfirmed = () => IsPreviewFirstVisualConfirmed,
             RevealPreviewUnavailablePlaceholder = RevealPreviewUnavailablePlaceholder,
+            DismissSplash = DismissLaunchSplash,
             StartAutomationHost = _automationHostLifecycleController.Start,
             PlaySplashAndEntrance = PlaySplashAndEntrance,
             Log = message => Logger.Log(message),
@@ -1467,8 +1467,14 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     private async Task InitializeViewModelForLaunchAsync()
     {
         await ViewModel.InitializeAsync();
-        RecordingRecoveryInfoBar.Message = ViewModel.RecoveredRecordingFailureMessage ?? string.Empty;
-        RecordingRecoveryInfoBar.IsOpen = !string.IsNullOrWhiteSpace(ViewModel.RecoveredRecordingFailurePath);
+        _ = RunUiEventHandlerAsync(async () =>
+        {
+            if (await ViewModel.RestoreLastRecordingFailureAsync())
+            {
+                RecordingRecoveryInfoBar.Message = ViewModel.RecoveredRecordingFailureMessage ?? string.Empty;
+                RecordingRecoveryInfoBar.IsOpen = !string.IsNullOrWhiteSpace(ViewModel.RecoveredRecordingFailurePath);
+            }
+        }, nameof(InitializeViewModelForLaunchAsync) + ".RecordingRecovery");
     }
 
     private void RecordingRecoveryOpenLocationButton_Click(object sender, RoutedEventArgs e)
@@ -1901,7 +1907,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             GetPreviewStartupAttemptLabel = () => _previewStartupSessionController.AttemptLabel,
             StartPreviewRendererAsync = _previewRendererHostController.StartAsync,
             IsPreviewFirstVisualConfirmed = () => _previewStartupSessionController.FirstVisualConfirmed,
-            RevealPreviewUnavailablePlaceholder = () => _previewTransitionAnimationController.RevealUnavailablePlaceholder(),
+            RevealPreviewUnavailablePlaceholder = RevealPreviewUnavailablePlaceholder,
             SchedulePreviewStartupFailureStop = reason => _previewStartupSessionController.ScheduleFailureStop(reason),
             ShowStopPreviewButtonPresentation = () => _previewButtonPresentationController.ShowStopPreview(),
             ShowStartPreviewButtonPresentation = () => _previewButtonPresentationController.ShowStartPreview(),
@@ -2091,7 +2097,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     {
         _previewFadeInController = new PreviewFadeInController(new PreviewFadeInControllerContext
         {
-            DispatcherQueue = _dispatcherQueue,
             GetRenderer = () => _previewRendererHostController.Renderer,
             AnimatePreviewInAsync = AnimatePreviewInAsync,
             StartPreviewAudioFadeIn = StartPreviewAudioFadeIn,
@@ -2127,6 +2132,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             PreviewContentGrid = PreviewContentGrid,
             PreviewContentScale = PreviewContentScale,
             NoDevicePlaceholder = NoDevicePlaceholder,
+            IsSplashActive = () => IsLaunchSplashActive,
             StopPreviewFadeInTimer = StopPreviewFadeInTimer,
             StartPreviewStartupOverlay = StartPreviewStartupOverlay,
             StopPreviewStartupOverlay = StopPreviewStartupOverlay,
@@ -2134,9 +2140,6 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             FadeInVideoFrameShadow = FadeInVideoFrameShadow,
         });
     }
-
-    private void AddPreviewShellEntranceAnimations(Storyboard storyboard, EasingFunctionBase easing, int beginMs, int durationMs)
-        => _previewTransitionAnimationController.AddPreviewShellEntranceAnimations(storyboard, easing, beginMs, durationMs);
 
     private void ResetPreviewContentTransform()
         => _previewTransitionAnimationController.ResetPreviewContentTransform();
@@ -2148,7 +2151,10 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         => _previewTransitionAnimationController.AnimatePreviewInAsync();
 
     private void RevealPreviewUnavailablePlaceholder()
-        => _previewTransitionAnimationController.RevealUnavailablePlaceholder();
+    {
+        _previewTransitionAnimationController.RevealUnavailablePlaceholder();
+        DismissLaunchSplash("preview-unavailable");
+    }
 
     // Shown only while the Flashback backend is buffering, which keeps capture open after preview
     // stops; enabled-but-idle Flashback (no device, never previewed, or a failed start) holds
@@ -2238,7 +2244,13 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         => _previewStartupSessionController.MarkRendererAttached(DateTimeOffset.UtcNow);
 
     private void ConfirmPreviewFirstVisual(string source)
-        => _previewStartupSessionController.ConfirmFirstVisual(source);
+    {
+        _previewStartupSessionController.ConfirmFirstVisual(source);
+        if (IsPreviewFirstVisualConfirmed)
+        {
+            DismissLaunchSplash("first-visual");
+        }
+    }
 
     private void ResetPreviewStartupTracking(bool keepRecoveryCount = false, bool preserveReinitAnimation = false)
         => _previewStartupSessionController.ResetStartupTracking(keepRecoveryCount, preserveReinitAnimation);
