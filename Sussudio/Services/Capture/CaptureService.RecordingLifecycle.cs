@@ -118,6 +118,19 @@ public partial class CaptureService
             {
                 await DisposeUnusableFlashbackRecordingBackendAsync(transitionToken).ConfigureAwait(false);
 
+                // If preview started Flashback asynchronously and the user hit Record before
+                // the deferred startup finished, complete Flashback backend startup now so
+                // recording still uses the Flashback backend as configured.
+                if (_flashbackEnabled &&
+                    _flashbackBackend.Sink == null &&
+                    _isVideoPreviewActive &&
+                    _videoPipeline.Capture != null)
+                {
+                    CancelDeferredFlashbackStartup();
+                    await EnsureFlashbackPreviewBackendAsync(_videoPipeline.Capture, settings, transitionToken)
+                        .ConfigureAwait(false);
+                }
+
                 if (_flashbackEnabled && _flashbackBackend.Sink != null)
                 {
                     await StartFlashbackRecordingAsync(settings, transitionToken, rollback).ConfigureAwait(false);

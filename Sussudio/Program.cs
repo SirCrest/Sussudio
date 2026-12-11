@@ -17,6 +17,7 @@ public static class Program
             return probeExitCode;
         }
 
+        StartupTiming.MarkProcessStart();
         return AppProcessStartup.RunAsSingleInstance(StartApplication);
     }
 

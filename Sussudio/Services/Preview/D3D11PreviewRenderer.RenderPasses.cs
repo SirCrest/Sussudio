@@ -66,7 +66,13 @@ internal sealed partial class D3D11PreviewRenderer
     {
         ApplySwapChainColorSpaceIfDirty();
 
-        if (frame.D3DTextureY != IntPtr.Zero && frame.D3DTextureUV != IntPtr.Zero && _nv12PS != null)
+        var hasNv12Planes = frame.D3DTextureY != IntPtr.Zero && frame.D3DTextureUV != IntPtr.Zero;
+        if (hasNv12Planes || frame.IsHdr)
+        {
+            EnsureTonemapShadersCompiled();
+        }
+
+        if (hasNv12Planes && _nv12PS != null)
         {
             Volatile.Write(ref _rendererMode, PreviewShaderSources.RendererModeNv12);
             RenderNv12WithShader(frame);

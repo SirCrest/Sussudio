@@ -333,8 +333,13 @@ internal sealed partial class D3D11PreviewRenderer
         _nv12LastUVPtr = IntPtr.Zero;
     }
 
+    private bool _tonemapShadersInitialized;
+    private volatile bool _nv12ShaderCompileFailed;
+
     private void DisposeShaderPipelineResources()
     {
+        _tonemapShadersInitialized = false;
+        _nv12ShaderCompileFailed = false;
         _linearSampler?.Dispose();
         _linearSampler = null;
         _viewportCB?.Dispose();
@@ -348,6 +353,17 @@ internal sealed partial class D3D11PreviewRenderer
         _hdrPassthroughPS = null;
         _fullscreenVS?.Dispose();
         _fullscreenVS = null;
+    }
+
+    private void EnsureTonemapShadersCompiled()
+    {
+        if (_tonemapShadersInitialized || _device == null)
+        {
+            return;
+        }
+
+        _tonemapShadersInitialized = true;
+        CompileTonemapShaders();
     }
 
     private unsafe void CompileTonemapShaders()
@@ -399,11 +415,14 @@ internal sealed partial class D3D11PreviewRenderer
                 {
                     _nv12PS = _device.CreatePixelShader(nv12Ptr, (nuint)nv12Bytecode.Length, null);
                 }
+
+                _nv12ShaderCompileFailed = false;
             }
             catch (Exception ex)
             {
                 _nv12PS?.Dispose();
                 _nv12PS = null;
+                _nv12ShaderCompileFailed = true;
                 Logger.Log($"D3D11_PREVIEW_NV12_SHADER_COMPILE_FAILED type={ex.GetType().Name} hr=0x{ex.HResult:X8} msg={ex.Message}");
             }
 
@@ -443,6 +462,7 @@ internal sealed partial class D3D11PreviewRenderer
             _linearSampler = null;
             _viewportCB?.Dispose();
             _viewportCB = null;
+            _nv12ShaderCompileFailed = true;
             Logger.Log($"D3D11_PREVIEW_HDR_SHADER_COMPILE_FAILED type={ex.GetType().Name} hr=0x{ex.HResult:X8} msg={ex.Message}");
         }
     }
@@ -652,7 +672,12 @@ internal sealed partial class D3D11PreviewRenderer
         ConfigureMediaPresentDuration();
         ApplyCompositionScaleTransform(swapChain);
         BindSwapChainToPanel(swapChain);
-        CompileTonemapShaders();
+        // SDR VideoProcessor rendering does not use HLSL shaders; skip ~40 ms of
+        // runtime D3DCompile on startup and compile lazily if HDR or NV12 shader paths run.
+        if (_configuredHdr)
+        {
+            EnsureTonemapShadersCompiled();
+        }
 
         Logger.Log($"D3D11_PREVIEW_DEVICE_CREATED featureLevel={featureLevel} shared={sharedDeviceAdopted}.");
         Logger.Log($"D3D11_PREVIEW_SWAPCHAIN_CREATED width={pixelWidth} height={pixelHeight} buffers={_swapChainBufferCount} renderQueue={_maxPendingFrames} sync={_presentSyncInterval} latency={_dxgiMaxFrameLatency} waitable={_waitableSwapChainEnabled}.");

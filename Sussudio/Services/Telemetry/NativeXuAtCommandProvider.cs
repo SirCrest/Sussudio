@@ -94,6 +94,114 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
     private const int CmdBitError = 0x93;
     private const int CmdHdr2SdrColorParam = 0x9B;
 
+    private const long StartupPrewarmMaxAgeMs = 5_000;
+    private static int _startupPrewarmStarted;
+    private static Task<StartupPrewarmEntry?>? _startupPrewarmTask;
+    private readonly bool _allowStartupPrewarmAdoption;
+
+    private sealed record StartupPrewarmEntry(
+        string DeviceId,
+        string InterfacePath,
+        int? NodeId,
+        NativeXuSnapshotCommandResults Cache,
+        SourceSignalTelemetrySnapshot Snapshot,
+        long CompletedTickMs);
+
+    public NativeXuAtCommandProvider()
+        : this(allowStartupPrewarmAdoption: true)
+    {
+    }
+
+    private NativeXuAtCommandProvider(bool allowStartupPrewarmAdoption)
+    {
+        _allowStartupPrewarmAdoption = allowStartupPrewarmAdoption;
+    }
+
+    internal static void BeginStartupPrewarm(CaptureDevice? device, Action<string>? onCompleted = null)
+    {
+        if (device == null ||
+            string.IsNullOrWhiteSpace(device.Id) ||
+            string.IsNullOrWhiteSpace(device.NativeXuInterfacePath) ||
+            !NativeXuDeviceSupport.TryGetSupported4kXIds(device, out _, out _))
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _startupPrewarmStarted, 1) != 0)
+        {
+            return;
+        }
+
+        var prewarmDevice = new CaptureDevice
+        {
+            Id = device.Id,
+            Name = device.Name,
+            NativeXuInterfacePath = device.NativeXuInterfacePath
+        };
+        _startupPrewarmTask = Task.Run(() => RunStartupPrewarmAsync(prewarmDevice, onCompleted));
+    }
+
+    private static async Task<StartupPrewarmEntry?> RunStartupPrewarmAsync(
+        CaptureDevice device,
+        Action<string>? onCompleted)
+    {
+        try
+        {
+            var provider = new NativeXuAtCommandProvider(allowStartupPrewarmAdoption: false);
+            var snapshot = await provider.ReadAsync(device, CancellationToken.None).ConfigureAwait(false);
+            var availabilityDetail = $"availability={snapshot.Availability}";
+            Logger.Log($"NATIVEXU_PREWARM_DONE {availabilityDetail}");
+            onCompleted?.Invoke(availabilityDetail);
+
+            var hasSignalCache = provider._hasInitialSignalRead &&
+                provider._rollingInterfacePath != null &&
+                provider._rollingNodeId.HasValue;
+            var summary = snapshot.DiagnosticSummary ?? string.Empty;
+            var isTerminalSignalState = snapshot.Availability == SourceTelemetryAvailability.Unavailable &&
+                (summary.StartsWith("nativexu-no-cable", StringComparison.Ordinal) ||
+                 summary.StartsWith("nativexu-signal-unstable", StringComparison.Ordinal));
+            if (!hasSignalCache && !isTerminalSignalState)
+            {
+                return null;
+            }
+
+            return new StartupPrewarmEntry(
+                DeviceId: device.Id,
+                InterfacePath: provider._rollingInterfacePath ?? device.NativeXuInterfacePath!,
+                NodeId: hasSignalCache ? provider._rollingNodeId : null,
+                Cache: hasSignalCache ? provider._cache : default,
+                Snapshot: snapshot,
+                CompletedTickMs: Environment.TickCount64);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"NATIVEXU_PREWARM_FAILED type={ex.GetType().Name} message={ex.Message}");
+            return null;
+        }
+    }
+
+    private bool TryAdoptStartupPrewarm(StartupPrewarmEntry? entry, CaptureDevice device, long nowTickMs)
+    {
+        if (entry == null ||
+            !string.Equals(entry.DeviceId, device.Id, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(entry.InterfacePath, device.NativeXuInterfacePath, StringComparison.OrdinalIgnoreCase) ||
+            nowTickMs - entry.CompletedTickMs > StartupPrewarmMaxAgeMs)
+        {
+            return false;
+        }
+
+        if (entry.NodeId.HasValue)
+        {
+            _rollingInterfacePath = entry.InterfacePath;
+            _rollingNodeId = entry.NodeId;
+            _cache = entry.Cache;
+            _hasInitialSignalRead = true;
+            _rollingGroup = 1;
+        }
+
+        return true;
+    }
+
     public async Task<SourceSignalTelemetrySnapshot> ReadAsync(
         CaptureDevice? device,
         CancellationToken cancellationToken = default)
@@ -114,6 +222,20 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
             return SourceSignalTelemetrySnapshot.CreateUnavailable(
                 "nativexu-interface-ambiguous",
                 "Selected capture device has no resolved native XU interface path.");
+        }
+
+        if (_allowStartupPrewarmAdoption && !_hasInitialSignalRead)
+        {
+            var prewarmTask = Interlocked.Exchange(ref _startupPrewarmTask, null);
+            if (prewarmTask != null)
+            {
+                var prewarmed = await prewarmTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (TryAdoptStartupPrewarm(prewarmed, device, Environment.TickCount64))
+                {
+                    Logger.Log("NATIVEXU_PREWARM_HIT");
+                    return prewarmed!.Snapshot;
+                }
+            }
         }
 
         var gateAcquired = false;
@@ -322,7 +444,7 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
     //          CustomerVersion, RescueVersion, Vtem, BitError, RawTiming
     private int _rollingGroup;
     private const int RollingGroupCount = 6;
-    private bool _hasCompletedFullCycle;
+    private bool _hasInitialSignalRead;
 
     private NativeXuSnapshotCommandResults _cache;
     private string? _rollingInterfacePath;
@@ -330,8 +452,9 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
 
     /// <summary>
     /// Rolling poll: fires gates + one rotating command group per call,
-    /// caching results. First call fires all commands. Subsequent calls
-    /// fire only the current group and build the snapshot from cache.
+    /// caching results. First call fires only Group 0 (signal dimensions,
+    /// frame rate, AVI/HDR metadata) so startup is not blocked by ~1.3 s
+    /// of diagnostic AT commands; subsequent ticks backfill Groups 1-5.
     /// </summary>
     private NodeReadAttempt TryReadRolling(
         SafeFileHandle handle,
@@ -344,8 +467,9 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
         {
             _rollingInterfacePath = interfacePath;
             _rollingNodeId = nodeId;
-            _hasCompletedFullCycle = false;
+            _hasInitialSignalRead = false;
             _rollingGroup = 0;
+            _cache = default;
         }
 
         var cable = SendRollingCommand(handle, nodeId, "CableConnect", CmdCableConnect, cancellationToken);
@@ -357,7 +481,8 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
         if (TryReadInt32(cable.Response, out var cableState) && cableState == 0)
         {
             Logger.Log($"NATIVEXU_SIGNAL_UNAVAILABLE path='{interfacePath}' node={nodeId} reason=no-cable");
-            _hasCompletedFullCycle = false;
+            _hasInitialSignalRead = false;
+            _cache = default;
             return CreateUnavailableNodeResult(interfacePath, "nativexu-no-cable");
         }
 
@@ -370,15 +495,17 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
         if (TryReadInt32(videoStable.Response, out var stableValue) && stableValue == 0)
         {
             Logger.Log($"NATIVEXU_SIGNAL_UNAVAILABLE path='{interfacePath}' node={nodeId} reason=signal-unstable");
-            _hasCompletedFullCycle = false;
+            _hasInitialSignalRead = false;
+            _cache = default;
             return CreateUnavailableNodeResult(interfacePath, "nativexu-signal-unstable");
         }
 
-        if (!_hasCompletedFullCycle)
+        if (!_hasInitialSignalRead)
         {
-            PopulateInitialRollingCache(handle, nodeId, cancellationToken);
-            _hasCompletedFullCycle = true;
-            _rollingGroup = 0;
+            _cache = default;
+            RefreshRollingGroup(handle, nodeId, 0, cancellationToken);
+            _hasInitialSignalRead = true;
+            _rollingGroup = 1;
         }
         else
         {
@@ -398,17 +525,6 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
     {
         cancellationToken.ThrowIfCancellationRequested();
         return SendAtCommand(handle, nodeId, name, commandCode);
-    }
-
-    private void PopulateInitialRollingCache(
-        SafeFileHandle handle,
-        int nodeId,
-        CancellationToken cancellationToken)
-    {
-        for (var group = 0; group < RollingGroupCount; group++)
-        {
-            RefreshRollingGroup(handle, nodeId, group, cancellationToken);
-        }
     }
 
     private void RefreshRollingGroup(
@@ -1274,6 +1390,11 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
         AtCommandResult result,
         Func<byte[], (string Value, string? RawValue)> formatter)
     {
+        if (result.Name == null)
+        {
+            return;
+        }
+
         if (!result.Success || result.Response.Length == 0)
         {
             details.Add(new SourceTelemetryDetailEntry(group, label, "Unavailable", result.FailureStage));

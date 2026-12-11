@@ -435,6 +435,7 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
             await RefreshSourceTelemetryAsync(transitionToken).ConfigureAwait(false);
             TryCorrectFrameRateFromTelemetry();
             _isInitialized = true;
+            StartupTiming.MarkOnce("capture_initialized");
             StatusChanged?.Invoke(this, StatusMessages.DeviceReady);
         }, cancellationToken, finishesRetainedCleanup: CaptureCleanupScope.FullCapture);
 
@@ -496,6 +497,96 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
         EnterDisposedState();
     }
 
+    private static int _sharedD3DStartupPrewarmStarted;
+    private static Task<SharedD3DDeviceManager?>? _prewarmedSharedD3DManagerTask;
+
+    internal static void BeginSharedD3DStartupPrewarm()
+    {
+        if (Interlocked.Exchange(ref _sharedD3DStartupPrewarmStarted, 1) != 0)
+        {
+            return;
+        }
+
+        _prewarmedSharedD3DManagerTask = Task.Run<SharedD3DDeviceManager?>(() =>
+        {
+            try
+            {
+                var manager = new SharedD3DDeviceManager();
+                StartupTiming.MarkOnce("prewarm_shared_d3d_done");
+                return manager;
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"STARTUP_PREWARM_D3D_WARN type={ex.GetType().Name} msg='{ex.Message}'");
+                return null;
+            }
+        });
+    }
+
+    internal static void DisposeUnconsumedPrewarmedSharedD3D()
+    {
+        var task = Interlocked.Exchange(ref _prewarmedSharedD3DManagerTask, null);
+        if (task == null)
+        {
+            return;
+        }
+
+        if (task.IsCompleted)
+        {
+            DisposePrewarmedSharedD3DResult(task);
+            return;
+        }
+
+        _ = task.ContinueWith(
+            static completed => DisposePrewarmedSharedD3DResult(completed),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private static SharedD3DDeviceManager? TryTakePrewarmedSharedD3DManager()
+    {
+        var task = Interlocked.Exchange(ref _prewarmedSharedD3DManagerTask, null);
+        if (task == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var manager = task.GetAwaiter().GetResult();
+            if (manager != null && manager.IsDeviceRemoved)
+            {
+                manager.Dispose();
+                return null;
+            }
+
+            return manager;
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"STARTUP_PREWARM_D3D_TAKE_WARN type={ex.GetType().Name} msg='{ex.Message}'");
+            return null;
+        }
+    }
+
+    private static void DisposePrewarmedSharedD3DResult(Task<SharedD3DDeviceManager?> task)
+    {
+        if (!task.IsCompletedSuccessfully)
+        {
+            return;
+        }
+
+        try
+        {
+            task.Result?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"STARTUP_PREWARM_D3D_DISPOSE_WARN type={ex.GetType().Name} msg='{ex.Message}'");
+        }
+    }
+
     // Reuses one hardware D3D11 device + IMFDXGIDeviceManager across preview reinits
     // and recording sessions so mode switches do not allocate and abandon a fresh
     // driver context (~350-550 MB + ~16 threads) on every format transition.
@@ -516,7 +607,7 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
                 _sharedD3DManager = null;
             }
 
-            _sharedD3DManager = new SharedD3DDeviceManager();
+            _sharedD3DManager = TryTakePrewarmedSharedD3DManager() ?? new SharedD3DDeviceManager();
             return _sharedD3DManager;
         }
     }
@@ -616,6 +707,7 @@ public partial class CaptureService : IDisposable, IAsyncDisposable
 
     private async Task CleanupCoreAsync(CancellationToken transitionToken)
     {
+        CancelDeferredFlashbackStartup();
         MarkCleanupRequired(CaptureCleanupScope.FullCapture);
         // Recording finalization can release capture too, so the renderer must
         // acknowledge its stop before any cleanup helper receives ownership.

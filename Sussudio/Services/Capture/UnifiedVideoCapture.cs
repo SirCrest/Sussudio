@@ -64,6 +64,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
     private string _nativeInputFormat = "unknown";
     private string _negotiatedFormat = "unknown";
     private long _videoFramesArrived;
+    private long _validVideoFramesDelivered;
     private long _videoFramesDropped;
     private long _livePreviewPresentId;
     private long _videoFramesWrittenToSink;
@@ -96,6 +97,8 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
     public string NativeInputFormat => Volatile.Read(ref _nativeInputFormat);
     public string NegotiatedFormat => Volatile.Read(ref _negotiatedFormat);
     public long VideoFramesArrived => Interlocked.Read(ref _videoFramesArrived);
+    public long ValidVideoFramesDelivered => Interlocked.Read(ref _validVideoFramesDelivered);
+    public bool HasDeliveredValidVideoFrame => ValidVideoFramesDelivered > 0;
     public long VideoFramesDropped
     {
         get
@@ -782,6 +785,10 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         }
 
         var isP010 = Volatile.Read(ref _isP010);
+        if (!frameData.IsEmpty)
+        {
+            Interlocked.Increment(ref _validVideoFramesDelivered);
+        }
         FirePixelFormatObserverOnce(isP010 ? "P010" : "NV12");
 
         var previewSink = Volatile.Read(ref _previewSink);
@@ -897,6 +904,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
 
     private void OnMjpegPipelineFrameEmitted(PooledVideoFrame frame)
     {
+        Interlocked.Increment(ref _validVideoFramesDelivered);
         FirePixelFormatObserverOnce("NV12");
         _frameLedger.RecordEvent(
             frame.SequenceNumber,
@@ -931,8 +939,16 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         var sourceSequence = Interlocked.Increment(ref _videoFramesArrived) - 1;
         Interlocked.Exchange(ref _lastVideoFrameArrivedTick, Environment.TickCount64);
         RecordCaptureArrived(sourceSequence, arrivalTick, width, height, frameData.Length);
+        if (gpuTexture != IntPtr.Zero || !frameData.IsEmpty)
+        {
+            Interlocked.Increment(ref _validVideoFramesDelivered);
+        }
 
         var isP010 = Volatile.Read(ref _isP010);
+        if (!frameData.IsEmpty)
+        {
+            Interlocked.Increment(ref _validVideoFramesDelivered);
+        }
         FirePixelFormatObserverOnce(isP010 ? "P010" : "NV12");
 
         // A CPU-backed sample on the D3D-manager path (no DXGI buffer) would
