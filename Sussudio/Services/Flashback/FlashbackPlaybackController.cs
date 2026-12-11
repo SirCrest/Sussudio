@@ -2035,6 +2035,27 @@ internal sealed partial class FlashbackPlaybackController : IDisposable
     /// top-up, draining the initial stashed video packets drops the audio cushion to ~12 frames
     /// (~75-100ms at 120fps), which starves WASAPI whenever a fragment reopen or decode spike occurs.
     /// </summary>
+    /// <summary>
+    /// Computes the absolute video-packet stash ceiling for a steady-state audio top-up.
+    /// <see cref="FlashbackDecoder.PrebufferAudio"/> compares its limit against the total
+    /// stashed packet count, so the ceiling must include packets already stashed.
+    /// Returns 0 when no additional packets may be stashed.
+    /// </summary>
+    internal static int ComputeAudioTopUpStashCeiling(
+        int existingStashCount,
+        int maxAdditionalStashedPackets,
+        int maxTotalStashedPackets = PlaybackAudioPrebufferMaxStashedVideoPackets)
+    {
+        if (existingStashCount < 0 || maxAdditionalStashedPackets <= 0 || maxTotalStashedPackets <= 0)
+        {
+            return 0;
+        }
+
+        var availableStashBudget = maxTotalStashedPackets - existingStashCount;
+        var additionalBudget = Math.Min(maxAdditionalStashedPackets, availableStashBudget);
+        return additionalBudget > 0 ? existingStashCount + additionalBudget : 0;
+    }
+
     private void TopUpPlaybackAudioBufferIfLow(
         FlashbackDecoder decoder,
         ChannelReader<PlaybackCommand> commandChannel,
@@ -2054,9 +2075,10 @@ internal sealed partial class FlashbackPlaybackController : IDisposable
             return;
         }
 
-        var availableStashBudget = PlaybackAudioPrebufferMaxStashedVideoPackets - decoder.StashedVideoPacketCount;
-        var cap = Math.Min(maxAdditionalStashedPackets, availableStashBudget);
-        if (cap <= 0)
+        var stashCeiling = ComputeAudioTopUpStashCeiling(
+            decoder.StashedVideoPacketCount,
+            maxAdditionalStashedPackets);
+        if (stashCeiling <= 0)
         {
             return;
         }
@@ -2064,7 +2086,7 @@ internal sealed partial class FlashbackPlaybackController : IDisposable
         decoder.PrebufferAudio(
             () => commandChannel.TryPeek(out _) ||
                   audioPlayback.PlaybackBufferedDurationMs >= PlaybackAudioPrebufferTargetMs,
-            cap,
+            stashCeiling,
             cancellationToken,
             out _);
     }
