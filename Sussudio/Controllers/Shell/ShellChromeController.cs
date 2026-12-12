@@ -735,29 +735,50 @@ internal sealed class WindowTitleController
     private const string DefaultTitle = "Simple Sussudio";
 
     private readonly string _baseTitle;
+    private readonly string _buildDateLabel;
 
     public WindowTitleController()
-        : this(BuildWindowTitleBase())
+        : this(BuildWindowTitleBase(), BuildWindowDateLabel())
     {
     }
 
     internal WindowTitleController(string baseTitle)
+        : this(baseTitle, string.Empty)
+    {
+    }
+
+    internal WindowTitleController(string baseTitle, string buildDateLabel)
     {
         _baseTitle = string.IsNullOrWhiteSpace(baseTitle) ? DefaultTitle : baseTitle;
+        _buildDateLabel = buildDateLabel ?? string.Empty;
     }
+
+    public string BuildDateLabel => _buildDateLabel;
 
     public string BuildTitle(bool isRecording, string recordingTime)
         => FormatTitle(_baseTitle, isRecording, recordingTime);
 
     internal static string BuildWindowTitleBase()
+        => TryGetExecutableBuildTime(out var buildTime)
+            ? FormatBuildTitle(buildTime)
+            : DefaultTitle;
+
+    internal static string BuildWindowDateLabel()
+        => TryGetExecutableBuildTime(out var buildTime)
+            ? FormatBuildDateLabel(buildTime)
+            : string.Empty;
+
+    private static bool TryGetExecutableBuildTime(out DateTime buildTime)
     {
         var exePath = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
         {
-            return DefaultTitle;
+            buildTime = DateTime.MinValue;
+            return false;
         }
 
-        return FormatBuildTitle(File.GetLastWriteTime(exePath));
+        buildTime = File.GetLastWriteTime(exePath);
+        return buildTime != DateTime.MinValue;
     }
 
     internal static string FormatBuildTitle(DateTime buildTime)
@@ -768,6 +789,16 @@ internal sealed class WindowTitleController
         }
 
         return $"{DefaultTitle} (build {buildTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)})";
+    }
+
+    internal static string FormatBuildDateLabel(DateTime buildTime)
+    {
+        if (buildTime == DateTime.MinValue)
+        {
+            return string.Empty;
+        }
+
+        return $"build {buildTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)}";
     }
 
     internal static string FormatTitle(string baseTitle, bool isRecording, string recordingTime)

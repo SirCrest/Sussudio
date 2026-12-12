@@ -1801,7 +1801,19 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
     }
 
     private void InitializeWindowTitleController()
-        => _windowTitleController = new WindowTitleController();
+    {
+        _windowTitleController = new WindowTitleController();
+        var buildDateLabel = _windowTitleController.BuildDateLabel;
+        if (!string.IsNullOrEmpty(buildDateLabel))
+        {
+            TitleBarBuildDateText.Text = buildDateLabel;
+            TitleBarBuildDatePanel.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            TitleBarBuildDatePanel.Visibility = Visibility.Collapsed;
+        }
+    }
 
     private void InitializeStatusStripPresentationController()
     {

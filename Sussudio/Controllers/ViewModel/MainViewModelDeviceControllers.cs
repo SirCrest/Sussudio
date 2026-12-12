@@ -1724,7 +1724,8 @@ internal sealed class MainViewModelSourceTelemetryController
         var modeKey = snapshot.GetModeKey();
         var forceSourceAutoRetarget = false;
         if (!string.IsNullOrWhiteSpace(modeKey) &&
-            !string.Equals(modeKey, _context.ModeSelection.LastSourceModeKey, StringComparison.Ordinal))
+            !string.Equals(modeKey, _context.ModeSelection.LastSourceModeKey, StringComparison.Ordinal) &&
+            !IsTransientNonCanonicalFrameRateChange(_context.ModeSelection.LastSourceModeKey, snapshot))
         {
             if (allowAutoRetarget)
             {
@@ -1766,5 +1767,62 @@ internal sealed class MainViewModelSourceTelemetryController
         {
             _context.UpdateTargetSummary();
         }
+    }
+
+    private static readonly double[] CanonicalCaptureFrameRates =
+    {
+        24000.0 / 1001.0,
+        24.0,
+        25.0,
+        30000.0 / 1001.0,
+        30.0,
+        50.0,
+        60000.0 / 1001.0,
+        60.0,
+        100.0,
+        120000.0 / 1001.0,
+        120.0,
+        144.0,
+        240.0
+    };
+
+    /// <summary>
+    /// Defense-in-depth against instantaneous VRR or jittered telemetry readings (e.g. 54.82 Hz)
+    /// when the resolution and HDR state are unchanged from the currently locked signal mode.
+    /// </summary>
+    internal static bool IsTransientNonCanonicalFrameRateChange(
+        string? previousModeKey,
+        SourceSignalTelemetrySnapshot snapshot)
+    {
+        if (string.IsNullOrWhiteSpace(previousModeKey) || !snapshot.HasSignalData || !snapshot.FrameRateExact.HasValue)
+        {
+            return false;
+        }
+
+        var atIndex = previousModeKey.IndexOf('@');
+        var colonIndex = previousModeKey.LastIndexOf(':');
+        if (atIndex <= 0 || colonIndex <= atIndex)
+        {
+            return false;
+        }
+
+        var expectedDimensions = $"{snapshot.Width}x{snapshot.Height}";
+        var expectedHdr = snapshot.IsHdr.HasValue ? (snapshot.IsHdr.Value ? "hdr" : "sdr") : "unknown-hdr";
+        if (!previousModeKey.AsSpan(0, atIndex).Equals(expectedDimensions, StringComparison.Ordinal) ||
+            !previousModeKey.AsSpan(colonIndex + 1).Equals(expectedHdr, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var rate = snapshot.FrameRateExact.Value;
+        foreach (var canonical in CanonicalCaptureFrameRates)
+        {
+            if (Math.Abs(rate - canonical) <= 0.15)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }
