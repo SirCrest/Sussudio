@@ -2050,6 +2050,8 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
                 GetPreviewSwapChainPanel = () => PreviewSwapChainPanel,
                 PreviewContentGrid = PreviewContentGrid,
                 RecordingGlowBorder = RecordingGlowBorder,
+                OnPreviewPanelTargetSizeUpdated = (width, height, scale) =>
+                    _previewRendererHostController?.OnPanelSizeChanged(width, height, scale),
             },
             _previewSurfaceShadowController);
     }
@@ -2165,6 +2167,17 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
 
     private void OnPreviewSwapChainPanelSizeChanged(object sender, SizeChangedEventArgs e)
     {
+        // Ignore a stale queued SizeChanged notification if UpdateVideoContentOverlays has
+        // already assigned a newer explicit target size to PreviewSwapChainPanel.
+        var targetW = PreviewSwapChainPanel.Width;
+        var targetH = PreviewSwapChainPanel.Height;
+        if (double.IsFinite(targetW) && targetW > 0 &&
+            double.IsFinite(targetH) && targetH > 0 &&
+            (Math.Abs(e.NewSize.Width - targetW) > 1.0 || Math.Abs(e.NewSize.Height - targetH) > 1.0))
+        {
+            return;
+        }
+
         var scale = PreviewSwapChainPanel.XamlRoot?.RasterizationScale ?? 1.0;
         _previewRendererHostController.OnPanelSizeChanged(e.NewSize.Width, e.NewSize.Height, scale);
     }

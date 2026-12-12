@@ -141,6 +141,58 @@ internal static class FullScreenTransitionMath
                Math.Abs(hostHeightDip - expectedH) <= toleranceDip;
     }
 
+    /// <summary>
+    /// Verifies that the root window layout has finished resizing back to its windowed
+    /// logical DIP dimensions after <c>SetPresenter(Overlapped)</c> so chrome restoration and
+    /// visual reset run in one atomic layout pass without an intermediate monitor-wide frame.
+    /// </summary>
+    public static bool IsWindowedRootLayoutReady(
+        double rootWidthDip,
+        double rootHeightDip,
+        double expectedRootWidthDip,
+        double expectedRootHeightDip,
+        ScreenRectInt preFullScreenBoundsPhys,
+        ScreenRectInt monitorOuterBoundsPhys,
+        double scale,
+        double toleranceDip = 8.0)
+    {
+        if (!double.IsFinite(rootWidthDip) || !double.IsFinite(rootHeightDip) ||
+            rootWidthDip <= 0 || rootHeightDip <= 0)
+        {
+            return false;
+        }
+
+        if (double.IsFinite(expectedRootWidthDip) && expectedRootWidthDip > 0 &&
+            double.IsFinite(expectedRootHeightDip) && expectedRootHeightDip > 0)
+        {
+            return Math.Abs(rootWidthDip - expectedRootWidthDip) <= toleranceDip &&
+                   Math.Abs(rootHeightDip - expectedRootHeightDip) <= toleranceDip;
+        }
+
+        if (!preFullScreenBoundsPhys.IsValid || !double.IsFinite(scale) || scale <= 0)
+        {
+            return true;
+        }
+
+        var maxWindowW = preFullScreenBoundsPhys.Width / scale;
+        var maxWindowH = preFullScreenBoundsPhys.Height / scale;
+        if (monitorOuterBoundsPhys.IsValid)
+        {
+            var monW = monitorOuterBoundsPhys.Width / scale;
+            var monH = monitorOuterBoundsPhys.Height / scale;
+            var windowSmallerThanMonitor =
+                maxWindowW < monW - toleranceDip ||
+                maxWindowH < monH - toleranceDip;
+            if (!windowSmallerThanMonitor)
+            {
+                return true;
+            }
+        }
+
+        return rootWidthDip <= maxWindowW + toleranceDip &&
+               rootHeightDip <= maxWindowH + toleranceDip;
+    }
+
     public static bool CanPreShrinkBeforeRestore(
         ScreenRectInt savedMonitorBounds,
         ScreenRectInt currentMonitorBounds,

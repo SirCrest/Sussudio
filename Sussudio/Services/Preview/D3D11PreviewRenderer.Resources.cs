@@ -670,7 +670,7 @@ internal sealed partial class D3D11PreviewRenderer
 
         var (swapChain, pixelWidth, pixelHeight) = InitializeCompositionSwapChain(device);
         ConfigureMediaPresentDuration();
-        ApplyCompositionScaleTransform(swapChain);
+        ApplyCompositionScaleTransformLocked(swapChain, "init", force: true);
         BindSwapChainToPanel(swapChain);
         // SDR VideoProcessor rendering does not use HLSL shaders; skip ~40 ms of
         // runtime D3DCompile on startup and compile lazily if HDR or NV12 shader paths run.
@@ -749,22 +749,30 @@ internal sealed partial class D3D11PreviewRenderer
         var flags = _waitableSwapChainEnabled
             ? SwapChainFlags.FrameLatencyWaitableObject
             : SwapChainFlags.None;
-        var result = _swapChain.ResizeBuffers(
-            (uint)_swapChainBufferCount,
-            (uint)target.Width,
-            (uint)target.Height,
-            Format.Unknown,
-            flags);
-        if (result.Failure)
+
+        lock (GetSwapChainTransformLock())
         {
-            throw NativeCallFailed("D3D11 preview ResizeBuffers", result);
+            var result = _swapChain.ResizeBuffers(
+                (uint)_swapChainBufferCount,
+                (uint)target.Width,
+                (uint)target.Height,
+                Format.Unknown,
+                flags);
+            if (result.Failure)
+            {
+                throw NativeCallFailed("D3D11 preview ResizeBuffers", result);
+            }
+
+            _configuredOutputWidth = target.Width;
+            _configuredOutputHeight = target.Height;
+            _hasAppliedCompositionTransform = false;
+            // Defer MatrixTransform update until the newly sized back buffer is rendered
+            // and immediately before Present(), preventing any mismatched-scale flash.
+            Interlocked.Exchange(ref _pendingPostResizeTransformUpdate, 1);
         }
 
-        _configuredOutputWidth = target.Width;
-        _configuredOutputHeight = target.Height;
         DisposeProcessorResources();
         // ResizeBuffers preserves the swap chain and its waitable handle.
-        ApplyCompositionScaleTransform(_swapChain);
         Interlocked.Exchange(ref _swapChainColorSpaceDirty, 1);
     }
 
@@ -1485,13 +1493,21 @@ internal sealed partial class D3D11PreviewRenderer
         DisposeFrameCaptureStagingResources();
         DisposeInputTextureResources();
 
-        _swapChain3?.Dispose();
-        _swapChain3 = null;
-        DisposeFrameLatencyWaitHandle();
-        _swapChain2?.Dispose();
-        _swapChain2 = null;
-        _swapChain?.Dispose();
-        _swapChain = null;
+        lock (GetSwapChainTransformLock())
+        {
+            _swapChain3?.Dispose();
+            _swapChain3 = null;
+            DisposeFrameLatencyWaitHandle();
+            _swapChain2?.Dispose();
+            _swapChain2 = null;
+            _swapChain?.Dispose();
+            _swapChain = null;
+            _configuredOutputWidth = 0;
+            _configuredOutputHeight = 0;
+            _hasAppliedCompositionTransform = false;
+            Interlocked.Exchange(ref _pendingPostResizeTransformUpdate, 0);
+        }
+
         _factory?.Dispose();
         _factory = null;
         _videoContext1?.Dispose();

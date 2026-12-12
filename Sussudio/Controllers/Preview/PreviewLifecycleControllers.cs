@@ -846,6 +846,7 @@ internal sealed class PreviewSurfacePresentationControllerContext
     public required Func<SwapChainPanel> GetPreviewSwapChainPanel { get; init; }
     public required FrameworkElement PreviewContentGrid { get; init; }
     public required FrameworkElement RecordingGlowBorder { get; init; }
+    public Action<double, double, double>? OnPreviewPanelTargetSizeUpdated { get; init; }
 }
 
 internal sealed class PreviewSurfacePresentationController
@@ -906,6 +907,14 @@ internal sealed class PreviewSurfacePresentationController
         var previewSwapChainPanel = _context.GetPreviewSwapChainPanel();
         previewSwapChainPanel.Width = fitW;
         previewSwapChainPanel.Height = fitH;
+
+        var scale = previewSwapChainPanel.XamlRoot?.RasterizationScale
+                    ?? _context.PreviewContentGrid.XamlRoot?.RasterizationScale
+                    ?? 1.0;
+        if (scale > 0 && double.IsFinite(scale))
+        {
+            _context.OnPreviewPanelTargetSizeUpdated?.Invoke(fitW, fitH, scale);
+        }
 
         var marginH = (dstW - fitW) / 2;
         var marginV = (dstH - fitH) / 2;

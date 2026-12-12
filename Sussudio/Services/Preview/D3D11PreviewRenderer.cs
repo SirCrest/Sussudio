@@ -52,6 +52,7 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
     private readonly SwapChainPanel _panel;
     private readonly DispatcherQueue _dispatcherQueue;
     private readonly object _lifecycleLock = new();
+    private object? _swapChainTransformLock = new();
     private readonly ManualResetEventSlim _frameReadyEvent = new(false);
     private readonly ConcurrentQueue<PendingFrame> _pendingFrames = new();
 
@@ -120,6 +121,11 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
     private int _hdrPassthroughEnabled;
     private int _swapChainColorSpaceDirty;
     private int _compositionTransformDirty;
+    private int _pendingPostResizeTransformUpdate;
+    private bool _hasAppliedCompositionTransform;
+    private float _lastAppliedTransformScale;
+    private float _lastAppliedTransformOffsetX;
+    private float _lastAppliedTransformOffsetY;
     private int _panelPixelWidth = 1;
     private int _panelPixelHeight = 1;
     private double _panelLogicalWidth = 1.0;
@@ -320,9 +326,15 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         if (remaining == 0)
         {
             Interlocked.Exchange(ref _layoutTransitionStartedTick, 0);
-            // Mark the settle point so trailing resize debounce runs cleanly after motion stops.
-            Interlocked.Exchange(ref _lastPanelSizeChangeTick, Environment.TickCount64 - PreviewOutputSizePolicy.ResizeDebounceMilliseconds);
-            Interlocked.Exchange(ref _compositionTransformDirty, 1);
+            // Anchor the trailing settle window at transition end so swap-chain buffer
+            // reallocation waits until DWM and XAML settle, while GPU composition scaling
+            // keeps the surface crisp and artifact-free throughout.
+            Interlocked.Exchange(ref _lastPanelSizeChangeTick, Environment.TickCount64);
+            if (!TryApplyCompositionScaleTransformImmediate())
+            {
+                Interlocked.Exchange(ref _compositionTransformDirty, 1);
+            }
+
             SignalFrameReady("layout_transition_end");
         }
     }
@@ -330,6 +342,18 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
     public void OnPanelSizeChanged(double logicalWidth, double logicalHeight, double rasterizationScale)
     {
         if (logicalWidth <= 0 || logicalHeight <= 0 || rasterizationScale <= 0) return;
+
+        var previousLogicalWidth = Volatile.Read(ref _panelLogicalWidth);
+        var previousLogicalHeight = Volatile.Read(ref _panelLogicalHeight);
+        var previousScale = Volatile.Read(ref _rasterizationScale);
+        if (Math.Abs(logicalWidth - previousLogicalWidth) < 0.01 &&
+            Math.Abs(logicalHeight - previousLogicalHeight) < 0.01 &&
+            Math.Abs(rasterizationScale - previousScale) < 0.0001 &&
+            Volatile.Read(ref _compositionTransformDirty) == 0 &&
+            _hasAppliedCompositionTransform)
+        {
+            return;
+        }
 
         Volatile.Write(ref _panelLogicalWidth, logicalWidth);
         Volatile.Write(ref _panelLogicalHeight, logicalHeight);
@@ -347,9 +371,22 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         Volatile.Write(ref _requestedOutputWidth, target.Width);
         Volatile.Write(ref _requestedOutputHeight, target.Height);
         Interlocked.Exchange(ref _lastPanelSizeChangeTick, Environment.TickCount64);
-        Interlocked.Exchange(ref _compositionTransformDirty, 1);
+
+        // Apply IDXGISwapChain2.MatrixTransform synchronously on the UI thread inside the
+        // same XAML layout commit so SwapChainPanel never presents a 1-frame stale scale
+        // during fullscreen transitions, drawer toggles, or interactive window resize.
+        var appliedImmediate = TryApplyCompositionScaleTransformImmediate();
+        if (appliedImmediate)
+        {
+            Interlocked.Exchange(ref _compositionTransformDirty, 0);
+        }
+        else
+        {
+            Interlocked.Exchange(ref _compositionTransformDirty, 1);
+        }
+
         SignalFrameReady("panel_size_changed");
-        Logger.Log($"D3D11_PREVIEW_PANEL_SIZE width={pixelWidth} height={pixelHeight} target={target.Width}x{target.Height} scale={rasterizationScale}.");
+        Logger.Log($"D3D11_PREVIEW_PANEL_SIZE width={pixelWidth} height={pixelHeight} target={target.Width}x{target.Height} scale={rasterizationScale} syncTransform={appliedImmediate}.");
     }
 
     public void SubmitRawFrame(
@@ -814,6 +851,7 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
 
             Interlocked.Exchange(ref _stopRequested, 0);
             Interlocked.Exchange(ref _compositionTransformDirty, 1);
+            Interlocked.Exchange(ref _pendingPostResizeTransformUpdate, 0);
             ResetFirstFrameNotification();
             Interlocked.Exchange(ref _sharedDeviceResetPending, 0);
             ResetFrameReady("start");
@@ -851,7 +889,8 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
                     HandlePendingSharedDeviceResetOnRenderThread();
                 }
 
-                if (Interlocked.CompareExchange(ref _compositionTransformDirty, 0, 1) == 1)
+                if (Volatile.Read(ref _pendingPostResizeTransformUpdate) == 0 &&
+                    Interlocked.CompareExchange(ref _compositionTransformDirty, 0, 1) == 1)
                 {
                     if (!TryApplyPendingCompositionTransformOnRenderThread(out var skipFrameDispatch))
                     {
@@ -917,10 +956,15 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         Exception? transformError = null;
         try
         {
-            var swapChain = _swapChain;
-            if (swapChain != null && Volatile.Read(ref _swapChainBound) == 1)
+            lock (GetSwapChainTransformLock())
             {
-                ApplyCompositionScaleTransform(swapChain);
+                var swapChain = _swapChain;
+                if (swapChain != null &&
+                    Volatile.Read(ref _swapChainBound) == 1 &&
+                    Volatile.Read(ref _pendingPostResizeTransformUpdate) == 0)
+                {
+                    ApplyCompositionScaleTransform(swapChain, "render_thread");
+                }
             }
         }
         catch (Exception ex)
@@ -955,7 +999,8 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         {
             ResetFrameReady("render_loop_idle");
             if (!_pendingFrames.IsEmpty ||
-                Volatile.Read(ref _compositionTransformDirty) != 0 ||
+                (Volatile.Read(ref _pendingPostResizeTransformUpdate) == 0 &&
+                 Volatile.Read(ref _compositionTransformDirty) != 0) ||
                 Volatile.Read(ref _sharedDeviceResetPending) != 0)
             {
                 SignalFrameReady("render_loop_race");
@@ -969,9 +1014,9 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
             return false;
         }
 
-        // Resize and wait before selecting a frame: new arrivals can replace a stale
-        // queued frame while the display or resize operation is still busy.
-        TryResizeOutputForPendingFrameCore(enforceNativeFence: true);
+        // Wait for display latency and select a fresh frame BEFORE calling ResizeBuffers
+        // so buffer reallocation, render, MatrixTransform update, and Present execute
+        // back-to-back with zero intervening waits or uninitialized frames.
         WaitForFrameLatencySignal();
 
         if (Volatile.Read(ref _stopRequested) != 0)
@@ -998,9 +1043,9 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
             return false;
         }
 
-        try
+        if (frame.SubmissionGeneration != Interlocked.Read(ref _submissionGeneration))
         {
-            if (frame.SubmissionGeneration != Interlocked.Read(ref _submissionGeneration))
+            try
             {
                 var reason = Volatile.Read(ref _submissionGenerationDropReason);
                 if (string.IsNullOrWhiteSpace(reason))
@@ -1014,7 +1059,34 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
 
                 return true;
             }
+            finally
+            {
+                frame.Dispose();
+            }
+        }
 
+        // Non-device-lost resize failures intentionally escape ProcessRenderThreadFrameOrIdle
+        // to end the render thread, while ensuring the dequeued frame is always disposed.
+        bool resizeRecoveredDeviceLost;
+        try
+        {
+            resizeRecoveredDeviceLost = TryResizeOutputForPendingFrameCore(enforceNativeFence: true);
+        }
+        catch
+        {
+            frame.Dispose();
+            throw;
+        }
+
+        if (resizeRecoveredDeviceLost)
+        {
+            TrackFrameDropped(frame, "device-lost", PreviewDropReason.DeviceLost);
+            frame.Dispose();
+            return true;
+        }
+
+        try
+        {
             // Queue dwell of a frame that is about to be rendered: recorded only after every drop check above (skipped
             // as stale, renderer stopping, superseded generation), because a dropped frame is a drop, not a dwell. A
             // frame the render pass then skips is still recorded. Runs on the render thread, outside _lifecycleLock.
@@ -1057,7 +1129,8 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         }
 
         if (_pendingFrames.IsEmpty &&
-            Volatile.Read(ref _compositionTransformDirty) == 0 &&
+            (Volatile.Read(ref _pendingPostResizeTransformUpdate) != 0 ||
+             Volatile.Read(ref _compositionTransformDirty) == 0) &&
             Volatile.Read(ref _sharedDeviceResetPending) == 0)
         {
             ResetFrameReady("render_loop_empty_after_failure");
@@ -1065,7 +1138,8 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
             // would otherwise wait for the next submit and then be dropped as
             // stale. Mirror the idle path's re-check.
             if (!_pendingFrames.IsEmpty ||
-                Volatile.Read(ref _compositionTransformDirty) != 0 ||
+                (Volatile.Read(ref _pendingPostResizeTransformUpdate) == 0 &&
+                 Volatile.Read(ref _compositionTransformDirty) != 0) ||
                 Volatile.Read(ref _sharedDeviceResetPending) != 0)
             {
                 SignalFrameReady("render_loop_race_after_render");
@@ -1079,9 +1153,13 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
     // fixture (where _stopRequested=1 and _swapChainBound=0); production render
     // loops call TryResizeOutputForPendingFrameCore(enforceNativeFence: true).
     private void TryResizeOutputForPendingFrame()
-        => TryResizeOutputForPendingFrameCore(enforceNativeFence: false);
+        => _ = TryResizeOutputForPendingFrameCore(enforceNativeFence: false);
 
-    private void TryResizeOutputForPendingFrameCore(bool enforceNativeFence)
+    /// <summary>
+    /// Returns true if ResizeBuffers encountered device loss and ran in-place recovery
+    /// (signaling the caller to drop any pending frame tied to the removed device).
+    /// </summary>
+    private bool TryResizeOutputForPendingFrameCore(bool enforceNativeFence)
     {
         var target = new PreviewOutputSize(
             Math.Max(1, Volatile.Read(ref _requestedOutputWidth)),
@@ -1089,7 +1167,7 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         var current = new PreviewOutputSize(_configuredOutputWidth, _configuredOutputHeight);
         if (!PreviewOutputSizePolicy.ShouldResize(current, target))
         {
-            return;
+            return false;
         }
 
         var now = Environment.TickCount64;
@@ -1106,7 +1184,7 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
                 now,
                 layoutTransitionStarted))
         {
-            return;
+            return false;
         }
 
         Exception? deviceLostError = null;
@@ -1114,7 +1192,7 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         {
             if (!TryEnterNativeRenderCall())
             {
-                return;
+                return false;
             }
 
             try
@@ -1148,12 +1226,13 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
             // one surfaced by Present (the new swap chain takes the requested size). Other resize failures still end
             // the render thread.
             HandleDeviceLost(deviceLostError);
-            return;
+            return true;
         }
 
         Interlocked.Exchange(ref _lastOutputResizeTick, now);
         var resizeCount = Interlocked.Increment(ref _outputResizeCount);
         Logger.Log($"D3D11_PREVIEW_OUTPUT_RESIZED width={target.Width} height={target.Height} count={resizeCount} debounceMs={PreviewOutputSizePolicy.ResizeDebounceMilliseconds}.");
+        return false;
     }
 
     // Skip stale queued frames after the display wait so a backlog does not add
@@ -1460,7 +1539,67 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         _frameReadyEvent.Dispose();
     }
 
-    private void ApplyCompositionScaleTransform(IDXGISwapChain1 swapChain)
+    private object GetSwapChainTransformLock()
+        => LazyInitializer.EnsureInitialized(ref _swapChainTransformLock, static () => new object());
+
+    private bool TryApplyCompositionScaleTransformImmediate()
+    {
+        if (Volatile.Read(ref _disposed) != 0 ||
+            Volatile.Read(ref _stopRequested) != 0 ||
+            Volatile.Read(ref _swapChainBound) == 0 ||
+            Volatile.Read(ref _pendingPostResizeTransformUpdate) != 0)
+        {
+            return false;
+        }
+
+        var transformLock = GetSwapChainTransformLock();
+        if (!Monitor.TryEnter(transformLock))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0 ||
+                Volatile.Read(ref _stopRequested) != 0 ||
+                Volatile.Read(ref _swapChainBound) == 0 ||
+                Volatile.Read(ref _pendingPostResizeTransformUpdate) != 0)
+            {
+                return false;
+            }
+
+            var swapChain = _swapChain;
+            if (swapChain == null || _configuredOutputWidth <= 0 || _configuredOutputHeight <= 0)
+            {
+                return false;
+            }
+
+            ApplyCompositionScaleTransform(swapChain, "ui_sync");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"D3D11_PREVIEW_COMPOSITION_TRANSFORM_UI_FAILED type={ex.GetType().Name} hr=0x{ex.HResult:X8} msg={ex.Message}");
+            return false;
+        }
+        finally
+        {
+            Monitor.Exit(transformLock);
+        }
+    }
+
+    private void ApplyCompositionScaleTransformLocked(IDXGISwapChain1 swapChain, string source, bool force = false)
+    {
+        lock (GetSwapChainTransformLock())
+        {
+            if (ReferenceEquals(_swapChain, swapChain))
+            {
+                ApplyCompositionScaleTransform(swapChain, source, force);
+            }
+        }
+    }
+
+    private void ApplyCompositionScaleTransform(IDXGISwapChain1 swapChain, string source = "render_thread", bool force = false)
     {
         using var swapChain2 = swapChain.QueryInterfaceOrNull<IDXGISwapChain2>();
         if (swapChain2 == null)
@@ -1476,6 +1615,7 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         if (panelLogicalW <= 0 || panelLogicalH <= 0)
         {
             swapChain2.MatrixTransform = Matrix3x2.Identity;
+            _hasAppliedCompositionTransform = false;
             return;
         }
 
@@ -1483,12 +1623,25 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         var offsetX = (float)((panelLogicalW - swapW * uniformScale) * 0.5);
         var offsetY = (float)((panelLogicalH - swapH * uniformScale) * 0.5);
 
+        if (!force &&
+            _hasAppliedCompositionTransform &&
+            MathF.Abs(uniformScale - _lastAppliedTransformScale) < 0.00005f &&
+            MathF.Abs(offsetX - _lastAppliedTransformOffsetX) < 0.05f &&
+            MathF.Abs(offsetY - _lastAppliedTransformOffsetY) < 0.05f)
+        {
+            return;
+        }
+
         swapChain2.MatrixTransform = new Matrix3x2(
             uniformScale, 0,
             0, uniformScale,
             offsetX, offsetY);
+        _lastAppliedTransformScale = uniformScale;
+        _lastAppliedTransformOffsetX = offsetX;
+        _lastAppliedTransformOffsetY = offsetY;
+        _hasAppliedCompositionTransform = true;
 
-        Logger.Log($"D3D11_PREVIEW_COMPOSITION_TRANSFORM_SET scale={uniformScale:F4} offset=({offsetX:F1},{offsetY:F1}) panel={panelLogicalW:F0}x{panelLogicalH:F0} swap={swapW}x{swapH}.");
+        Logger.Log($"D3D11_PREVIEW_COMPOSITION_TRANSFORM_SET source={source} scale={uniformScale:F4} offset=({offsetX:F1},{offsetY:F1}) panel={panelLogicalW:F0}x{panelLogicalH:F0} swap={swapW}x{swapH}.");
     }
 
     private void BindSwapChainToPanel(IDXGISwapChain1 swapChain)

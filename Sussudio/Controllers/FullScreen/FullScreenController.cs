@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
@@ -66,7 +67,6 @@ internal sealed class FullScreenController
     private static readonly TimeSpan EnterLiftDuration = TimeSpan.FromMilliseconds(360);
     private static readonly TimeSpan EnterScrimDuration = TimeSpan.FromMilliseconds(260);
     private static readonly TimeSpan ExitSettleDuration = TimeSpan.FromMilliseconds(270);
-    private static readonly TimeSpan ExitChromeFadeDuration = TimeSpan.FromMilliseconds(160);
     private static readonly Vector2 LiftEaseP1 = PreviewLayoutMotionController.EaseOutExpoP1;
     private static readonly Vector2 LiftEaseP2 = PreviewLayoutMotionController.EaseOutExpoP2;
     private static readonly Windows.UI.Color GraphiteCanvasColor = Windows.UI.Color.FromArgb(0xFF, 0x0C, 0x0D, 0x0F);
@@ -78,7 +78,9 @@ internal sealed class FullScreenController
     private bool _isTransitioning;
     private bool _holdsRendererTransitionGate;
     private Windows.Graphics.RectInt32 _preFullScreenBounds;
-    private Windows.Graphics.PointInt32 _preFullScreenPosition;
+    private bool _preFullScreenWasMaximized;
+    private double _preFullScreenRootWidth;
+    private double _preFullScreenRootHeight;
     private ScreenRectInt _preFullScreenMonitorBounds;
     private PreviewLayoutRect _preFullScreenVideoInMonDip;
     private bool _preFullScreenSettingsVisible;
@@ -94,6 +96,11 @@ internal sealed class FullScreenController
     private Brush? _preFullScreenControlBarBackground;
     private Brush? _preFullScreenFlashbackTimelineBackground;
     private long _transitionRevision;
+    private CompositionScopedBatch? _activeTransitionBatch;
+    private TypedEventHandler<object, CompositionBatchCompletedEventArgs>? _activeTransitionBatchHandler;
+    private DispatcherQueueTimer? _activeTransitionFailsafe;
+    private CompositionScopedBatch? _controlsHideBatch;
+    private TypedEventHandler<object, CompositionBatchCompletedEventArgs>? _controlsHideBatchHandler;
 
     public FullScreenController(FullScreenControllerContext context)
     {
@@ -169,15 +176,18 @@ internal sealed class FullScreenController
 
             var wasMinimized = appWindow.Presenter is OverlappedPresenter overlapped &&
                                overlapped.State == OverlappedPresenterState.Minimized;
+            _preFullScreenWasMaximized = appWindow.Presenter is OverlappedPresenter overlappedMax &&
+                                         overlappedMax.State == OverlappedPresenterState.Maximized;
             if (wasMinimized && appWindow.Presenter is OverlappedPresenter minimizedPresenter)
             {
                 minimizedPresenter.Restore();
             }
 
-            _preFullScreenPosition = appWindow.Position;
             _preFullScreenBounds = new Windows.Graphics.RectInt32(
                 appWindow.Position.X, appWindow.Position.Y,
                 appWindow.Size.Width, appWindow.Size.Height);
+            _preFullScreenRootWidth = _context.RootFrameworkElement.ActualWidth;
+            _preFullScreenRootHeight = _context.RootFrameworkElement.ActualHeight;
             _preFullScreenMonitorBounds = GetMonitorOuterBounds(appWindow);
 
             var clientOriginPhys = GetClientScreenOrigin(appWindow);
@@ -347,12 +357,26 @@ internal sealed class FullScreenController
 
         appWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
 
+        if (!started &&
+            FullScreenTransitionMath.IsFullScreenHostLayoutReady(
+                _context.PreviewContentGrid.ActualWidth,
+                _context.PreviewContentGrid.ActualHeight,
+                _preFullScreenMonitorBounds,
+                GetRasterizationScale()))
+        {
+            BeginEnterLiftFromCurrentLayout(
+                _context.PreviewContentGrid.ActualWidth,
+                _context.PreviewContentGrid.ActualHeight);
+        }
+
         await completion.Task.ConfigureAwait(true);
     }
 
     private async Task ExitCoreAsync()
     {
+        var exitStartTick = Stopwatch.GetTimestamp();
         var revision = ++_transitionRevision;
+        ClearActiveTransitionBatch();
         _isEnteringFullScreen = false;
         AcquireRendererTransitionGate();
         StopAutoHideTimer();
@@ -374,7 +398,7 @@ internal sealed class FullScreenController
         // Preferred zero-clip exit path: shrink the preview down to its exact windowed screen slot
         // while STILL in FullScreen presenter (so the window border never clips the shrinking frame),
         // then swap back to Overlapped presenter on the exact landing frame.
-        if (_uiSettings.AnimationsEnabled &&
+        var canPreShrink = _uiSettings.AnimationsEnabled &&
             FullScreenTransitionMath.CanPreShrinkBeforeRestore(
                 _preFullScreenMonitorBounds,
                 currentMonitorBounds,
@@ -388,7 +412,11 @@ internal sealed class FullScreenController
                 _preFullScreenSourceWidth,
                 _preFullScreenSourceHeight,
                 _context.ViewModel.SourceWidth,
-                _context.ViewModel.SourceHeight))
+                _context.ViewModel.SourceHeight);
+
+        var preShrinkMs = 0.0;
+        var preShrinkSource = "skipped";
+        if (canPreShrink)
         {
             var settle = FullScreenTransitionMath.ComputeExitSettleTarget(
                 currentFullScreenRect,
@@ -398,17 +426,17 @@ internal sealed class FullScreenController
             {
                 _context.RootGrid.Background = new SolidColorBrush(GraphiteCanvasColor);
                 PrepareBackdropScrim(initialOpacity: 1f);
-                await RunExitPreShrinkAnimationAsync(revision, currentFullScreenRect, settle).ConfigureAwait(true);
+                var preShrinkStartTick = Stopwatch.GetTimestamp();
+                preShrinkSource = await RunExitPreShrinkAnimationAsync(revision, currentFullScreenRect, settle).ConfigureAwait(true);
+                preShrinkMs = Stopwatch.GetElapsedTime(preShrinkStartTick).TotalMilliseconds;
             }
-
-            await RestoreWindowedSynchronouslyAsync(timelineVisibleAtExit, fadeInChrome: true).ConfigureAwait(true);
-            CompleteExit();
-            return;
         }
 
-        // Fallback when Flashback timeline visibility or monitor layout changed in fullscreen:
-        // restore windowed layout and smoothly settle into the new slot.
-        await RestoreWindowedSynchronouslyAsync(timelineVisibleAtExit, fadeInChrome: true).ConfigureAwait(true);
+        await RestoreWindowedSynchronouslyAsync(
+            timelineVisibleAtExit,
+            exitStartTick,
+            preShrinkMs,
+            preShrinkSource).ConfigureAwait(true);
         CompleteExit();
     }
 
@@ -418,6 +446,8 @@ internal sealed class FullScreenController
         FullScreenFlipTransform lift,
         TaskCompletionSource<object?> completion)
     {
+        ClearActiveTransitionBatch();
+
         var host = _context.PreviewShadowHost;
         ElementCompositionPreview.SetIsTranslationEnabled(host, true);
         var visual = ElementCompositionPreview.GetElementVisual(host);
@@ -453,9 +483,9 @@ internal sealed class FullScreenController
         translationAnim.StopBehavior = AnimationStopBehavior.LeaveCurrentValue;
 
         var settled = false;
-        DispatcherQueueTimer? failsafe = null;
+        var liftStartTick = Stopwatch.GetTimestamp();
 
-        void FinishEnter()
+        void FinishEnter(string source)
         {
             if (settled || revision != _transitionRevision)
             {
@@ -463,14 +493,14 @@ internal sealed class FullScreenController
             }
 
             settled = true;
-            failsafe?.Stop();
-            failsafe = null;
+            ClearActiveTransitionBatch();
 
             try
             {
                 ResetPreviewSurfaceVisual();
                 SettleBackdropScrimOpaque();
                 CompleteEnter();
+                Logger.Log($"FULLSCREEN_ENTER_TIMING liftMs={Stopwatch.GetElapsedTime(liftStartTick).TotalMilliseconds:F1} source={source}");
                 completion.TrySetResult(null);
             }
             catch (Exception ex)
@@ -479,25 +509,30 @@ internal sealed class FullScreenController
             }
         }
 
-        failsafe = _context.DispatcherQueue.CreateTimer();
+        var failsafe = _context.DispatcherQueue.CreateTimer();
         failsafe.Interval = EnterLiftDuration + TimeSpan.FromMilliseconds(160);
         failsafe.IsRepeating = false;
-        failsafe.Tick += (_, _) => FinishEnter();
+        failsafe.Tick += (_, _) => FinishEnter("failsafe");
+        _activeTransitionFailsafe = failsafe;
         failsafe.Start();
 
         var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
-        batch.Completed += (_, _) => _context.DispatcherQueue.TryEnqueue(FinishEnter);
+        _activeTransitionBatch = batch;
+        _activeTransitionBatchHandler = (_, _) => _context.DispatcherQueue.TryEnqueue(() => FinishEnter("batch"));
+        batch.Completed += _activeTransitionBatchHandler;
         visual.StartAnimation("Scale", scaleAnim);
         visual.StartAnimation("Translation", translationAnim);
         batch.End();
     }
 
-    private Task RunExitPreShrinkAnimationAsync(
+    private Task<string> RunExitPreShrinkAnimationAsync(
         long revision,
         PreviewLayoutRect currentFullScreenRect,
         FullScreenFlipTransform settle)
     {
-        var completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ClearActiveTransitionBatch();
+
+        var completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var host = _context.PreviewShadowHost;
         ElementCompositionPreview.SetIsTranslationEnabled(host, true);
         var visual = ElementCompositionPreview.GetElementVisual(host);
@@ -530,9 +565,8 @@ internal sealed class FullScreenController
         translationAnim.StopBehavior = AnimationStopBehavior.LeaveCurrentValue;
 
         var settled = false;
-        DispatcherQueueTimer? failsafe = null;
 
-        void FinishPreShrink()
+        void FinishPreShrink(string source)
         {
             if (settled || revision != _transitionRevision)
             {
@@ -540,19 +574,21 @@ internal sealed class FullScreenController
             }
 
             settled = true;
-            failsafe?.Stop();
-            failsafe = null;
-            completion.TrySetResult(null);
+            ClearActiveTransitionBatch();
+            completion.TrySetResult(source);
         }
 
-        failsafe = _context.DispatcherQueue.CreateTimer();
+        var failsafe = _context.DispatcherQueue.CreateTimer();
         failsafe.Interval = ExitSettleDuration + TimeSpan.FromMilliseconds(160);
         failsafe.IsRepeating = false;
-        failsafe.Tick += (_, _) => FinishPreShrink();
+        failsafe.Tick += (_, _) => FinishPreShrink("failsafe");
+        _activeTransitionFailsafe = failsafe;
         failsafe.Start();
 
         var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
-        batch.Completed += (_, _) => _context.DispatcherQueue.TryEnqueue(FinishPreShrink);
+        _activeTransitionBatch = batch;
+        _activeTransitionBatchHandler = (_, _) => _context.DispatcherQueue.TryEnqueue(() => FinishPreShrink("batch"));
+        batch.Completed += _activeTransitionBatchHandler;
         visual.StartAnimation("Scale", scaleAnim);
         visual.StartAnimation("Translation", translationAnim);
         batch.End();
@@ -560,14 +596,37 @@ internal sealed class FullScreenController
         return completion.Task;
     }
 
-    private Task RestoreWindowedSynchronouslyAsync(bool timelineVisibleAtExit, bool fadeInChrome)
+    private Task RestoreWindowedSynchronouslyAsync(
+        bool timelineVisibleAtExit,
+        long exitStartTick,
+        double preShrinkMs,
+        string preShrinkSource)
     {
-        var completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<object?>();
         var done = false;
         DispatcherQueueTimer? fallback = null;
-        SizeChangedEventHandler? onRestoredLayout = null;
+        SizeChangedEventHandler? onRootResized = null;
+        var preFullScreenBoundsRect = new ScreenRectInt(
+            _preFullScreenBounds.X,
+            _preFullScreenBounds.Y,
+            _preFullScreenBounds.Width,
+            _preFullScreenBounds.Height);
+        var setPresenterMs = 0.0;
+        var moveResizeMs = 0.0;
+        var movedResized = false;
+        var afterPresenterBounds = string.Empty;
 
-        void FinalizeRestoredLayout()
+        bool IsRestoredRootReady(double width, double height)
+            => FullScreenTransitionMath.IsWindowedRootLayoutReady(
+                width,
+                height,
+                _preFullScreenRootWidth,
+                _preFullScreenRootHeight,
+                preFullScreenBoundsRect,
+                _preFullScreenMonitorBounds,
+                GetRasterizationScale());
+
+        void FinalizeRestoredLayout(string source)
         {
             if (done)
             {
@@ -575,9 +634,9 @@ internal sealed class FullScreenController
             }
 
             done = true;
-            if (onRestoredLayout != null)
+            if (onRootResized != null)
             {
-                _context.PreviewContentGrid.SizeChanged -= onRestoredLayout;
+                _context.RootFrameworkElement.SizeChanged -= onRootResized;
             }
 
             fallback?.Stop();
@@ -585,20 +644,43 @@ internal sealed class FullScreenController
 
             try
             {
+                var chromeStartTick = Stopwatch.GetTimestamp();
+                ElementCompositionPreview.SetIsTranslationEnabled(_context.FullScreenControlsOverlay, true);
+                var overlayVisual = ElementCompositionPreview.GetElementVisual(_context.FullScreenControlsOverlay);
+                overlayVisual.Properties.InsertVector3("Translation", Vector3.Zero);
+                overlayVisual.Opacity = 1f;
+
+                PrepareChromeForOverlay();
+                MoveChromeToWindow();
+                // Keep titlebar and control bar opaque so the restored overlapped window frame
+                // never flashes blank dark bars before fading chrome in.
+                SetRestoredChromeOpacityImmediate(1f);
+
+                RestoreWindowedChrome(timelineVisibleAtExit, enableVideoClip: false);
                 _context.CancelPreviewLayoutMotion?.Invoke();
                 ResetPreviewSurfaceVisual();
                 HideBackdropScrim();
-                _context.SetFullScreenVideoClipDisabled?.Invoke(false);
-                _context.UpdateVideoContentOverlays();
+                _context.RootFrameworkElement.UpdateLayout();
+                // Inside RootFrameworkElement.SizeChanged, re-entrant UpdateLayout may defer shrinking
+                // PreviewContentGrid below the restored chrome until the immediate child layout pass;
+                // only recompute overlays here if PreviewContentGrid already reflects the restored chrome.
+                if (_context.PreviewContentGrid.ActualHeight < _context.RootFrameworkElement.ActualHeight - 1.0)
+                {
+                    _context.UpdateVideoContentOverlays();
+                }
 
-                if (fadeInChrome && _uiSettings.AnimationsEnabled)
-                {
-                    FadeInRestoredChrome();
-                }
-                else
-                {
-                    SetRestoredChromeOpacityImmediate(1f);
-                }
+                _context.SetFullScreenVideoClipDisabled?.Invoke(false);
+                _context.RootFrameworkElement.UpdateLayout();
+                var chromeLayoutMs = Stopwatch.GetElapsedTime(chromeStartTick).TotalMilliseconds;
+
+                var totalMs = Stopwatch.GetElapsedTime(exitStartTick).TotalMilliseconds;
+                Logger.Log(
+                    $"FULLSCREEN_EXIT_TIMING totalMs={totalMs:F1} preShrinkMs={preShrinkMs:F1} preShrinkSource={preShrinkSource} " +
+                    $"setPresenterMs={setPresenterMs:F1} moveResizeMs={moveResizeMs:F1} movedResized={movedResized} " +
+                    $"afterPresenter={afterPresenterBounds} target={_preFullScreenBounds.X},{_preFullScreenBounds.Y},{_preFullScreenBounds.Width}x{_preFullScreenBounds.Height} " +
+                    $"chromeLayoutMs={chromeLayoutMs:F1} finalizeSource={source} " +
+                    $"root={_context.RootFrameworkElement.ActualWidth:F0}x{_context.RootFrameworkElement.ActualHeight:F0} " +
+                    $"host={_context.PreviewContentGrid.ActualWidth:F0}x{_context.PreviewContentGrid.ActualHeight:F0}");
 
                 completion.TrySetResult(null);
             }
@@ -608,32 +690,34 @@ internal sealed class FullScreenController
             }
         }
 
-        onRestoredLayout = (_, _) => FinalizeRestoredLayout();
-        _context.PreviewContentGrid.SizeChanged += onRestoredLayout;
+        // Wait for RootFrameworkElement.SizeChanged (actual WM_SIZE from SetPresenter(Overlapped))
+        // BEFORE unhiding windowed chrome so WinUI never lays out titlebar/control bar into a
+        // still-fullscreen 1920x1080 root (which previously flashed an intermediate shrunk frame).
+        onRootResized = (_, e) =>
+        {
+            if (!IsRestoredRootReady(e.NewSize.Width, e.NewSize.Height))
+            {
+                return;
+            }
+
+            FinalizeRestoredLayout("rootSizeChanged");
+        };
+        _context.RootFrameworkElement.SizeChanged += onRootResized;
 
         fallback = _context.DispatcherQueue.CreateTimer();
         fallback.Interval = TimeSpan.FromMilliseconds(160);
         fallback.IsRepeating = false;
-        fallback.Tick += (_, _) => FinalizeRestoredLayout();
+        fallback.Tick += (_, _) => FinalizeRestoredLayout("fallback");
         fallback.Start();
 
-        ElementCompositionPreview.SetIsTranslationEnabled(_context.FullScreenControlsOverlay, true);
-        var overlayVisual = ElementCompositionPreview.GetElementVisual(_context.FullScreenControlsOverlay);
-        overlayVisual.Properties.InsertVector3("Translation", Vector3.Zero);
-        overlayVisual.Opacity = 1f;
+        (setPresenterMs, moveResizeMs, movedResized, afterPresenterBounds) = RestoreWindowPresenter();
 
-        PrepareChromeForOverlay();
-        MoveChromeToWindow();
-
-        if (fadeInChrome && _uiSettings.AnimationsEnabled)
+        if (!done && IsRestoredRootReady(_context.RootFrameworkElement.ActualWidth, _context.RootFrameworkElement.ActualHeight))
         {
-            SetRestoredChromeOpacityImmediate(0f);
+            FinalizeRestoredLayout("sync");
         }
 
-        RestoreWindowPresenter();
-        RestoreWindowedChrome(timelineVisibleAtExit);
-
-        return completion.Task;
+        return done ? Task.CompletedTask : completion.Task;
     }
 
     public void OnKeyDown(KeyRoutedEventArgs e)
@@ -688,6 +772,8 @@ internal sealed class FullScreenController
     {
         _autoHideTimer?.Stop();
         _autoHideTimer = null;
+        ClearActiveTransitionBatch();
+        ClearControlsHideBatch();
     }
 
     private static async Task RunTransitionAsync(Func<Task> transition, string operation)
@@ -708,6 +794,8 @@ internal sealed class FullScreenController
     private void SettleWindowedAfterFailedTransition()
     {
         _transitionRevision++;
+        ClearActiveTransitionBatch();
+        ClearControlsHideBatch();
         _isEnteringFullScreen = false;
         TrySettleStep(ResetPreviewSurfaceVisual, "visual-reset");
         TrySettleStep(HideBackdropScrim, "scrim-reset");
@@ -716,7 +804,7 @@ internal sealed class FullScreenController
         TrySettleStep(MoveChromeToWindow, "chrome-move");
         TrySettleStep(() =>
         {
-            if (IsInFullScreenPresenter()) RestoreWindowPresenter();
+            if (IsInFullScreenPresenter()) _ = RestoreWindowPresenter();
         }, "presenter");
         TrySettleStep(() => RestoreWindowedChrome(ShouldShowFlashbackTimeline()), "layout");
         TrySettleStep(CompleteExit, "complete");
@@ -772,15 +860,40 @@ internal sealed class FullScreenController
         }
     }
 
-    private void RestoreWindowPresenter()
+    private (double SetPresenterMs, double MoveResizeMs, bool MovedResized, string AfterPresenterBounds) RestoreWindowPresenter()
     {
         var appWindow = _context.GetAppWindow();
+        var presenterStart = Stopwatch.GetTimestamp();
         appWindow.SetPresenter(AppWindowPresenterKind.Overlapped);
-        appWindow.Move(_preFullScreenPosition);
-        appWindow.Resize(new Windows.Graphics.SizeInt32(_preFullScreenBounds.Width, _preFullScreenBounds.Height));
+        var setPresenterMs = Stopwatch.GetElapsedTime(presenterStart).TotalMilliseconds;
+        var afterPresenterBounds = $"{appWindow.Position.X},{appWindow.Position.Y},{appWindow.Size.Width}x{appWindow.Size.Height}";
+
+        var moveResizeStart = Stopwatch.GetTimestamp();
+        var movedResized = false;
+        if (_preFullScreenWasMaximized)
+        {
+            if (appWindow.Presenter is OverlappedPresenter restoredPresenter &&
+                restoredPresenter.State != OverlappedPresenterState.Maximized)
+            {
+                restoredPresenter.Maximize();
+                movedResized = true;
+            }
+        }
+        else if (_preFullScreenBounds.Width > 0 && _preFullScreenBounds.Height > 0 &&
+                 (appWindow.Position.X != _preFullScreenBounds.X ||
+                  appWindow.Position.Y != _preFullScreenBounds.Y ||
+                  appWindow.Size.Width != _preFullScreenBounds.Width ||
+                  appWindow.Size.Height != _preFullScreenBounds.Height))
+        {
+            appWindow.MoveAndResize(_preFullScreenBounds);
+            movedResized = true;
+        }
+
+        var moveResizeMs = Stopwatch.GetElapsedTime(moveResizeStart).TotalMilliseconds;
+        return (setPresenterMs, moveResizeMs, movedResized, afterPresenterBounds);
     }
 
-    private void RestoreWindowedChrome(bool showTimeline)
+    private void RestoreWindowedChrome(bool showTimeline, bool enableVideoClip = true)
     {
         if (_context.CustomTitleBar != null)
         {
@@ -790,7 +903,10 @@ internal sealed class FullScreenController
         _context.PreviewBorder.Margin = new Thickness(16);
         _context.PreviewShadowHost.Margin = new Thickness(0);
         _context.PreviewShadowHost.CornerRadius = new CornerRadius(6);
-        _context.SetFullScreenVideoClipDisabled?.Invoke(false);
+        if (enableVideoClip)
+        {
+            _context.SetFullScreenVideoClipDisabled?.Invoke(false);
+        }
 
         _context.ControlBarBorder.Visibility = Visibility.Visible;
         _context.ControlBarShadowHost.Visibility = Visibility.Visible;
@@ -846,7 +962,11 @@ internal sealed class FullScreenController
         _context.SetFullScreenVideoClipDisabled?.Invoke(false);
         ReleaseRendererTransitionGate();
         UpdateButtonState();
-        _context.UpdateVideoContentOverlays();
+        if (_context.PreviewContentGrid.ActualHeight < _context.RootFrameworkElement.ActualHeight - 1.0)
+        {
+            _context.UpdateVideoContentOverlays();
+        }
+
         _context.VideoShadowHost.Visibility = Visibility.Visible;
         _context.FadeInVideoShadow();
     }
@@ -962,15 +1082,6 @@ internal sealed class FullScreenController
         }
     }
 
-    private void FadeInRestoredChrome()
-    {
-        FadeInElementVisualOpacity(_context.ControlBarBorder, ExitChromeFadeDuration);
-        if (_context.CustomTitleBar != null)
-        {
-            FadeInElementVisualOpacity(_context.CustomTitleBar, ExitChromeFadeDuration);
-        }
-    }
-
     private static void SetElementVisualOpacityImmediate(UIElement element, float opacity)
     {
         var visual = ElementCompositionPreview.GetElementVisual(element);
@@ -978,17 +1089,36 @@ internal sealed class FullScreenController
         visual.Opacity = opacity;
     }
 
-    private static void FadeInElementVisualOpacity(UIElement element, TimeSpan duration)
+    private void ClearActiveTransitionBatch()
     {
-        var visual = ElementCompositionPreview.GetElementVisual(element);
-        var compositor = visual.Compositor;
-        using var easing = compositor.CreateCubicBezierEasingFunction(LiftEaseP1, LiftEaseP2);
-        using var anim = compositor.CreateScalarKeyFrameAnimation();
-        anim.InsertKeyFrame(0f, 0f);
-        anim.InsertKeyFrame(1f, 1f, easing);
-        anim.Duration = duration;
-        anim.StopBehavior = AnimationStopBehavior.LeaveCurrentValue;
-        visual.StartAnimation("Opacity", anim);
+        _activeTransitionFailsafe?.Stop();
+        _activeTransitionFailsafe = null;
+        if (_activeTransitionBatch != null)
+        {
+            if (_activeTransitionBatchHandler != null)
+            {
+                _activeTransitionBatch.Completed -= _activeTransitionBatchHandler;
+            }
+
+            _activeTransitionBatch.Dispose();
+            _activeTransitionBatch = null;
+            _activeTransitionBatchHandler = null;
+        }
+    }
+
+    private void ClearControlsHideBatch()
+    {
+        if (_controlsHideBatch != null)
+        {
+            if (_controlsHideBatchHandler != null)
+            {
+                _controlsHideBatch.Completed -= _controlsHideBatchHandler;
+            }
+
+            _controlsHideBatch.Dispose();
+            _controlsHideBatch = null;
+            _controlsHideBatchHandler = null;
+        }
     }
 
     private PreviewLayoutRect MeasureCurrentFittedVideoRect()
@@ -1186,21 +1316,24 @@ internal sealed class FullScreenController
         opacityAnim.InsertKeyFrame(1f, 0f, easing);
         opacityAnim.Duration = TimeSpan.FromMilliseconds(180);
 
+        ClearControlsHideBatch();
         var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
-        visual.StartAnimation("Translation", translationAnim);
-        visual.StartAnimation("Opacity", opacityAnim);
-        batch.End();
-
-        batch.Completed += (_, _) =>
+        _controlsHideBatch = batch;
+        _controlsHideBatchHandler = (_, _) =>
         {
             _context.DispatcherQueue.TryEnqueue(() =>
             {
+                ClearControlsHideBatch();
                 if (!_controlsVisible)
                 {
                     _context.FullScreenControlsOverlay.IsHitTestVisible = false;
                 }
             });
         };
+        batch.Completed += _controlsHideBatchHandler;
+        visual.StartAnimation("Translation", translationAnim);
+        visual.StartAnimation("Opacity", opacityAnim);
+        batch.End();
     }
 
     private bool IsPointerWithinControlsBand(

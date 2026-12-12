@@ -758,6 +758,19 @@ internal sealed partial class D3D11PreviewRenderer
         var swapChain = _swapChain ?? throw new InvalidOperationException("Swap chain is not initialized.");
 
         TryCaptureFrameBeforePresent(rendererMode);
+
+        // Apply any post-resize or pending composition scale transform right before Present()
+        // so the newly rendered back buffer and DXGI MatrixTransform commit atomically.
+        var postResizeTransform = Interlocked.Exchange(ref _pendingPostResizeTransformUpdate, 0) != 0;
+        var dirtyTransform = Interlocked.Exchange(ref _compositionTransformDirty, 0) != 0;
+        if (postResizeTransform || dirtyTransform)
+        {
+            ApplyCompositionScaleTransformLocked(
+                swapChain,
+                postResizeTransform ? "post_resize" : "pre_present",
+                force: postResizeTransform);
+        }
+
         var presentStart = Stopwatch.GetTimestamp();
         var presentResult = swapChain.Present((uint)_presentSyncInterval, PresentFlags.None);
         var presentEnd = Stopwatch.GetTimestamp();
