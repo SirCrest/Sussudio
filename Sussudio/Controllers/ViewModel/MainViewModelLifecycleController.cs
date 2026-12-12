@@ -78,6 +78,7 @@ internal readonly record struct MainViewModelCaptureSelectionSnapshot(
     double? AutoResolvedFrameRate,
     string SelectedVideoFormat,
     int MjpegDecoderCount,
+    bool MjpegGpuDecode,
     MediaFormat? SelectedFormat,
     bool IsHdrAvailable,
     bool IsHdrEnabled,
@@ -116,6 +117,7 @@ internal readonly record struct MainViewModelCaptureSelectionSnapshot(
            AreNullableEqual(AutoResolvedFrameRate, other.AutoResolvedFrameRate) &&
            string.Equals(SelectedVideoFormat, other.SelectedVideoFormat, StringComparison.Ordinal) &&
            MjpegDecoderCount == other.MjpegDecoderCount &&
+           MjpegGpuDecode == other.MjpegGpuDecode &&
            Equals(SelectedFormat, other.SelectedFormat) &&
            IsHdrAvailable == other.IsHdrAvailable &&
            IsHdrEnabled == other.IsHdrEnabled &&

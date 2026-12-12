@@ -33,6 +33,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
     private IGpuVideoFrameTryEncoder? _gpuRecordingEncoder;
     private FlashbackEncoderSink? _flashbackSink;
     private ParallelMjpegDecodePipeline? _mjpegPipeline;
+    private GpuMjpegDecodePipeline? _gpuMjpegPipeline;
     private MjpegPreviewJitterBuffer? _mjpegPreviewJitterBuffer;
     private readonly FrameLedger _frameLedger = new();
     private readonly VisualCadenceTracker _visualCadenceTracker = new(cropLeft: 0.25, cropTop: 0.25, cropWidth: 0.5, cropHeight: 0.5);
@@ -53,6 +54,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
     private bool _isP010;
     private bool _isHighFrameRateMjpegMode;
     private bool _isGpuNativeMjpegDecodeActive;
+    private bool _preferGpuMjpegDecode;
     private bool _strictPreviewTextureRequired;
     private int _fatalErrorSignaled;
     private int _consecutiveTextureFailures;
@@ -93,7 +95,11 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
     public bool IsHighFrameRateMjpegMode => Volatile.Read(ref _isHighFrameRateMjpegMode);
     public bool IsGpuNativeMjpegDecodeActive => Volatile.Read(ref _isGpuNativeMjpegDecodeActive);
     public bool IsSoftwareMjpegPipelineActive => Volatile.Read(ref _mjpegPipeline) != null;
-    public bool IsD3DOutputEnabled => Volatile.Read(ref _capture)?.IsD3DOutputEnabled == true;
+    public bool IsGpuMjpegPipelineActive => Volatile.Read(ref _gpuMjpegPipeline) != null;
+    public bool PreferGpuMjpegDecode => Volatile.Read(ref _preferGpuMjpegDecode);
+    public bool IsD3DOutputEnabled =>
+        Volatile.Read(ref _capture)?.IsD3DOutputEnabled == true ||
+        IsGpuMjpegPipelineActive;
     public string NativeInputFormat => Volatile.Read(ref _nativeInputFormat);
     public string NegotiatedFormat => Volatile.Read(ref _negotiatedFormat);
     public long VideoFramesArrived => Interlocked.Read(ref _videoFramesArrived);
@@ -227,6 +233,15 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
 
     public MjpegPipelineTimingSnapshot GetMjpegPipelineTimingSnapshot()
     {
+        var gpuPipeline = Volatile.Read(ref _gpuMjpegPipeline);
+        if (gpuPipeline != null)
+        {
+            var gpuMetrics = gpuPipeline.GetTimingMetrics();
+            return new MjpegPipelineTimingSnapshot(
+                Summary: CreateMjpegPipelineTimingSummary(gpuMetrics),
+                Details: gpuMetrics);
+        }
+
         var pipeline = Volatile.Read(ref _mjpegPipeline);
         if (pipeline == null)
         {
@@ -241,7 +256,8 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
 
     public ParallelMjpegDecodePipeline.PipelineTimingMetrics? GetFullMjpegPipelineTimingMetrics()
     {
-        return Volatile.Read(ref _mjpegPipeline)?.GetTimingMetrics();
+        return Volatile.Read(ref _gpuMjpegPipeline)?.GetTimingMetrics()
+            ?? Volatile.Read(ref _mjpegPipeline)?.GetTimingMetrics();
     }
 
     private static MjpegPipelineTimingMetrics CreateMjpegPipelineTimingSummary(ParallelMjpegDecodePipeline.PipelineTimingMetrics metrics)
@@ -278,7 +294,8 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
 
     public FrameFingerprintCadenceTracker.Metrics GetMjpegPacketHashMetrics()
     {
-        return Volatile.Read(ref _mjpegPipeline)?.GetPacketHashMetrics()
+        return Volatile.Read(ref _gpuMjpegPipeline)?.GetPacketHashMetrics()
+            ?? Volatile.Read(ref _mjpegPipeline)?.GetPacketHashMetrics()
             ?? FrameFingerprintCadenceTracker.Empty;
     }
 
@@ -316,6 +333,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
             options.RequestedPixelFormat,
             options.Fps);
         ParallelMjpegDecodePipeline? mjpegPipeline = null;
+        GpuMjpegDecodePipeline? gpuMjpegPipeline = null;
         var capture = new MfSourceReaderVideoCapture();
 
         Task InitializeSourceReaderAsync(SourceNegotiationMode sourceNegotiationMode)
@@ -339,21 +357,35 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
                         $"fallback=software type={ex.GetType().Name} msg={ex.Message}"))
                 .ConfigureAwait(false);
 
-            mjpegPipeline = CreateExternalMjpegPipelineIfNeeded(
-                negotiationMode,
-                mjpegDecoderCount,
-                options.Width,
-                options.Height,
-                options.Fps);
-
-            if (mjpegPipeline != null)
+            var resolvedFps = capture.Fps > 0 ? capture.Fps : options.Fps;
+            if (negotiationMode == SourceNegotiationMode.RawMjpgPassthrough && options.PreferGpuMjpegDecode)
             {
-                InstallMjpegPreviewJitterBuffer(capture.Fps > 0 ? capture.Fps : options.Fps);
+                gpuMjpegPipeline = TryCreateGpuMjpegPipeline(
+                    d3dManager,
+                    capture.Width > 0 ? capture.Width : options.Width,
+                    capture.Height > 0 ? capture.Height : options.Height,
+                    resolvedFps);
+            }
+
+            if (gpuMjpegPipeline == null)
+            {
+                mjpegPipeline = CreateExternalMjpegPipelineIfNeeded(
+                    negotiationMode,
+                    mjpegDecoderCount,
+                    options.Width,
+                    options.Height,
+                    options.Fps);
+
+                if (mjpegPipeline != null)
+                {
+                    InstallMjpegPreviewJitterBuffer(resolvedFps);
+                }
             }
         }
         catch
         {
             Interlocked.Exchange(ref _mjpegPreviewJitterBuffer, null)?.Dispose();
+            gpuMjpegPipeline?.Dispose();
             mjpegPipeline?.Dispose();
             try
             {
@@ -371,7 +403,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
             throw;
         }
 
-        if (!capture.IsD3DOutputEnabled)
+        if (!capture.IsD3DOutputEnabled && gpuMjpegPipeline == null)
         {
             Logger.Log("UNIFIED_VIDEO_D3D_MANAGER_INACTIVE reason=source_reader_cpu_only");
         }
@@ -382,6 +414,8 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
             _d3dManager = d3dManager;
             _ownsD3DManager = ownsD3DManager;
             _mjpegPipeline = mjpegPipeline;
+            _gpuMjpegPipeline = gpuMjpegPipeline;
+            _preferGpuMjpegDecode = options.PreferGpuMjpegDecode;
             _isP010 = capture.IsP010;
             _isHighFrameRateMjpegMode = capture.IsHighFrameRateMjpegMode;
             _isGpuNativeMjpegDecodeActive = capture.IsGpuNativeMjpegDecodeActive;
@@ -410,12 +444,18 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
 
         var mjpegDecodePath = !capture.IsHighFrameRateMjpegMode
             ? "not_applicable"
-            : capture.IsGpuNativeMjpegDecodeActive ? "gpu_native" : "software";
+            : capture.IsGpuNativeMjpegDecodeActive
+                ? "gpu_native"
+                : gpuMjpegPipeline != null
+                    ? "gpu_compute"
+                    : "software";
         Logger.Log(
             $"MJPEG_DECODE_PATH path={mjpegDecodePath} " +
             $"hfr={capture.IsHighFrameRateMjpegMode.ToString().ToLowerInvariant()} " +
             $"software_decoders={(mjpegPipeline?.DecoderCount ?? 0)} " +
-            $"fallback={(capture.IsHighFrameRateMjpegMode && negotiationMode == SourceNegotiationMode.RawMjpgPassthrough).ToString().ToLowerInvariant()}");
+            $"gpu_workers={(gpuMjpegPipeline?.WorkerCount ?? 0)} " +
+            $"prefer_gpu={options.PreferGpuMjpegDecode.ToString().ToLowerInvariant()} " +
+            $"fallback={(capture.IsHighFrameRateMjpegMode && negotiationMode == SourceNegotiationMode.RawMjpgPassthrough && gpuMjpegPipeline == null).ToString().ToLowerInvariant()}");
 
         capture.FatalErrorOccurred += OnCaptureFatalError;
     }
@@ -473,6 +513,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         CancellationTokenSource? readCts;
         MfSourceReaderVideoCapture? capture;
         ParallelMjpegDecodePipeline? mjpegPipelineToStop = null;
+        GpuMjpegDecodePipeline? gpuMjpegPipelineToStop = null;
 
         lock (_sync)
         {
@@ -506,7 +547,8 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
             lock (_sync)
             {
                 mjpegPipelineToStop = _mjpegPipeline;
-                if (mjpegPipelineToStop != null)
+                gpuMjpegPipelineToStop = _gpuMjpegPipeline;
+                if (mjpegPipelineToStop != null || gpuMjpegPipelineToStop != null)
                 {
                     _previewSink = null;
                     _pixelFormatDetectedCallback = null;
@@ -516,6 +558,11 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
             if (mjpegPipelineToStop != null)
             {
                 StopAndDisposeMjpegPipeline(mjpegPipelineToStop);
+            }
+
+            if (gpuMjpegPipelineToStop != null)
+            {
+                StopAndDisposeGpuMjpegPipeline(gpuMjpegPipelineToStop);
             }
         }
         finally
@@ -551,6 +598,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         SharedD3DDeviceManager? d3dManager;
         bool ownsD3DManager;
         ParallelMjpegDecodePipeline? mjpegPipeline;
+        GpuMjpegDecodePipeline? gpuMjpegPipeline;
         MjpegPreviewJitterBuffer? jitterBuffer;
         lock (_sync)
         {
@@ -562,9 +610,12 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
             _ownsD3DManager = true;
             mjpegPipeline = _mjpegPipeline;
             _mjpegPipeline = null;
+            gpuMjpegPipeline = _gpuMjpegPipeline;
+            _gpuMjpegPipeline = null;
             jitterBuffer = _mjpegPreviewJitterBuffer;
             _mjpegPreviewJitterBuffer = null;
             _isHighFrameRateMjpegMode = false;
+            _preferGpuMjpegDecode = false;
             _strictPreviewTextureRequired = false;
             _previewSink = null;
             _pixelFormatDetectedCallback = null;
@@ -578,7 +629,7 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
             await capture.DisposeAsync().ConfigureAwait(false);
         }
 
-        DisposeMjpegPipelineResources(mjpegPipeline, jitterBuffer);
+        DisposeMjpegPipelineResources(mjpegPipeline, gpuMjpegPipeline, jitterBuffer);
         if (ownsD3DManager)
         {
             if (disposeSharedD3DDeviceManager)
@@ -676,6 +727,35 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         return negotiationMode;
     }
 
+    private GpuMjpegDecodePipeline? TryCreateGpuMjpegPipeline(
+        SharedD3DDeviceManager d3dManager,
+        int width,
+        int height,
+        double fps)
+    {
+        GpuMjpegDecodePipeline? gpuPipeline = null;
+        try
+        {
+            gpuPipeline = new GpuMjpegDecodePipeline(
+                d3dManager,
+                width,
+                height,
+                OnGpuMjpegFrameEmitted,
+                OnMjpegPipelineFatalError,
+                fps,
+                strictFrameConsumerActive: () =>
+                    Volatile.Read(ref _recordingActive) ||
+                    Volatile.Read(ref _flashbackSink) != null);
+            return gpuPipeline;
+        }
+        catch (Exception ex)
+        {
+            gpuPipeline?.Dispose();
+            Logger.Log($"GPU_MJPEG_PIPELINE_UNAVAILABLE fallback=software type={ex.GetType().Name} msg='{ex.Message}'");
+            return null;
+        }
+    }
+
     private ParallelMjpegDecodePipeline? CreateExternalMjpegPipelineIfNeeded(
         SourceNegotiationMode negotiationMode,
         int mjpegDecoderCount,
@@ -749,11 +829,32 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         mjpegPipelineToStop.Dispose();
     }
 
+    private void StopAndDisposeGpuMjpegPipeline(GpuMjpegDecodePipeline gpuPipelineToStop)
+    {
+        if (!gpuPipelineToStop.TryStop(TimeSpan.FromSeconds(5), out var failureReason))
+        {
+            Logger.Log(
+                $"UNIFIED_VIDEO_GPU_MJPEG_STOP_TIMEOUT reason='{failureReason ?? "unknown"}' — forcing cleanup");
+        }
+
+        lock (_sync)
+        {
+            if (ReferenceEquals(_gpuMjpegPipeline, gpuPipelineToStop))
+            {
+                _gpuMjpegPipeline = null;
+            }
+        }
+
+        gpuPipelineToStop.Dispose();
+    }
+
     private static void DisposeMjpegPipelineResources(
         ParallelMjpegDecodePipeline? mjpegPipeline,
+        GpuMjpegDecodePipeline? gpuMjpegPipeline,
         MjpegPreviewJitterBuffer? jitterBuffer)
     {
         mjpegPipeline?.Dispose();
+        gpuMjpegPipeline?.Dispose();
         jitterBuffer?.Dispose();
     }
 
@@ -769,6 +870,20 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         var sourceSequence = Interlocked.Increment(ref _videoFramesArrived) - 1;
         Interlocked.Exchange(ref _lastVideoFrameArrivedTick, Environment.TickCount64);
         RecordCaptureArrived(sourceSequence, arrivalTick, width, height, frameData.Length);
+
+        var gpuPipeline = Volatile.Read(ref _gpuMjpegPipeline);
+        if (gpuPipeline != null)
+        {
+            var accepted = gpuPipeline.EnqueueFrame(frameData, width, height, arrivalTick);
+            _frameLedger.RecordEvent(
+                sourceSequence,
+                FrameLedgerStage.CompressedQueued,
+                subsystem: "mjpeg_gpu",
+                byteDepth: frameData.Length,
+                accepted: accepted,
+                reason: accepted ? null : "mjpeg_queue_rejected");
+            return;
+        }
 
         var pipeline = Volatile.Read(ref _mjpegPipeline);
         if (pipeline != null)
@@ -926,6 +1041,74 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
             frame.PixelFormat,
             frame.ArrivalTick,
             frame.SequenceNumber);
+    }
+
+    private void OnGpuMjpegFrameEmitted(
+        IntPtr gpuTexture,
+        int gpuSubresource,
+        int width,
+        int height,
+        long arrivalTick,
+        long sourceSequence)
+    {
+        if (gpuTexture == IntPtr.Zero)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _validVideoFramesDelivered);
+        FirePixelFormatObserverOnce("NV12");
+        _frameLedger.RecordEvent(
+            sourceSequence,
+            FrameLedgerStage.StrictOrderReleased,
+            subsystem: "mjpeg_gpu");
+
+        var previewSink = Volatile.Read(ref _previewSink);
+        if (!_previewSuppressed && previewSink != null)
+        {
+            try
+            {
+                var previewPresentId = Interlocked.Increment(ref _livePreviewPresentId);
+                var submitTick = Stopwatch.GetTimestamp();
+                previewSink.SubmitTexture(
+                    gpuTexture,
+                    gpuSubresource,
+                    width,
+                    height,
+                    isHdr: false,
+                    PreviewFrameTracking.Default with
+                    {
+                        ArrivalTick = arrivalTick,
+                        SourceSequenceNumber = sourceSequence,
+                        PreviewPresentId = previewPresentId,
+                        SchedulerSubmitTick = submitTick,
+                    });
+                _frameLedger.RecordEvent(
+                    sourceSequence,
+                    FrameLedgerStage.PreviewEnqueued,
+                    subsystem: "preview",
+                    accepted: true);
+                MarkPreviewVisualCadenceUnavailable("gpu_mjpeg_texture_only");
+            }
+            catch (Exception ex)
+            {
+                _frameLedger.RecordEvent(
+                    sourceSequence,
+                    FrameLedgerStage.PreviewEnqueued,
+                    subsystem: "preview",
+                    accepted: false,
+                    reason: "texture_submit_exception");
+                Logger.Log($"UNIFIED_VIDEO_GPU_MJPEG_PREVIEW_FAIL type={ex.GetType().Name} msg={ex.Message}");
+            }
+        }
+
+        var gpuEncoder = Volatile.Read(ref _gpuRecordingEncoder);
+        if (Volatile.Read(ref _recordingActive) && gpuEncoder != null)
+        {
+            EnqueueGpuRecordingFrame(gpuEncoder, gpuTexture, gpuSubresource, sourceSequence, arrivalTick);
+        }
+
+        EnqueueFlashbackGpuFrame(gpuTexture, gpuSubresource, sourceSequence, arrivalTick);
     }
 
     private void OnDualFrameArrived(

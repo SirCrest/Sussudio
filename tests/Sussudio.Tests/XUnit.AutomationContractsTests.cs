@@ -3858,7 +3858,8 @@ static partial class Program
             ("SelectedDeviceAudioMode", "Analog"),
             ("AnalogAudioGainPercent", -5d),
             ("FlashbackGpuDecode", true),
-            ("FlashbackBufferMinutes", 99));
+            ("FlashbackBufferMinutes", 99),
+            ("MjpegGpuDecode", false));
 
         var plan = BuildSettingsLoadPlan(
             settings,
@@ -3890,6 +3891,7 @@ static partial class Program
         AssertEqual("mic-1", GetPropertyValue(plan, "PendingMicrophoneDeviceId"), "settings load pending microphone device");
         AssertEqual("Analog", GetPropertyValue(plan, "PendingDeviceAudioMode"), "settings load pending audio mode");
         AssertEqual(-5d, GetPropertyValue(plan, "PendingAnalogAudioGainPercent"), "settings load pending analog gain");
+        AssertEqual(false, GetPropertyValue(plan, "MjpegGpuDecode"), "settings load mjpeg gpu decode");
 
         return Task.CompletedTask;
     }
