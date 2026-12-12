@@ -184,14 +184,21 @@ public sealed class NoticesAndFullScreenContractsTests
         Assert.Contains("_pendingPostResizeTransformUpdate", resizeBody, StringComparison.Ordinal);
         Assert.DoesNotContain("ApplyCompositionScaleTransform(", resizeBody, StringComparison.Ordinal);
 
-        // PresentAndTrackFrame must apply pending post-resize MatrixTransform right before Present.
+        // PresentAndTrackFrame must apply pending post-resize MatrixTransform right before Present
+        // and only clear _pendingPostResizeTransformUpdate after Present succeeds.
         var presentStart = passesSource.IndexOf("private void PresentAndTrackFrame(", StringComparison.Ordinal);
         Assert.True(presentStart >= 0);
-        var presentBody = passesSource.Substring(presentStart, 1200);
-        var applyBeforePresentIndex = presentBody.IndexOf("ApplyCompositionScaleTransformLocked(", StringComparison.Ordinal);
+        var presentEnd = passesSource.IndexOf("private static void TraceRenderedFrame(", presentStart, StringComparison.Ordinal);
+        Assert.True(presentEnd > presentStart);
+        var presentBody = passesSource.Substring(presentStart, presentEnd - presentStart);
+        var applyBeforePresentIndex = presentBody.IndexOf("ApplyCompositionScaleTransform(", StringComparison.Ordinal);
         var swapChainPresentIndex = presentBody.IndexOf("swapChain.Present(", StringComparison.Ordinal);
-        Assert.True(applyBeforePresentIndex > 0 && swapChainPresentIndex > applyBeforePresentIndex,
-            $"Expected transform apply ({applyBeforePresentIndex}) before swapChain.Present ({swapChainPresentIndex}).");
+        var clearPostResizeIndex = presentBody.IndexOf("Interlocked.Exchange(ref _pendingPostResizeTransformUpdate, 0)", StringComparison.Ordinal);
+        Assert.True(
+            applyBeforePresentIndex > 0 &&
+            swapChainPresentIndex > applyBeforePresentIndex &&
+            clearPostResizeIndex > swapChainPresentIndex,
+            $"Expected transform apply ({applyBeforePresentIndex}) < swapChain.Present ({swapChainPresentIndex}) < clearPostResize ({clearPostResizeIndex}).");
     }
 
     [Fact]
@@ -210,5 +217,9 @@ public sealed class NoticesAndFullScreenContractsTests
         // Must filter restored root layout readiness before unhiding chrome and never blank out chrome to opacity 0.
         Assert.Contains("FullScreenTransitionMath.IsWindowedRootLayoutReady(", source, StringComparison.Ordinal);
         Assert.DoesNotContain("SetRestoredChromeOpacityImmediate(0f)", source, StringComparison.Ordinal);
+
+        // Must never swallow synchronous restoration exceptions and must support shutdown cancellation.
+        Assert.DoesNotContain("return done ? Task.CompletedTask : completion.Task;", source, StringComparison.Ordinal);
+        Assert.Contains("public void CancelForShutdown()", source, StringComparison.Ordinal);
     }
 }

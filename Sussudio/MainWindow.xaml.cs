@@ -1593,6 +1593,13 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
             SettingsShelfSpacer = SettingsShelfSpacer,
             PreviewLayoutMotion = _previewLayoutMotionController,
             IsFullScreen = () => _fullScreenController?.IsFullScreenOrEntering ?? false,
+            SyncViewModelVisibility = visible =>
+            {
+                if (ViewModel.IsSettingsVisible != visible)
+                {
+                    ViewModel.IsSettingsVisible = visible;
+                }
+            },
             SettingsToggleButton = SettingsToggleButton,
         });
     }
@@ -2002,7 +2009,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         => _fullScreenController.OnControlsPointerExited(e);
 
     private void StopFullScreenAutoHideTimer()
-        => _fullScreenController.StopAutoHideTimer();
+        => _fullScreenController.CancelForShutdown();
 
     // Preview lifecycle, renderer, startup, and transition adapter wiring; behavior stays in named controllers.
     private PreviewAudioFadeController _previewAudioFadeController = null!;

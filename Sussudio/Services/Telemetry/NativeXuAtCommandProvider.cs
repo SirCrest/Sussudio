@@ -509,6 +509,7 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
             return CreateUnavailableNodeResult(interfacePath, "nativexu-signal-unstable");
         }
 
+        var isFreshSignalSample = !_hasInitialSignalRead || _rollingGroup == 0;
         if (!_hasInitialSignalRead)
         {
             _cache = default;
@@ -522,7 +523,7 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
             _rollingGroup = (_rollingGroup + 1) % RollingGroupCount;
         }
 
-        return BuildSnapshotFromCachedResults(interfacePath, nodeId);
+        return BuildSnapshotFromCachedResults(interfacePath, nodeId, isFreshSignalSample);
     }
 
     private AtCommandResult SendRollingCommand(
@@ -614,7 +615,7 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
         }
     }
 
-    private NodeReadAttempt BuildSnapshotFromCachedResults(string interfacePath, int nodeId)
+    private NodeReadAttempt BuildSnapshotFromCachedResults(string interfacePath, int nodeId, bool isFreshSignalSample)
     {
         if (_cache.Vic.Name == null && _cache.Vfreq.Name == null)
         {
@@ -628,7 +629,8 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
             logDecodeSummary: false,
             logNoDecodableSourceData: false,
             useDetailedAudioInputOrigin: false,
-            _frameRateState);
+            _frameRateState,
+            isFreshSignalSample);
         _frameRateState = nextFrameRateState;
         return attempt;
     }
@@ -855,10 +857,14 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
     private static double SnapToCanonicalFrameRate(double measured)
         => TrySnapToCanonicalFrameRate(measured, out var canonical) ? canonical : measured;
 
+    private const int NoVicDownshiftConfirmationSamples = 3;
+
     internal readonly record struct SignalFrameRateState(
         int? LastConfirmedVic,
         double? LastConfirmedVicFrameRate,
-        double? LastConfirmedNoVicFrameRate);
+        double? LastConfirmedNoVicFrameRate,
+        double? PendingNoVicDownshiftRate = null,
+        int PendingNoVicDownshiftCount = 0);
 
     /// <summary>
     /// Resolves the nominal signal mode frame rate from CEA-861 VIC and instantaneous Vfreq.
@@ -871,6 +877,13 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
         int? vicCode,
         int? vfreqHz100,
         SignalFrameRateState previousState)
+        => ResolveSignalFrameRate(vicCode, vfreqHz100, previousState, isFreshSignalSample: true);
+
+    internal static (double? FrameRateExact, SignalFrameRateState NextState) ResolveSignalFrameRate(
+        int? vicCode,
+        int? vfreqHz100,
+        SignalFrameRateState previousState,
+        bool isFreshSignalSample)
     {
         var timing = vicCode.HasValue && VicTimingMap.TryGetValue(vicCode.Value, out var mappedTiming)
             ? mappedTiming
@@ -923,13 +936,44 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
             var measuredHz = vfreqHz100.Value / 100.0;
             if (TrySnapToCanonicalFrameRate(measuredHz, out var snapped))
             {
+                if (previousState.LastConfirmedNoVicFrameRate.HasValue &&
+                    snapped < previousState.LastConfirmedNoVicFrameRate.Value - 1.0)
+                {
+                    // Under PC VRR without a CEA VIC, instantaneous Vfreq can momentarily pass
+                    // through a lower canonical rate (e.g. 144 -> 120 -> 94.30 Hz). Require
+                    // consecutive fresh signal samples before lowering the latched ceiling.
+                    if (!isFreshSignalSample)
+                    {
+                        return (previousState.LastConfirmedNoVicFrameRate.Value, previousState);
+                    }
+
+                    var matchingPending =
+                        previousState.PendingNoVicDownshiftRate.HasValue &&
+                        Math.Abs(previousState.PendingNoVicDownshiftRate.Value - snapped) <= 0.15;
+                    var nextCount = matchingPending ? previousState.PendingNoVicDownshiftCount + 1 : 1;
+                    if (nextCount >= NoVicDownshiftConfirmationSamples)
+                    {
+                        return (snapped, new SignalFrameRateState(null, null, snapped));
+                    }
+
+                    var pendingState = new SignalFrameRateState(
+                        null,
+                        null,
+                        previousState.LastConfirmedNoVicFrameRate.Value,
+                        snapped,
+                        nextCount);
+                    return (previousState.LastConfirmedNoVicFrameRate.Value, pendingState);
+                }
+
                 return (snapped, new SignalFrameRateState(null, null, snapped));
             }
 
             if (previousState.LastConfirmedNoVicFrameRate.HasValue &&
                 measuredHz <= previousState.LastConfirmedNoVicFrameRate.Value + 1.0)
             {
-                return (previousState.LastConfirmedNoVicFrameRate.Value, previousState);
+                // A non-canonical VRR dip clears any pending canonical downshift confirmation.
+                var heldState = new SignalFrameRateState(null, null, previousState.LastConfirmedNoVicFrameRate.Value);
+                return (previousState.LastConfirmedNoVicFrameRate.Value, heldState);
             }
 
             return (measuredHz, default);
@@ -1067,8 +1111,10 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
 
     private static readonly IReadOnlyDictionary<int, VicTiming> VicTimingMap = new Dictionary<int, VicTiming>
     {
+        [117] = new(3840, 2160, 100.0, false),
         [118] = new(3840, 2160, 120.0, false),
-        [119] = new(3840, 2160, 120.0, false),
+        [119] = new(3840, 2160, 100.0, false),
+        [120] = new(3840, 2160, 120.0, false),
         [97] = new(3840, 2160, 60.0, false),
         [96] = new(3840, 2160, 50.0, false),
         [95] = new(3840, 2160, 30.0, false),
@@ -1165,7 +1211,8 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
         bool logDecodeSummary,
         bool logNoDecodableSourceData,
         bool useDetailedAudioInputOrigin,
-        SignalFrameRateState previousFrameRateState)
+        SignalFrameRateState previousFrameRateState,
+        bool isFreshSignalSample = true)
     {
         var aviInfo = results.AviInfo.Success ? NativeXuAtProtocol.DecodeAviInfoFrame(results.AviInfo.Response) : AviInfoFrameInfo.Empty;
         var hdrInfo = results.HdrMetadata.Success ? NativeXuAtProtocol.DecodeHdrMetadata(results.HdrMetadata.Response) : new HdrMetadataInfo(false, null, null);
@@ -1180,7 +1227,7 @@ public sealed class NativeXuAtCommandProvider : ISourceSignalTelemetryProvider
         var timing = vicCode.HasValue && VicTimingMap.TryGetValue(vicCode.Value, out var mappedTiming)
             ? mappedTiming
             : (VicTiming?)null;
-        var (frameRateExact, nextFrameRateState) = ResolveSignalFrameRate(vicCode, vfreqHz100, previousFrameRateState);
+        var (frameRateExact, nextFrameRateState) = ResolveSignalFrameRate(vicCode, vfreqHz100, previousFrameRateState, isFreshSignalSample);
 
         var hdr2SdrState = results.Hdr2Sdr.Success && TryReadInt32(results.Hdr2Sdr.Response, out var hdr2SdrValue)
             ? (hdr2SdrValue == 1 ? (byte)1 : (byte)0)

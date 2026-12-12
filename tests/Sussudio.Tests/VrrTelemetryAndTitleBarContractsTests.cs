@@ -20,7 +20,7 @@ public sealed class VrrTelemetryAndTitleBarContractsTests
     {
         var providerType = RequireType("Sussudio.Services.Telemetry.NativeXuAtCommandProvider");
         var stateType = providerType.GetNestedType("SignalFrameRateState", BindingFlags.NonPublic | BindingFlags.Public)!;
-        var resolve = providerType.GetMethod("ResolveSignalFrameRate", StaticFlags)!;
+        var resolve = providerType.GetMethod("ResolveSignalFrameRate", StaticFlags, new[] { typeof(int?), typeof(int?), stateType })!;
 
         (double? Rate, object State) Resolve(int? vic, int? vfreqHz100, object state)
         {
@@ -67,7 +67,7 @@ public sealed class VrrTelemetryAndTitleBarContractsTests
     {
         var providerType = RequireType("Sussudio.Services.Telemetry.NativeXuAtCommandProvider");
         var stateType = providerType.GetNestedType("SignalFrameRateState", BindingFlags.NonPublic | BindingFlags.Public)!;
-        var resolve = providerType.GetMethod("ResolveSignalFrameRate", StaticFlags)!;
+        var resolve = providerType.GetMethod("ResolveSignalFrameRate", StaticFlags, new[] { typeof(int?), typeof(int?), stateType })!;
 
         (double? Rate, object State) Resolve(int? vic, int? vfreqHz100, object state)
         {
@@ -91,16 +91,52 @@ public sealed class VrrTelemetryAndTitleBarContractsTests
         Assert.Equal(60000.0 / 1001.0, laterDip.Rate!.Value, precision: 5);
     }
 
-    [Fact]
-    public void NativeXuResolveSignalFrameRate_NoVicPcVrrHoldsCanonicalRateDuringNonCanonicalDips()
+    [Theory]
+    [InlineData(117, 100.0, 10000, 100.0, 7420)]
+    [InlineData(118, 120.0, 11988, 120000.0 / 1001.0, 8740)]
+    [InlineData(119, 100.0, 10000, 100.0, 7420)]
+    [InlineData(120, 120.0, 12000, 120.0, 8740)]
+    public void NativeXuResolveSignalFrameRate_MapsCta861HighRefresh4kVicsAccurately(
+        int vic,
+        double expectedNominalHz,
+        int nominalVfreqHz100,
+        double expectedLockedHz,
+        int dipVfreqHz100)
     {
         var providerType = RequireType("Sussudio.Services.Telemetry.NativeXuAtCommandProvider");
         var stateType = providerType.GetNestedType("SignalFrameRateState", BindingFlags.NonPublic | BindingFlags.Public)!;
-        var resolve = providerType.GetMethod("ResolveSignalFrameRate", StaticFlags)!;
+        var resolve = providerType.GetMethod("ResolveSignalFrameRate", StaticFlags, new[] { typeof(int?), typeof(int?), stateType })!;
 
-        (double? Rate, object State) Resolve(int? vic, int? vfreqHz100, object state)
+        (double? Rate, object State) Resolve(int? vicCode, int? vfreqHz100, object state)
         {
-            var tuple = resolve.Invoke(null, new object?[] { vic, vfreqHz100, state })!;
+            var tuple = resolve.Invoke(null, new object?[] { vicCode, vfreqHz100, state })!;
+            var rate = (double?)tuple.GetType().GetField("Item1")!.GetValue(tuple);
+            var next = tuple.GetType().GetField("Item2")!.GetValue(tuple)!;
+            return (rate, next);
+        }
+
+        var initial = Activator.CreateInstance(stateType)!;
+
+        var coldDip = Resolve(vic, dipVfreqHz100, initial);
+        Assert.Equal(expectedNominalHz, coldDip.Rate!.Value, precision: 5);
+
+        var confirmed = Resolve(vic, nominalVfreqHz100, coldDip.State);
+        Assert.Equal(expectedLockedHz, confirmed.Rate!.Value, precision: 5);
+
+        var laterDip = Resolve(vic, dipVfreqHz100, confirmed.State);
+        Assert.Equal(expectedLockedHz, laterDip.Rate!.Value, precision: 5);
+    }
+
+    [Fact]
+    public void NativeXuResolveSignalFrameRate_NoVicPcVrrRequiresFreshConfirmationBeforeLoweringCeiling()
+    {
+        var providerType = RequireType("Sussudio.Services.Telemetry.NativeXuAtCommandProvider");
+        var stateType = providerType.GetNestedType("SignalFrameRateState", BindingFlags.NonPublic | BindingFlags.Public)!;
+        var resolve = providerType.GetMethod("ResolveSignalFrameRate", StaticFlags, new[] { typeof(int?), typeof(int?), stateType, typeof(bool) })!;
+
+        (double? Rate, object State) Resolve(int? vic, int? vfreqHz100, object state, bool isFresh)
+        {
+            var tuple = resolve.Invoke(null, new object?[] { vic, vfreqHz100, state, isFresh })!;
             var rate = (double?)tuple.GetType().GetField("Item1")!.GetValue(tuple);
             var next = tuple.GetType().GetField("Item2")!.GetValue(tuple)!;
             return (rate, next);
@@ -109,16 +145,34 @@ public sealed class VrrTelemetryAndTitleBarContractsTests
         var state = Activator.CreateInstance(stateType)!;
 
         // PC 144 Hz (no CEA VIC).
-        var locked144 = Resolve(null, 14400, state);
+        var locked144 = Resolve(null, 14400, state, isFresh: true);
         Assert.Equal(144.0, locked144.Rate!.Value, precision: 5);
 
-        // Non-canonical VRR dip (94.30 Hz) stays locked on 144 Hz.
-        var dip = Resolve(null, 9430, locked144.State);
-        Assert.Equal(144.0, dip.Rate!.Value, precision: 5);
+        // Momentary VRR sweep through lower canonical 120 Hz + cached rolling polls must NOT drop the ceiling.
+        var dip120Fresh = Resolve(null, 12000, locked144.State, isFresh: true);
+        Assert.Equal(144.0, dip120Fresh.Rate!.Value, precision: 5);
+        var dip120Cached1 = Resolve(null, 12000, dip120Fresh.State, isFresh: false);
+        Assert.Equal(144.0, dip120Cached1.Rate!.Value, precision: 5);
+        var dip120Cached2 = Resolve(null, 12000, dip120Cached1.State, isFresh: false);
+        Assert.Equal(144.0, dip120Cached2.Rate!.Value, precision: 5);
 
-        // Genuine canonical switch to 60 Hz updates cleanly.
-        var switched60 = Resolve(null, 6000, dip.State);
-        Assert.Equal(60.0, switched60.Rate!.Value, precision: 5);
+        // Non-canonical VRR dip (94.30 Hz) stays locked on 144 Hz and clears pending downshift confirmation.
+        var nonCanonicalDip = Resolve(null, 9430, dip120Cached2.State, isFresh: true);
+        Assert.Equal(144.0, nonCanonicalDip.Rate!.Value, precision: 5);
+
+        // Genuine sustained canonical switch to 60 Hz commits only after 3 fresh signal polls (cached polls don't count).
+        var down60Fresh1 = Resolve(null, 6000, nonCanonicalDip.State, isFresh: true);
+        Assert.Equal(144.0, down60Fresh1.Rate!.Value, precision: 5);
+        var down60Fresh2 = Resolve(null, 6000, down60Fresh1.State, isFresh: true);
+        Assert.Equal(144.0, down60Fresh2.Rate!.Value, precision: 5);
+        var down60Cached = Resolve(null, 6000, down60Fresh2.State, isFresh: false);
+        Assert.Equal(144.0, down60Cached.Rate!.Value, precision: 5);
+        var down60Committed = Resolve(null, 6000, down60Cached.State, isFresh: true);
+        Assert.Equal(60.0, down60Committed.Rate!.Value, precision: 5);
+
+        // Genuine upshift back to 144 Hz applies immediately.
+        var upshift144 = Resolve(null, 14400, down60Committed.State, isFresh: true);
+        Assert.Equal(144.0, upshift144.Rate!.Value, precision: 5);
     }
 
     [Fact]
@@ -191,6 +245,67 @@ public sealed class VrrTelemetryAndTitleBarContractsTests
         Assert.False((bool)isTransient.Invoke(null, new[] { lockedModeKey, BuildSnapshot(1920, 1080, 54.82, false) })!);
         Assert.False((bool)isTransient.Invoke(null, new[] { lockedModeKey, BuildSnapshot(3840, 2160, 54.82, true) })!);
         Assert.False((bool)isTransient.Invoke(null, new object?[] { null, BuildSnapshot(3840, 2160, 54.82, false) })!);
+    }
+
+    [Theory]
+    [InlineData(75.0)]
+    [InlineData(90.0)]
+    [InlineData(165.0)]
+    [InlineData(180.0)]
+    public void SourceTelemetryController_AcceptsSustainedNonCanonicalRefreshRatesWhileFilteringJitter(double steadyHz)
+    {
+        var controllerType = RequireType("Sussudio.Controllers.MainViewModelSourceTelemetryController");
+        var snapshotType = RequireType("Sussudio.Models.SourceSignalTelemetrySnapshot");
+        var stateType = controllerType.GetNestedType("NonCanonicalRateSuppressionState", BindingFlags.NonPublic | BindingFlags.Public)!;
+        var evaluate = controllerType.GetMethod("EvaluateNonCanonicalFrameRateSuppression", StaticFlags)!;
+
+        object BuildSnapshot(double fps, DateTimeOffset timestampUtc)
+        {
+            var snap = Activator.CreateInstance(snapshotType)!;
+            snapshotType.GetProperty("Width")!.SetValue(snap, 2560);
+            snapshotType.GetProperty("Height")!.SetValue(snap, 1440);
+            snapshotType.GetProperty("FrameRateExact")!.SetValue(snap, fps);
+            snapshotType.GetProperty("IsHdr")!.SetValue(snap, false);
+            snapshotType.GetProperty("TimestampUtc")!.SetValue(snap, timestampUtc);
+            return snap;
+        }
+
+        (bool Suppress, object State) Evaluate(string? modeKey, double fps, DateTimeOffset ts, object state)
+        {
+            var tuple = evaluate.Invoke(null, new object?[] { modeKey, BuildSnapshot(fps, ts), state })!;
+            var suppress = (bool)tuple.GetType().GetField("Item1")!.GetValue(tuple)!;
+            var next = tuple.GetType().GetField("Item2")!.GetValue(tuple)!;
+            return (suppress, next);
+        }
+
+        const string lockedModeKey = "2560x1440@60/1:sdr";
+        var t0 = new DateTimeOffset(2026, 12, 12, 1, 0, 0, TimeSpan.Zero);
+        var state = Activator.CreateInstance(stateType)!;
+
+        // Unstable VRR jitter never satisfies confirmation even across >4 seconds.
+        foreach (var (fps, sec) in new[] { (54.82, 0), (52.45, 2), (56.59, 4), (51.20, 6) })
+        {
+            var r = Evaluate(lockedModeKey, fps, t0.AddSeconds(sec), state);
+            Assert.True(r.Suppress);
+            state = r.State;
+        }
+
+        // Steady non-canonical refresh rate (e.g. 75/90/165/180 Hz):
+        // 1st sample suppressed, duplicate timestamp ignored, <4s window still suppressed, >=3 samples & >=4s accepted.
+        var s1 = Evaluate(lockedModeKey, steadyHz, t0.AddSeconds(10), state);
+        Assert.True(s1.Suppress);
+
+        var s1Dup = Evaluate(lockedModeKey, steadyHz, t0.AddSeconds(10), s1.State);
+        Assert.True(s1Dup.Suppress);
+
+        var s2 = Evaluate(lockedModeKey, steadyHz + 0.05, t0.AddSeconds(12), s1Dup.State);
+        Assert.True(s2.Suppress);
+
+        var s3TooEarly = Evaluate(lockedModeKey, steadyHz - 0.05, t0.AddSeconds(13), s2.State);
+        Assert.True(s3TooEarly.Suppress);
+
+        var s4Accepted = Evaluate(lockedModeKey, steadyHz, t0.AddSeconds(14.5), s3TooEarly.State);
+        Assert.False(s4Accepted.Suppress);
     }
 
     [Fact]

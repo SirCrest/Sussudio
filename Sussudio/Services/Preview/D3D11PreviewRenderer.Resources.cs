@@ -213,6 +213,10 @@ internal sealed partial class D3D11PreviewRenderer
     // thread between the shared-device decision and renderer-owned device creation,
     // the window a concurrent hand-over has to be caught in. The app never sets it.
     private Action? _afterSharedDeviceDecision = null;
+    // Fault injection for PreviewRendererDeviceLostTests: runs on the render thread
+    // immediately after ResizeBuffers succeeds so tests can inject a concurrent Stop()
+    // or DropPendingFrames() generation bump during resize. The app never sets it.
+    private Action? _afterResizeBuffers = null;
 
     // Shader resources live beside device, swap-chain, and top-level D3D cleanup state.
     [ComImport]
@@ -670,7 +674,11 @@ internal sealed partial class D3D11PreviewRenderer
 
         var (swapChain, pixelWidth, pixelHeight) = InitializeCompositionSwapChain(device);
         ConfigureMediaPresentDuration();
-        ApplyCompositionScaleTransformLocked(swapChain, "init", force: true);
+        lock (GetSwapChainTransformLock())
+        {
+            ApplyCompositionScaleTransform(swapChain, "init", force: true);
+        }
+
         BindSwapChainToPanel(swapChain);
         // SDR VideoProcessor rendering does not use HLSL shaders; skip ~40 ms of
         // runtime D3DCompile on startup and compile lazily if HDR or NV12 shader paths run.
@@ -774,6 +782,7 @@ internal sealed partial class D3D11PreviewRenderer
         DisposeProcessorResources();
         // ResizeBuffers preserves the swap chain and its waitable handle.
         Interlocked.Exchange(ref _swapChainColorSpaceDirty, 1);
+        _afterResizeBuffers?.Invoke();
     }
 
     private void EnsureHdrCapableSwapChainOrFallbackToSdr(

@@ -81,6 +81,7 @@ internal sealed class FullScreenController
     private bool _preFullScreenWasMaximized;
     private double _preFullScreenRootWidth;
     private double _preFullScreenRootHeight;
+    private double _preFullScreenRasterizationScale = 1.0;
     private ScreenRectInt _preFullScreenMonitorBounds;
     private PreviewLayoutRect _preFullScreenVideoInMonDip;
     private bool _preFullScreenSettingsVisible;
@@ -99,6 +100,8 @@ internal sealed class FullScreenController
     private CompositionScopedBatch? _activeTransitionBatch;
     private TypedEventHandler<object, CompositionBatchCompletedEventArgs>? _activeTransitionBatchHandler;
     private DispatcherQueueTimer? _activeTransitionFailsafe;
+    private Action<bool>? _cancelPendingLayoutWait;
+    private Action? _cancelActiveTransitionCompletion;
     private CompositionScopedBatch? _controlsHideBatch;
     private TypedEventHandler<object, CompositionBatchCompletedEventArgs>? _controlsHideBatchHandler;
 
@@ -188,6 +191,7 @@ internal sealed class FullScreenController
                 appWindow.Size.Width, appWindow.Size.Height);
             _preFullScreenRootWidth = _context.RootFrameworkElement.ActualWidth;
             _preFullScreenRootHeight = _context.RootFrameworkElement.ActualHeight;
+            _preFullScreenRasterizationScale = GetRasterizationScale();
             _preFullScreenMonitorBounds = GetMonitorOuterBounds(appWindow);
 
             var clientOriginPhys = GetClientScreenOrigin(appWindow);
@@ -200,12 +204,11 @@ internal sealed class FullScreenController
             else
             {
                 var clientFittedDip = MeasureCurrentFittedVideoRect();
-                var scale = GetRasterizationScale();
                 _preFullScreenVideoInMonDip = FullScreenTransitionMath.ProjectClientRectToMonitorDip(
                     clientFittedDip,
                     clientOriginPhys,
                     _preFullScreenMonitorBounds,
-                    scale);
+                    _preFullScreenRasterizationScale);
             }
 
             _context.EndFlashbackScrubForFullScreen();
@@ -218,6 +221,7 @@ internal sealed class FullScreenController
         }
 
         var revision = ++_transitionRevision;
+        CancelActiveTransitionWork(cancelCompletion: true);
         _isEnteringFullScreen = true;
         AcquireRendererTransitionGate();
         _context.CancelPreviewLayoutMotion?.Invoke();
@@ -278,21 +282,32 @@ internal sealed class FullScreenController
         DispatcherQueueTimer? fallbackTimer = null;
         SizeChangedEventHandler? onLayout = null;
 
+        void CleanupEnterLayoutWait(bool cancelCompletion)
+        {
+            if (onLayout != null)
+            {
+                _context.PreviewContentGrid.SizeChanged -= onLayout;
+                onLayout = null;
+            }
+
+            fallbackTimer?.Stop();
+            fallbackTimer = null;
+            if (cancelCompletion)
+            {
+                completion.TrySetCanceled();
+            }
+        }
+
         void BeginEnterLiftFromCurrentLayout(double width, double height)
         {
-            if (started)
+            if (started || revision != _transitionRevision)
             {
                 return;
             }
 
             started = true;
-            if (onLayout != null)
-            {
-                _context.PreviewContentGrid.SizeChanged -= onLayout;
-            }
-
-            fallbackTimer?.Stop();
-            fallbackTimer = null;
+            _cancelPendingLayoutWait = null;
+            CleanupEnterLayoutWait(cancelCompletion: false);
 
             try
             {
@@ -332,6 +347,11 @@ internal sealed class FullScreenController
 
         onLayout = (_, e) =>
         {
+            if (started || revision != _transitionRevision)
+            {
+                return;
+            }
+
             // Ignore intermediate layout passes caused by collapsing windowed chrome before
             // SetPresenter(FullScreen) expands the window to monitor dimensions.
             if (!FullScreenTransitionMath.IsFullScreenHostLayoutReady(
@@ -350,14 +370,33 @@ internal sealed class FullScreenController
         fallbackTimer = _context.DispatcherQueue.CreateTimer();
         fallbackTimer.Interval = TimeSpan.FromMilliseconds(160);
         fallbackTimer.IsRepeating = false;
-        fallbackTimer.Tick += (_, _) => BeginEnterLiftFromCurrentLayout(
-            _context.PreviewContentGrid.ActualWidth,
-            _context.PreviewContentGrid.ActualHeight);
-        fallbackTimer.Start();
+        fallbackTimer.Tick += (_, _) =>
+        {
+            if (started || revision != _transitionRevision)
+            {
+                return;
+            }
 
-        appWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
+            BeginEnterLiftFromCurrentLayout(
+                _context.PreviewContentGrid.ActualWidth,
+                _context.PreviewContentGrid.ActualHeight);
+        };
+        fallbackTimer.Start();
+        _cancelPendingLayoutWait = CleanupEnterLayoutWait;
+
+        try
+        {
+            appWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
+        }
+        catch
+        {
+            _cancelPendingLayoutWait = null;
+            CleanupEnterLayoutWait(cancelCompletion: false);
+            throw;
+        }
 
         if (!started &&
+            revision == _transitionRevision &&
             FullScreenTransitionMath.IsFullScreenHostLayoutReady(
                 _context.PreviewContentGrid.ActualWidth,
                 _context.PreviewContentGrid.ActualHeight,
@@ -376,7 +415,7 @@ internal sealed class FullScreenController
     {
         var exitStartTick = Stopwatch.GetTimestamp();
         var revision = ++_transitionRevision;
-        ClearActiveTransitionBatch();
+        CancelActiveTransitionWork(cancelCompletion: true);
         _isEnteringFullScreen = false;
         AcquireRendererTransitionGate();
         StopAutoHideTimer();
@@ -391,8 +430,11 @@ internal sealed class FullScreenController
         _controlsVisible = false;
 
         var timelineVisibleAtExit = ShouldShowFlashbackTimeline();
+        var settingsVisibleAtExit = ResolveSettingsVisibilityForExit();
+        var statsVisibleAtExit = ResolveStatsVisibilityForExit();
         var appWindow = _context.GetAppWindow();
         var currentMonitorBounds = GetMonitorOuterBounds(appWindow);
+        var currentScale = GetRasterizationScale();
         var currentFullScreenRect = MeasureCurrentFittedVideoRect();
 
         // Preferred zero-clip exit path: shrink the preview down to its exact windowed screen slot
@@ -405,14 +447,16 @@ internal sealed class FullScreenController
                 _preFullScreenTimelineVisible,
                 timelineVisibleAtExit,
                 _preFullScreenVideoInMonDip,
-                _preFullScreenStatsViewModelVisible,
-                _context.ViewModel.IsStatsVisible,
-                _preFullScreenSettingsViewModelVisible,
-                _context.ViewModel.IsSettingsVisible,
+                _preFullScreenStatsDockVisible,
+                statsVisibleAtExit,
+                _preFullScreenSettingsVisible,
+                settingsVisibleAtExit,
                 _preFullScreenSourceWidth,
                 _preFullScreenSourceHeight,
                 _context.ViewModel.SourceWidth,
-                _context.ViewModel.SourceHeight);
+                _context.ViewModel.SourceHeight,
+                _preFullScreenRasterizationScale,
+                currentScale);
 
         var preShrinkMs = 0.0;
         var preShrinkSource = "skipped";
@@ -429,14 +473,26 @@ internal sealed class FullScreenController
                 var preShrinkStartTick = Stopwatch.GetTimestamp();
                 preShrinkSource = await RunExitPreShrinkAnimationAsync(revision, currentFullScreenRect, settle).ConfigureAwait(true);
                 preShrinkMs = Stopwatch.GetElapsedTime(preShrinkStartTick).TotalMilliseconds;
+                if (revision != _transitionRevision)
+                {
+                    return;
+                }
             }
         }
 
         await RestoreWindowedSynchronouslyAsync(
+            revision,
             timelineVisibleAtExit,
+            settingsVisibleAtExit,
+            statsVisibleAtExit,
             exitStartTick,
             preShrinkMs,
             preShrinkSource).ConfigureAwait(true);
+        if (revision != _transitionRevision)
+        {
+            return;
+        }
+
         CompleteExit();
     }
 
@@ -493,6 +549,7 @@ internal sealed class FullScreenController
             }
 
             settled = true;
+            _cancelActiveTransitionCompletion = null;
             ClearActiveTransitionBatch();
 
             try
@@ -509,6 +566,7 @@ internal sealed class FullScreenController
             }
         }
 
+        _cancelActiveTransitionCompletion = () => completion.TrySetCanceled();
         var failsafe = _context.DispatcherQueue.CreateTimer();
         failsafe.Interval = EnterLiftDuration + TimeSpan.FromMilliseconds(160);
         failsafe.IsRepeating = false;
@@ -574,10 +632,12 @@ internal sealed class FullScreenController
             }
 
             settled = true;
+            _cancelActiveTransitionCompletion = null;
             ClearActiveTransitionBatch();
             completion.TrySetResult(source);
         }
 
+        _cancelActiveTransitionCompletion = () => completion.TrySetCanceled();
         var failsafe = _context.DispatcherQueue.CreateTimer();
         failsafe.Interval = ExitSettleDuration + TimeSpan.FromMilliseconds(160);
         failsafe.IsRepeating = false;
@@ -597,7 +657,10 @@ internal sealed class FullScreenController
     }
 
     private Task RestoreWindowedSynchronouslyAsync(
+        long revision,
         bool timelineVisibleAtExit,
+        bool settingsVisibleAtExit,
+        bool statsVisibleAtExit,
         long exitStartTick,
         double preShrinkMs,
         string preShrinkSource)
@@ -624,23 +687,36 @@ internal sealed class FullScreenController
                 _preFullScreenRootHeight,
                 preFullScreenBoundsRect,
                 _preFullScreenMonitorBounds,
-                GetRasterizationScale());
+                GetRasterizationScale(),
+                _preFullScreenRasterizationScale,
+                _preFullScreenWasMaximized);
+
+        void CleanupExitLayoutWait(bool cancelCompletion)
+        {
+            if (onRootResized != null)
+            {
+                _context.RootFrameworkElement.SizeChanged -= onRootResized;
+                onRootResized = null;
+            }
+
+            fallback?.Stop();
+            fallback = null;
+            if (cancelCompletion)
+            {
+                completion.TrySetCanceled();
+            }
+        }
 
         void FinalizeRestoredLayout(string source)
         {
-            if (done)
+            if (done || revision != _transitionRevision)
             {
                 return;
             }
 
             done = true;
-            if (onRootResized != null)
-            {
-                _context.RootFrameworkElement.SizeChanged -= onRootResized;
-            }
-
-            fallback?.Stop();
-            fallback = null;
+            _cancelPendingLayoutWait = null;
+            CleanupExitLayoutWait(cancelCompletion: false);
 
             try
             {
@@ -656,7 +732,11 @@ internal sealed class FullScreenController
                 // never flashes blank dark bars before fading chrome in.
                 SetRestoredChromeOpacityImmediate(1f);
 
-                RestoreWindowedChrome(timelineVisibleAtExit, enableVideoClip: false);
+                RestoreWindowedChrome(
+                    timelineVisibleAtExit,
+                    settingsVisibleAtExit,
+                    statsVisibleAtExit,
+                    enableVideoClip: false);
                 _context.CancelPreviewLayoutMotion?.Invoke();
                 ResetPreviewSurfaceVisual();
                 HideBackdropScrim();
@@ -695,6 +775,11 @@ internal sealed class FullScreenController
         // still-fullscreen 1920x1080 root (which previously flashed an intermediate shrunk frame).
         onRootResized = (_, e) =>
         {
+            if (done || revision != _transitionRevision)
+            {
+                return;
+            }
+
             if (!IsRestoredRootReady(e.NewSize.Width, e.NewSize.Height))
             {
                 return;
@@ -707,17 +792,39 @@ internal sealed class FullScreenController
         fallback = _context.DispatcherQueue.CreateTimer();
         fallback.Interval = TimeSpan.FromMilliseconds(160);
         fallback.IsRepeating = false;
-        fallback.Tick += (_, _) => FinalizeRestoredLayout("fallback");
+        fallback.Tick += (_, _) =>
+        {
+            if (done || revision != _transitionRevision)
+            {
+                return;
+            }
+
+            FinalizeRestoredLayout("fallback");
+        };
         fallback.Start();
+        _cancelPendingLayoutWait = CleanupExitLayoutWait;
 
-        (setPresenterMs, moveResizeMs, movedResized, afterPresenterBounds) = RestoreWindowPresenter();
+        try
+        {
+            (setPresenterMs, moveResizeMs, movedResized, afterPresenterBounds) = RestoreWindowPresenter();
+        }
+        catch
+        {
+            _cancelPendingLayoutWait = null;
+            CleanupExitLayoutWait(cancelCompletion: false);
+            throw;
+        }
 
-        if (!done && IsRestoredRootReady(_context.RootFrameworkElement.ActualWidth, _context.RootFrameworkElement.ActualHeight))
+        if (!done &&
+            revision == _transitionRevision &&
+            IsRestoredRootReady(_context.RootFrameworkElement.ActualWidth, _context.RootFrameworkElement.ActualHeight))
         {
             FinalizeRestoredLayout("sync");
         }
 
-        return done ? Task.CompletedTask : completion.Task;
+        // Always return completion.Task so synchronous restoration exceptions propagate to
+        // RunSettledTransitionAsync -> SettleWindowedAfterFailedTransition instead of being swallowed.
+        return completion.Task;
     }
 
     public void OnKeyDown(KeyRoutedEventArgs e)
@@ -772,8 +879,16 @@ internal sealed class FullScreenController
     {
         _autoHideTimer?.Stop();
         _autoHideTimer = null;
-        ClearActiveTransitionBatch();
+    }
+
+    public void CancelForShutdown()
+    {
+        _transitionRevision++;
+        StopAutoHideTimer();
+        CancelActiveTransitionWork(cancelCompletion: true, releaseGate: true);
         ClearControlsHideBatch();
+        _isTransitioning = false;
+        _isEnteringFullScreen = false;
     }
 
     private static async Task RunTransitionAsync(Func<Task> transition, string operation)
@@ -794,7 +909,7 @@ internal sealed class FullScreenController
     private void SettleWindowedAfterFailedTransition()
     {
         _transitionRevision++;
-        ClearActiveTransitionBatch();
+        CancelActiveTransitionWork(cancelCompletion: false);
         ClearControlsHideBatch();
         _isEnteringFullScreen = false;
         TrySettleStep(ResetPreviewSurfaceVisual, "visual-reset");
@@ -806,7 +921,10 @@ internal sealed class FullScreenController
         {
             if (IsInFullScreenPresenter()) _ = RestoreWindowPresenter();
         }, "presenter");
-        TrySettleStep(() => RestoreWindowedChrome(ShouldShowFlashbackTimeline()), "layout");
+        TrySettleStep(() => RestoreWindowedChrome(
+            ShouldShowFlashbackTimeline(),
+            ResolveSettingsVisibilityForExit(),
+            ResolveStatsVisibilityForExit()), "layout");
         TrySettleStep(CompleteExit, "complete");
         // If Windows kept the FullScreen presenter, report full screen so Esc and F11 retry the exit.
         TrySettleStep(() =>
@@ -893,7 +1011,11 @@ internal sealed class FullScreenController
         return (setPresenterMs, moveResizeMs, movedResized, afterPresenterBounds);
     }
 
-    private void RestoreWindowedChrome(bool showTimeline, bool enableVideoClip = true)
+    private void RestoreWindowedChrome(
+        bool showTimeline,
+        bool showSettings,
+        bool showStats,
+        bool enableVideoClip = true)
     {
         if (_context.CustomTitleBar != null)
         {
@@ -911,7 +1033,7 @@ internal sealed class FullScreenController
         _context.ControlBarBorder.Visibility = Visibility.Visible;
         _context.ControlBarShadowHost.Visibility = Visibility.Visible;
         RestoreWindowedChromeMaterials();
-        if (_preFullScreenSettingsVisible)
+        if (showSettings)
         {
             _context.SettingsOverlayPanel.Visibility = Visibility.Visible;
             _context.SettingsOverlayPanel.IsHitTestVisible = true;
@@ -919,13 +1041,18 @@ internal sealed class FullScreenController
         }
         else
         {
+            _context.SettingsOverlayPanel.Visibility = Visibility.Collapsed;
             _context.SettingsOverlayPanel.IsHitTestVisible = false;
             _context.RestoreSettingsShelfSpacer?.Invoke(false);
         }
 
-        if (_preFullScreenStatsDockVisible)
+        if (showStats)
         {
             (_context.ShowStatsDockPanelImmediate ?? _context.ShowStatsDockPanel)();
+        }
+        else
+        {
+            _context.HideStatsDockPanelImmediate();
         }
 
         if (showTimeline)
@@ -942,6 +1069,39 @@ internal sealed class FullScreenController
 
         _context.RootGrid.Background = new SolidColorBrush(GraphiteCanvasColor);
     }
+
+    internal static bool ResolveRestoredDrawerVisibility(
+        bool preFullScreenVisualVisible,
+        bool preFullScreenViewModelVisible,
+        bool currentViewModelVisible,
+        bool currentVisualVisible)
+    {
+        if (currentViewModelVisible != preFullScreenViewModelVisible)
+        {
+            return currentViewModelVisible;
+        }
+
+        if (currentVisualVisible)
+        {
+            return true;
+        }
+
+        return preFullScreenVisualVisible;
+    }
+
+    private bool ResolveSettingsVisibilityForExit()
+        => ResolveRestoredDrawerVisibility(
+            _preFullScreenSettingsVisible,
+            _preFullScreenSettingsViewModelVisible,
+            _context.ViewModel.IsSettingsVisible,
+            _context.SettingsOverlayPanel.Visibility == Visibility.Visible);
+
+    private bool ResolveStatsVisibilityForExit()
+        => ResolveRestoredDrawerVisibility(
+            _preFullScreenStatsDockVisible,
+            _preFullScreenStatsViewModelVisible,
+            _context.ViewModel.IsStatsVisible,
+            _context.StatsDockPanel.Visibility == Visibility.Visible);
 
     private void CompleteEnter()
     {
@@ -1087,6 +1247,27 @@ internal sealed class FullScreenController
         var visual = ElementCompositionPreview.GetElementVisual(element);
         visual.StopAnimation("Opacity");
         visual.Opacity = opacity;
+    }
+
+    private void CancelActiveTransitionWork(bool cancelCompletion, bool releaseGate = false)
+    {
+        var cancelLayout = _cancelPendingLayoutWait;
+        _cancelPendingLayoutWait = null;
+        cancelLayout?.Invoke(cancelCompletion);
+
+        ClearActiveTransitionBatch();
+
+        var cancelTask = _cancelActiveTransitionCompletion;
+        _cancelActiveTransitionCompletion = null;
+        if (cancelCompletion)
+        {
+            cancelTask?.Invoke();
+        }
+
+        if (releaseGate)
+        {
+            ReleaseRendererTransitionGate();
+        }
     }
 
     private void ClearActiveTransitionBatch()

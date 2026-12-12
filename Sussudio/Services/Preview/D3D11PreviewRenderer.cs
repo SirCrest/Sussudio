@@ -1043,26 +1043,9 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
             return false;
         }
 
-        if (frame.SubmissionGeneration != Interlocked.Read(ref _submissionGeneration))
+        if (TryDropIfStaleGeneration(frame))
         {
-            try
-            {
-                var reason = Volatile.Read(ref _submissionGenerationDropReason);
-                if (string.IsNullOrWhiteSpace(reason))
-                {
-                    TrackFrameDropped(frame, "stale-generation", PreviewDropReason.StaleGeneration);
-                }
-                else
-                {
-                    TrackFrameDropped(frame, $"{reason}:stale", PreviewDropReason.Stale);
-                }
-
-                return true;
-            }
-            finally
-            {
-                frame.Dispose();
-            }
+            return true;
         }
 
         // Non-device-lost resize failures intentionally escape ProcessRenderThreadFrameOrIdle
@@ -1082,6 +1065,28 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         {
             TrackFrameDropped(frame, "device-lost", PreviewDropReason.DeviceLost);
             frame.Dispose();
+            return true;
+        }
+
+        // Re-check stop, shared-device reset, and submission generation after ResizeBuffers:
+        // Stop() or Flashback DropPendingFrames() can race while ResizeBuffers held or released
+        // the native fence, and no subsequent native render or color-space call may run if so.
+        if (Volatile.Read(ref _stopRequested) != 0)
+        {
+            TrackFrameDropped(frame, "renderer-stopped", PreviewDropReason.RendererStopped);
+            frame.Dispose();
+            return false;
+        }
+
+        if (Volatile.Read(ref _sharedDeviceResetPending) != 0)
+        {
+            TrackFrameDropped(frame, "shared-device-reset", PreviewDropReason.SharedDeviceReset);
+            frame.Dispose();
+            return true;
+        }
+
+        if (TryDropIfStaleGeneration(frame))
+        {
             return true;
         }
 
@@ -1147,6 +1152,33 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         }
 
         return true;
+    }
+
+    private bool TryDropIfStaleGeneration(PendingFrame frame)
+    {
+        if (frame.SubmissionGeneration == Interlocked.Read(ref _submissionGeneration))
+        {
+            return false;
+        }
+
+        try
+        {
+            var reason = Volatile.Read(ref _submissionGenerationDropReason);
+            if (string.IsNullOrWhiteSpace(reason))
+            {
+                TrackFrameDropped(frame, "stale-generation", PreviewDropReason.StaleGeneration);
+            }
+            else
+            {
+                TrackFrameDropped(frame, $"{reason}:stale", PreviewDropReason.Stale);
+            }
+
+            return true;
+        }
+        finally
+        {
+            frame.Dispose();
+        }
     }
 
     // Direct seam invoked by PreviewRendererDeviceLostTests on an uninitialized
@@ -1585,17 +1617,6 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         finally
         {
             Monitor.Exit(transformLock);
-        }
-    }
-
-    private void ApplyCompositionScaleTransformLocked(IDXGISwapChain1 swapChain, string source, bool force = false)
-    {
-        lock (GetSwapChainTransformLock())
-        {
-            if (ReferenceEquals(_swapChain, swapChain))
-            {
-                ApplyCompositionScaleTransform(swapChain, source, force);
-            }
         }
     }
 

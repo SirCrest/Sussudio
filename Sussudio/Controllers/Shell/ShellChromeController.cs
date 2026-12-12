@@ -135,6 +135,7 @@ internal sealed class SettingsShelfControllerContext
     public required FrameworkElement SettingsShelfSpacer { get; init; }
     public required PreviewLayoutMotionController PreviewLayoutMotion { get; init; }
     public Func<bool>? IsFullScreen { get; init; }
+    public Action<bool>? SyncViewModelVisibility { get; init; }
     public FrameworkElement? SettingsActiveIndicator { get; init; }
     public Button? SettingsToggleButton { get; init; }
 }
@@ -265,6 +266,7 @@ internal sealed class SettingsShelfController
         StopBatchOnly();
         _isAnimating = true;
         _targetVisible = show;
+        _context.SyncViewModelVisibility?.Invoke(show);
         UpdateActiveIndicator(show);
 
         // Disable hit-testing immediately when hiding so a fading drawer can never eat clicks.

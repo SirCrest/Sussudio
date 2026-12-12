@@ -116,29 +116,54 @@ internal sealed partial class D3D11PreviewRenderer
 
     private void ApplySwapChainColorSpaceIfDirty()
     {
-        if (Interlocked.CompareExchange(ref _swapChainColorSpaceDirty, 0, 1) != 1)
+        if (Volatile.Read(ref _swapChainColorSpaceDirty) == 0)
         {
             return;
         }
 
-        if (_swapChain3 == null || !_hdrCapableSwapChain)
+        if (!TryEnterNativeRenderCall())
         {
             return;
         }
 
-        var wantHdr = Volatile.Read(ref _hdrPassthroughEnabled) != 0;
-        var targetColorSpace = wantHdr
-            ? ColorSpaceType.RgbFullG2084NoneP2020
-            : ColorSpaceType.RgbFullG22NoneP709;
-
-        _swapChain3.SetColorSpace1(targetColorSpace);
-
-        var label = wantHdr ? "HDR10-PQ (BT.2020)" : "sRGB (BT.709)";
-        _outputColorSpaceLabel = label;
-        Logger.Log($"D3D11_PREVIEW_SWAPCHAIN_COLOR_SPACE_SET colorSpace={targetColorSpace} ({label}).");
-        if (_videoProcessor != null && _configuredHdr)
+        try
         {
-            ApplyColorSpaces(_configuredHdr);
+            if (Interlocked.CompareExchange(ref _swapChainColorSpaceDirty, 0, 1) != 1)
+            {
+                return;
+            }
+
+            if (_swapChain3 == null || !_hdrCapableSwapChain)
+            {
+                return;
+            }
+
+            var wantHdr = Volatile.Read(ref _hdrPassthroughEnabled) != 0;
+            var targetColorSpace = wantHdr
+                ? ColorSpaceType.RgbFullG2084NoneP2020
+                : ColorSpaceType.RgbFullG22NoneP709;
+
+            try
+            {
+                _swapChain3.SetColorSpace1(targetColorSpace);
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _swapChainColorSpaceDirty, 1);
+                throw;
+            }
+
+            var label = wantHdr ? "HDR10-PQ (BT.2020)" : "sRGB (BT.709)";
+            _outputColorSpaceLabel = label;
+            Logger.Log($"D3D11_PREVIEW_SWAPCHAIN_COLOR_SPACE_SET colorSpace={targetColorSpace} ({label}).");
+            if (_videoProcessor != null && _configuredHdr)
+            {
+                ApplyColorSpaces(_configuredHdr);
+            }
+        }
+        finally
+        {
+            ExitNativeRenderCall();
         }
     }
 
@@ -759,16 +784,33 @@ internal sealed partial class D3D11PreviewRenderer
 
         TryCaptureFrameBeforePresent(rendererMode);
 
-        // Apply any post-resize or pending composition scale transform right before Present()
-        // so the newly rendered back buffer and DXGI MatrixTransform commit atomically.
-        var postResizeTransform = Interlocked.Exchange(ref _pendingPostResizeTransformUpdate, 0) != 0;
-        var dirtyTransform = Interlocked.Exchange(ref _compositionTransformDirty, 0) != 0;
+        // Apply any post-resize or pending composition scale transform right before Present().
+        // Keep _pendingPostResizeTransformUpdate armed until Present() succeeds so the UI thread
+        // cannot race an intermediate MatrixTransform between transform update and Present, and
+        // so any failure retries automatically on the next frame without another size event.
+        var postResizeTransform = Volatile.Read(ref _pendingPostResizeTransformUpdate) != 0;
+        var dirtyTransform = Volatile.Read(ref _compositionTransformDirty) != 0;
         if (postResizeTransform || dirtyTransform)
         {
-            ApplyCompositionScaleTransformLocked(
-                swapChain,
-                postResizeTransform ? "post_resize" : "pre_present",
-                force: postResizeTransform);
+            lock (GetSwapChainTransformLock())
+            {
+                if (ReferenceEquals(_swapChain, swapChain))
+                {
+                    Interlocked.Exchange(ref _compositionTransformDirty, 0);
+                    try
+                    {
+                        ApplyCompositionScaleTransform(
+                            swapChain,
+                            postResizeTransform ? "post_resize" : "pre_present",
+                            force: postResizeTransform);
+                    }
+                    catch
+                    {
+                        Interlocked.Exchange(ref _compositionTransformDirty, 1);
+                        throw;
+                    }
+                }
+            }
         }
 
         var presentStart = Stopwatch.GetTimestamp();
@@ -777,7 +819,21 @@ internal sealed partial class D3D11PreviewRenderer
         presentTicks += presentEnd - presentStart;
         if (presentResult.Failure)
         {
+            if (dirtyTransform)
+            {
+                Interlocked.Exchange(ref _compositionTransformDirty, 1);
+            }
+
             throw NativeCallFailed("SwapChain.Present", presentResult);
+        }
+
+        if (postResizeTransform)
+        {
+            Interlocked.Exchange(ref _pendingPostResizeTransformUpdate, 0);
+            if (Volatile.Read(ref _compositionTransformDirty) != 0)
+            {
+                SignalFrameReady("post_resize_dirty_transform");
+            }
         }
 
         _frameLatencyTokenAcquired = false;

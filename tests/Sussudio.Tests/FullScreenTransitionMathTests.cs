@@ -175,4 +175,56 @@ public class FullScreenTransitionMathTests
         Assert.True(FullScreenTransitionMath.IsWindowedRootLayoutReady(
             1580, 940, 0, 0, floatingWin, mon, 2.0));
     }
+
+    [Fact]
+    public void DpiChangeDuringFullScreenSkipsPreShrinkAndAdaptsWindowedRootReadiness()
+    {
+        var mon = new ScreenRectInt(0, 0, 3840, 2160);
+        var floatingWin = new ScreenRectInt(300, 150, 3000, 1800);
+        var rect = new PreviewLayoutRect(800, 450, 1280, 720);
+
+        // Pre-shrink must be skipped whenever DPI rasterization scale changes in fullscreen.
+        Assert.True(FullScreenTransitionMath.CanPreShrinkBeforeRestore(
+            mon, mon, false, false, rect, savedScale: 2.0, currentScale: 2.0));
+        Assert.False(FullScreenTransitionMath.CanPreShrinkBeforeRestore(
+            mon, mon, false, false, rect, savedScale: 2.0, currentScale: 1.5));
+
+        // Window saved at 200% (1487x893 DIPs, 3000x1800 physical) restored at 150% (~2000x1200 DIPs):
+        // fullscreen root at 150% (2560x1440) is rejected while restored 1987x1187 is accepted immediately.
+        Assert.False(FullScreenTransitionMath.IsWindowedRootLayoutReady(
+            2560, 1440, 1487, 893, floatingWin, mon, scale: 1.5, savedScale: 2.0));
+        Assert.True(FullScreenTransitionMath.IsWindowedRootLayoutReady(
+            1987, 1187, 1487, 893, floatingWin, mon, scale: 1.5, savedScale: 2.0));
+
+        // Maximized window saved at 200% (1920x1032) restored at 150% (2560x1392):
+        // fullscreen 2560x1440 is rejected while maximized 2560x1392 is accepted immediately.
+        var maximizedWin = new ScreenRectInt(-16, -16, 3872, 2192);
+        Assert.False(FullScreenTransitionMath.IsWindowedRootLayoutReady(
+            2560, 1440, 1920, 1032, maximizedWin, mon, scale: 1.5, savedScale: 2.0, isMaximized: true));
+        Assert.True(FullScreenTransitionMath.IsWindowedRootLayoutReady(
+            2560, 1392, 1920, 1032, maximizedWin, mon, scale: 1.5, savedScale: 2.0, isMaximized: true));
+    }
+
+    [Fact]
+    public void ResolveRestoredDrawerVisibility_HonorsChangesMadeDuringFullScreen()
+    {
+        var controllerType = SussudioAssembly.Load().GetType("Sussudio.Controllers.FullScreenController", throwOnError: true)!;
+        var resolve = controllerType.GetMethod(
+            "ResolveRestoredDrawerVisibility",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!;
+
+        bool Resolve(bool preVisual, bool preVm, bool curVm, bool curVisual)
+            => (bool)resolve.Invoke(null, new object[] { preVisual, preVm, curVm, curVisual })!;
+
+        // Entered closed, opened via VM/button during fullscreen -> stays open on exit.
+        Assert.True(Resolve(preVisual: false, preVm: false, curVm: true, curVisual: true));
+        Assert.True(Resolve(preVisual: false, preVm: false, curVm: false, curVisual: true));
+
+        // Entered open, closed via VM during fullscreen -> stays closed on exit.
+        Assert.False(Resolve(preVisual: true, preVm: true, curVm: false, curVisual: false));
+
+        // Unchanged while temporarily collapsed for fullscreen -> restores original state.
+        Assert.True(Resolve(preVisual: true, preVm: true, curVm: true, curVisual: false));
+        Assert.False(Resolve(preVisual: false, preVm: false, curVm: false, curVisual: false));
+    }
 }
