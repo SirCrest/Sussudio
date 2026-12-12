@@ -492,16 +492,6 @@
         </Setter>
     </Style>
 
-    <!-- Severity palette aligned with Graphite Instrument semantic state colors -->
-    <Color x:Key="SeverityCriticalColor">#F2353B</Color>
-    <Color x:Key="SeverityWarningColor">#F0B43C</Color>
-    <Color x:Key="SeverityInfoColor">#EDEEF0</Color>
-    <Color x:Key="SeveritySuccessColor">#3DD68C</Color>
-    <SolidColorBrush x:Key="SeverityCriticalBrush" Color="{StaticResource SeverityCriticalColor}"/>
-    <SolidColorBrush x:Key="SeverityWarningBrush" Color="{StaticResource SeverityWarningColor}"/>
-    <SolidColorBrush x:Key="SeverityInfoBrush" Color="{StaticResource SeverityInfoColor}"/>
-    <SolidColorBrush x:Key="SeveritySuccessBrush" Color="{StaticResource SeveritySuccessColor}"/>
-
     <!-- Notice rows: understated monochrome Graphite Instrument items inside the collapsible Notices drawer -->
     <SolidColorBrush x:Key="NoticeBannerBackgroundBrush" Color="#0AFFFFFF"/>
 

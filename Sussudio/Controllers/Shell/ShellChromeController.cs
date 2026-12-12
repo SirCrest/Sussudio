@@ -1135,11 +1135,13 @@ internal sealed class NoticesDrawerControllerContext
     public required IReadOnlyList<InfoBar> Notices { get; init; }
 }
 
-internal sealed class NoticesDrawerController
+internal sealed class NoticesDrawerController : IDisposable
 {
     private readonly NoticesDrawerControllerContext _context;
+    private readonly List<(InfoBar InfoBar, long Token)> _registrations = new();
     private bool _isOpen;
     private int _activeCount;
+    private bool _disposed;
 
     public NoticesDrawerController(NoticesDrawerControllerContext context)
     {
@@ -1147,7 +1149,8 @@ internal sealed class NoticesDrawerController
         ElementCompositionPreview.SetIsTranslationEnabled(_context.NoticesDrawerPanel, true);
         foreach (var infoBar in _context.Notices)
         {
-            infoBar.RegisterPropertyChangedCallback(InfoBar.IsOpenProperty, (_, _) => RefreshCount());
+            var token = infoBar.RegisterPropertyChangedCallback(InfoBar.IsOpenProperty, (_, _) => RefreshCount());
+            _registrations.Add((infoBar, token));
         }
 
         RefreshCount();
@@ -1155,8 +1158,20 @@ internal sealed class NoticesDrawerController
 
     public bool IsOpen => _isOpen;
 
+    internal static string FormatNoticeTooltip(int activeCount)
+        => activeCount <= 0
+            ? "Notices"
+            : activeCount == 1
+                ? "1 notice"
+                : $"{activeCount} notices";
+
     public void Toggle()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         if (_isOpen)
         {
             Hide(immediate: false);
@@ -1169,6 +1184,11 @@ internal sealed class NoticesDrawerController
 
     public void Show()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         if (_activeCount == 0)
         {
             Hide(immediate: true);
@@ -1206,7 +1226,7 @@ internal sealed class NoticesDrawerController
         _context.NoticesDrawerPanel.IsHitTestVisible = false;
 
         var visual = ElementCompositionPreview.GetElementVisual(_context.NoticesDrawerPanel);
-        if (immediate || _context.NoticesDrawerPanel.Visibility != Visibility.Visible)
+        if (immediate || _disposed || _context.NoticesDrawerPanel.Visibility != Visibility.Visible)
         {
             visual.StopAnimation("Opacity");
             visual.StopAnimation("Translation.Y");
@@ -1231,7 +1251,7 @@ internal sealed class NoticesDrawerController
         var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
         batch.Completed += (_, _) => _context.DispatcherQueue.TryEnqueue(() =>
         {
-            if (!_isOpen)
+            if (!_isOpen && !_disposed)
             {
                 _context.NoticesDrawerPanel.Visibility = Visibility.Collapsed;
                 visual.Opacity = 1f;
@@ -1243,8 +1263,29 @@ internal sealed class NoticesDrawerController
         batch.End();
     }
 
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        foreach (var (infoBar, token) in _registrations)
+        {
+            infoBar.UnregisterPropertyChangedCallback(InfoBar.IsOpenProperty, token);
+        }
+
+        _registrations.Clear();
+    }
+
     private void RefreshCount()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         var count = 0;
         foreach (var infoBar in _context.Notices)
         {
@@ -1266,6 +1307,6 @@ internal sealed class NoticesDrawerController
         _context.NoticesToggleButton.Visibility = Visibility.Visible;
         ToolTipService.SetToolTip(
             _context.NoticesToggleButton,
-            count == 1 ? "1 notice" : $"{count} notices");
+            FormatNoticeTooltip(count));
     }
 }

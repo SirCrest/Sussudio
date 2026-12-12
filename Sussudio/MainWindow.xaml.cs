@@ -629,6 +629,7 @@ public sealed partial class MainWindow : Window, IAutomationWindowControl
         }
         finally
         {
+            _noticesDrawerController?.Dispose();
             WasapiWorkerQuarantine.EmergencyCloseRequested -= WasapiWorkerQuarantine_EmergencyCloseRequested;
         }
     }
