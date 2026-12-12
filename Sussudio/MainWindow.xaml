@@ -951,6 +951,10 @@
                 <Style TargetType="NumberBox" BasedOn="{StaticResource GxNumberBoxStyle}"/>
             </Border.Resources>
 
+            <ScrollViewer HorizontalScrollMode="Disabled"
+                          HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollMode="Auto"
+                          VerticalScrollBarVisibility="Auto">
             <Grid Padding="16,12" ColumnSpacing="24" MaxWidth="1480" HorizontalAlignment="Stretch">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="1.25*"/>
@@ -1116,6 +1120,7 @@
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition x:Name="OverflowRow" Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
                         <StackPanel x:Name="VideoFormatPanel" Grid.Row="0" Grid.Column="0" Spacing="3">
@@ -1196,12 +1201,33 @@
                                       HorizontalAlignment="Stretch"/>
                         </StackPanel>
 
-                        <StackPanel x:Name="DecoderCountPanel" Grid.Row="1" Grid.Column="1" Spacing="3" Visibility="Collapsed">
-                            <TextBlock Text="Decode threads" Style="{StaticResource GxShelfFieldLabelStyle}"/>
-                            <ComboBox x:Name="DecoderCountComboBox"
-                                      AutomationProperties.AutomationId="DecoderCountComboBox"
-                                      HorizontalAlignment="Stretch"
-                                      SelectionChanged="DecoderCountComboBox_SelectionChanged"/>
+                        <StackPanel Grid.Row="2"
+                                    Grid.Column="1"
+                                    Grid.ColumnSpan="4"
+                                    Orientation="Horizontal"
+                                    Spacing="16">
+                            <StackPanel x:Name="MjpegGpuDecodePanel"
+                                        Spacing="3"
+                                        Visibility="Collapsed"
+                                        ToolTipService.ToolTip="Decode high-frame-rate MJPEG on the GPU (D3D11 compute shaders to NV12) or on CPU threads">
+                                <TextBlock Text="MJPEG decode" Style="{StaticResource GxShelfFieldLabelStyle}"/>
+                                <ToggleSwitch x:Name="MjpegGpuDecodeToggle"
+                                              AutomationProperties.AutomationId="MjpegGpuDecodeToggle"
+                                              OffContent="CPU" OnContent="GPU"
+                                              MinWidth="0" MinHeight="0"
+                                              VerticalAlignment="Center"/>
+                            </StackPanel>
+
+                            <StackPanel x:Name="DecoderCountPanel"
+                                        Spacing="3"
+                                        Visibility="Collapsed"
+                                        MinWidth="96">
+                                <TextBlock Text="Decode threads" Style="{StaticResource GxShelfFieldLabelStyle}"/>
+                                <ComboBox x:Name="DecoderCountComboBox"
+                                          AutomationProperties.AutomationId="DecoderCountComboBox"
+                                          HorizontalAlignment="Stretch"
+                                          SelectionChanged="DecoderCountComboBox_SelectionChanged"/>
+                            </StackPanel>
                         </StackPanel>
                     </Grid>
 
@@ -1303,6 +1329,7 @@
                     </Grid>
                 </Grid>
             </Grid>
+            </ScrollViewer>
         </Border>
 
         <!-- Flashback NLE Timeline: docked flush above Row 4 Control Bar, two-lane (20px ruler + 48px seamless filmstrip) -->
@@ -1633,7 +1660,11 @@
                 BorderBrush="{StaticResource GxHairlineBrush}"
                 BorderThickness="0,1,0,0"
                 Canvas.ZIndex="2">
-            <!-- Centered Studio Console Strip: brings source, audio, transport, and instruments together -->
+            <!-- Centered Studio Console Strip: scales down cleanly on compact widths while staying 1:1 at normal widths -->
+            <Viewbox Stretch="Uniform"
+                     StretchDirection="DownOnly"
+                     HorizontalAlignment="Center"
+                     VerticalAlignment="Center">
             <StackPanel Orientation="Horizontal"
                         Spacing="12"
                         HorizontalAlignment="Center"
@@ -2122,6 +2153,7 @@
                                VerticalAlignment="Center"/>
                 </StackPanel>
             </StackPanel>
+            </Viewbox>
         </Border>
 
         <!-- Fullscreen: slide-up controls overlay -->

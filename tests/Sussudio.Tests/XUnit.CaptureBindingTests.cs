@@ -263,6 +263,39 @@ public sealed class CaptureBindingTests
         Assert.Contains("overlays", f.Events);
     }
 
+    [Fact]
+    public void MjpegGpuDecodeToggleSynchronizesViewModelAndHidesCpuThreadsInGpuMode()
+    {
+        var f = new OptionFixture();
+        f.Vm.SelectedVideoFormat = "MJPG";
+        f.Vm.SelectedFrameRate = 120;
+        f.Vm.MjpegGpuDecode = true;
+
+        f.Binding.ApplyInitialSelections();
+        f.Binding.AttachRecordingOptionBindings();
+        f.Presentation.UpdateDecoderCountVisibility();
+
+        Assert.True(f.MjpegGpuToggle.IsOn);
+        Assert.Equal(Visibility.Visible, f.MjpegGpuPanel.Visibility);
+        Assert.Equal(Visibility.Collapsed, f.DecoderPanel.Visibility);
+        Assert.True(f.MjpegGpuToggle.IsEnabled);
+
+        f.MjpegGpuToggle.IsOn = false;
+        f.Presentation.UpdateDecoderCountVisibility();
+        Assert.False(f.Vm.MjpegGpuDecode);
+        Assert.Equal(Visibility.Visible, f.MjpegGpuPanel.Visibility);
+        Assert.Equal(Visibility.Visible, f.DecoderPanel.Visibility);
+
+        f.Vm.MjpegGpuDecode = true;
+        Assert.True(f.Binding.TryHandlePropertyChanged(nameof(MainViewModel.MjpegGpuDecode)));
+        Assert.True(f.MjpegGpuToggle.IsOn);
+
+        f.Vm.IsRecording = true;
+        f.Presentation.ApplyHdrToggleEnabledState();
+        Assert.False(f.MjpegGpuToggle.IsEnabled);
+        Assert.False(f.Decoder.IsEnabled);
+    }
+
     private static async Task CompleteOperationAsync(TaskCompletionSource completion, Task operation, string outcome)
     {
         switch (outcome)
@@ -331,6 +364,8 @@ public sealed class CaptureBindingTests
         internal NumberBox Bitrate { get; } = new();
         internal ToggleButton Hdr { get; } = new();
         internal ToggleButton TrueHdr { get; } = new();
+        internal FrameworkElement MjpegGpuPanel { get; } = new();
+        internal ToggleSwitch MjpegGpuToggle { get; } = new();
         internal FrameworkElement DecoderPanel { get; } = new();
         internal FrameworkElement BitratePanel { get; } = new();
         internal FrameworkElement PresetPanel { get; } = new();
@@ -345,7 +380,7 @@ public sealed class CaptureBindingTests
             {
                 ViewModel = Vm, ResolutionComboBox = Resolution, FrameRateComboBox = Rate, FormatComboBox = Format,
                 QualityComboBox = Quality, PresetComboBox = Preset, SplitEncodeComboBox = Split,
-                VideoFormatComboBox = Video, DecoderCountComboBox = Decoder, CustomBitrateNumberBox = Bitrate,
+                VideoFormatComboBox = Video, DecoderCountComboBox = Decoder, MjpegGpuDecodeToggle = MjpegGpuToggle, CustomBitrateNumberBox = Bitrate,
                 HdrToggle = Hdr, TrueHdrPreviewToggle = TrueHdr,
                 ApplyInitialDecoderCountSelection = () => Events.Add("initial-decoder"), ApplyBitrateVisibility = () => Events.Add("bitrate"),
                 ApplyHdrToggleEnabledState = () => Events.Add("hdr"), ApplyAudioClipVisibility = () => Events.Add("clip"),
@@ -359,7 +394,9 @@ public sealed class CaptureBindingTests
             Presentation = new(new CaptureOptionPresentationControllerContext
             {
                 ViewModel = Vm, VideoFormatComboBox = Video, FrameRateComboBox = Rate,
-                DecoderCountPanel = DecoderPanel, DecoderCountComboBox = Decoder, HdrToggle = Hdr,
+                DecoderCountPanel = DecoderPanel, DecoderCountComboBox = Decoder,
+                MjpegGpuDecodePanel = MjpegGpuPanel, MjpegGpuDecodeToggle = MjpegGpuToggle,
+                HdrToggle = Hdr,
                 TrueHdrPreviewToggle = TrueHdr, CustomBitratePanel = BitratePanel, PresetPanel = PresetPanel, AudioClipText = Clip
             });
         }

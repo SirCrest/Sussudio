@@ -1165,6 +1165,7 @@ public sealed class CaptureConfigurationModelsTests
                 Property("FlashbackGpuDecode", typeof(bool), SetterExpectation.Set),
                 Property("FlashbackBufferMinutes", typeof(int), SetterExpectation.Set),
                 Property("MjpegDecoderCount", typeof(int), SetterExpectation.Set),
+                Property("MjpegGpuDecode", typeof(bool), SetterExpectation.Set),
                 Property("UseMjpegHighFrameRateMode", typeof(bool), SetterExpectation.None)
             });
         AssertDeclaredProperties(
@@ -1197,6 +1198,7 @@ public sealed class CaptureConfigurationModelsTests
         Assert.True(Get<bool>(settings, "FlashbackGpuDecode"));
         Assert.Equal(5, Get<int>(settings, "FlashbackBufferMinutes"));
         Assert.Equal(6, Get<int>(settings, "MjpegDecoderCount"));
+        Assert.True(Get<bool>(settings, "MjpegGpuDecode"));
         Assert.False(Get<bool>(settings, "UseMjpegHighFrameRateMode"));
 
         var outputDir = Path.Combine(Path.GetTempPath(), $"capture_settings_{Guid.NewGuid():N}");

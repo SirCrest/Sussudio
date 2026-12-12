@@ -87,6 +87,8 @@ namespace Sussudio.Models
     public sealed class MediaFormat
     {
         public string PixelFormat { get; set; } = string.Empty;
+        public uint Width { get; set; }
+        public uint Height { get; set; }
     }
 }
 
@@ -134,6 +136,7 @@ namespace Sussudio.ViewModels
         public int? SourceWidth { get; set; }
         public int? SourceHeight { get; set; }
         public int MjpegDecoderCount { get; set; }
+        public bool MjpegGpuDecode { get; set; }
         public string HdrResolutionSupportHint { get; set; } = string.Empty;
         public string HdrReadinessReason { get; set; } = string.Empty;
         public string HdrRuntimeState { get; set; } = string.Empty;

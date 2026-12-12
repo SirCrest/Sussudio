@@ -162,6 +162,7 @@ public class CaptureSettings
     public bool FlashbackGpuDecode { get; set; } = true;
     public int FlashbackBufferMinutes { get; set; } = 5;
     public int MjpegDecoderCount { get; set; } = 6;
+    public bool MjpegGpuDecode { get; set; } = true;
 
     public bool UseMjpegHighFrameRateMode =>
         IsMjpegHighFrameRateMode(RequestedPixelFormat, Width, Height, FrameRate, HdrEnabled, ForceMjpegDecode);

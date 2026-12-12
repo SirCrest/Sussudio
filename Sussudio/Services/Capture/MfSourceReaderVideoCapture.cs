@@ -21,7 +21,8 @@ public sealed record VideoCaptureNegotiationOptions(
     bool RequireP010,
     string? RequestedPixelFormat = null,
     IntPtr DxgiDeviceManager = default,
-    SourceNegotiationMode Mode = SourceNegotiationMode.Standard);
+    SourceNegotiationMode Mode = SourceNegotiationMode.Standard,
+    bool PreferGpuMjpegDecode = false);
 
 /// <summary>
 /// Requested or resolved source-reader negotiation mode. UnifiedVideoCapture
