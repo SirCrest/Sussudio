@@ -1,6 +1,9 @@
+using System;
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Xunit;
 
 namespace Sussudio.Tests;
@@ -110,6 +113,142 @@ public sealed class PreviewRendererDeviceLostTests
         fixture.DisposeAndClear("_device");
     }
 
+    [Fact]
+    public void StopRequestedDuringResizeBuffersSkipsColorSpaceAndRenderCalls()
+    {
+        var fixture = new RendererFixture();
+        fixture.InitializeForRenderLoop();
+        var okSwapChain = ScriptedSwapChainComObject.Create(setMatrixHResults: new[] { 0 }, presentHResults: new[] { 0 });
+        var colorSpaceProbe = ScriptedSwapChainComObject.Create(setMatrixHResults: new[] { 0 }, presentHResults: new[] { 0 });
+        fixture.SetWrapper("_swapChain", okSwapChain.Pointer);
+        fixture.SetWrapper("_swapChain3", colorSpaceProbe.Pointer);
+        fixture.SetWrapper("_device", okSwapChain.Pointer);
+        fixture.SetWrapper("_videoDevice", okSwapChain.Pointer);
+        fixture.Set("_hdrCapableSwapChain", true);
+        fixture.Set("_swapChainBound", 1);
+        fixture.Set("_stopRequested", 0);
+        fixture.Set("_configuredOutputWidth", 1280);
+        fixture.Set("_configuredOutputHeight", 720);
+        fixture.Set("_requestedOutputWidth", 1920);
+        fixture.Set("_requestedOutputHeight", 1080);
+
+        fixture.EnqueueDummyFrame(submissionGeneration: 1);
+        fixture.Set("_submissionGeneration", 1L);
+
+        // Simulate Stop() racing while ResizeBuffers runs.
+        fixture.Set("_afterResizeBuffers", (Action)(() => fixture.Set("_stopRequested", 1)));
+
+        var keepRunning = (bool)fixture.Invoke("ProcessRenderThreadFrameOrIdle")!;
+
+        Assert.False(keepRunning);
+        Assert.Equal(1L, fixture.Get<long>("_framesDropped"));
+        Assert.Equal(0L, fixture.Get<long>("_framesRendered"));
+        Assert.Equal(0, colorSpaceProbe.OtherCalls);
+        Assert.Equal(0, okSwapChain.PresentCalls);
+    }
+
+    [Fact]
+    public void ApplySwapChainColorSpaceIfDirtySkipsNativeCallWhenStoppedOrUnbound()
+    {
+        var fixture = new RendererFixture();
+        var colorSpaceProbe = ScriptedSwapChainComObject.Create(setMatrixHResults: new[] { 0 }, presentHResults: new[] { 0 });
+        fixture.SetWrapper("_swapChain3", colorSpaceProbe.Pointer);
+        fixture.Set("_hdrCapableSwapChain", true);
+        fixture.Set("_swapChainColorSpaceDirty", 1);
+
+        // Stopped: must not call SetColorSpace1 and must leave dirty flag intact.
+        fixture.Set("_stopRequested", 1);
+        fixture.Set("_swapChainBound", 1);
+        fixture.Invoke("ApplySwapChainColorSpaceIfDirty");
+        Assert.Equal(0, colorSpaceProbe.OtherCalls);
+        Assert.Equal(1, fixture.Get<int>("_swapChainColorSpaceDirty"));
+
+        // Unbound: must not call SetColorSpace1 and must leave dirty flag intact.
+        fixture.Set("_stopRequested", 0);
+        fixture.Set("_swapChainBound", 0);
+        fixture.Invoke("ApplySwapChainColorSpaceIfDirty");
+        Assert.Equal(0, colorSpaceProbe.OtherCalls);
+        Assert.Equal(1, fixture.Get<int>("_swapChainColorSpaceDirty"));
+    }
+
+    [Fact]
+    public void SubmissionGenerationBumpDuringResizeBuffersDropsDequeuedFrameWithoutRendering()
+    {
+        var fixture = new RendererFixture();
+        fixture.InitializeForRenderLoop();
+        var okSwapChain = ScriptedSwapChainComObject.Create(setMatrixHResults: new[] { 0 }, presentHResults: new[] { 0 });
+        var colorSpaceProbe = ScriptedSwapChainComObject.Create(setMatrixHResults: new[] { 0 }, presentHResults: new[] { 0 });
+        fixture.SetWrapper("_swapChain", okSwapChain.Pointer);
+        fixture.SetWrapper("_swapChain3", colorSpaceProbe.Pointer);
+        fixture.SetWrapper("_device", okSwapChain.Pointer);
+        fixture.SetWrapper("_videoDevice", okSwapChain.Pointer);
+        fixture.Set("_hdrCapableSwapChain", true);
+        fixture.Set("_swapChainBound", 1);
+        fixture.Set("_stopRequested", 0);
+        fixture.Set("_configuredOutputWidth", 1280);
+        fixture.Set("_configuredOutputHeight", 720);
+        fixture.Set("_requestedOutputWidth", 1920);
+        fixture.Set("_requestedOutputHeight", 1080);
+
+        fixture.EnqueueDummyFrame(submissionGeneration: 1);
+        fixture.Set("_submissionGeneration", 1L);
+
+        // Simulate Flashback DropPendingFrames() incrementing _submissionGeneration while ResizeBuffers runs.
+        fixture.Set("_afterResizeBuffers", (Action)(() =>
+        {
+            fixture.Set("_submissionGeneration", 2L);
+            fixture.Set("_submissionGenerationDropReason", "flashback-playback");
+        }));
+
+        var keepRunning = (bool)fixture.Invoke("ProcessRenderThreadFrameOrIdle")!;
+
+        Assert.True(keepRunning);
+        Assert.Equal(1L, fixture.Get<long>("_framesDropped"));
+        Assert.Equal(0L, fixture.Get<long>("_framesRendered"));
+        Assert.Equal("flashback-playback:stale", fixture.Get<string>("_lastDropReason"));
+        Assert.Equal(0, colorSpaceProbe.OtherCalls);
+        Assert.Equal(0, okSwapChain.PresentCalls);
+    }
+
+    [Fact]
+    public void PostResizeTransformFailurePreservesFlagsAndRetriesOnNextPresentWithoutAnotherSizeEvent()
+    {
+        var fixture = new RendererFixture();
+        fixture.InitializeForRenderLoop();
+        var swapChain = ScriptedSwapChainComObject.Create(
+            setMatrixHResults: new[] { Fail, 0 },
+            presentHResults: new[] { 0 });
+        fixture.SetWrapper("_swapChain", swapChain.Pointer);
+        fixture.Set("_swapChainBound", 1);
+        fixture.Set("_stopRequested", 0);
+        fixture.Set("_configuredOutputWidth", 2752);
+        fixture.Set("_configuredOutputHeight", 1548);
+        fixture.Set("_panelLogicalWidth", 1374.0);
+        fixture.Set("_panelLogicalHeight", 773.0);
+        fixture.Set("_pendingPostResizeTransformUpdate", 1);
+        fixture.Set("_compositionTransformDirty", 0);
+
+        var frame = fixture.CreateDummyFrame(submissionGeneration: 1);
+
+        // First PresentAndTrackFrame fails inside SetMatrixTransform (non-device-loss E_FAIL):
+        // both retry flags must remain armed and Present must not run.
+        var failure = Assert.ThrowsAny<Exception>(() => fixture.Invoke(
+            "PresentAndTrackFrame", frame, "test", "first frame", 0L, 0L, 0L, 0L));
+        Assert.Equal(Fail, ResultCodeOf(failure));
+        Assert.Equal(1, swapChain.SetMatrixCalls);
+        Assert.Equal(0, swapChain.PresentCalls);
+        Assert.Equal(1, fixture.Get<int>("_pendingPostResizeTransformUpdate"));
+        Assert.Equal(1, fixture.Get<int>("_compositionTransformDirty"));
+
+        // Second PresentAndTrackFrame succeeds without any new OnPanelSizeChanged call:
+        // SetMatrixTransform retries, Present runs, and both flags clear.
+        fixture.Invoke("PresentAndTrackFrame", frame, "test", "first frame", 0L, 0L, 0L, 0L);
+        Assert.Equal(2, swapChain.SetMatrixCalls);
+        Assert.Equal(1, swapChain.PresentCalls);
+        Assert.Equal(0, fixture.Get<int>("_pendingPostResizeTransformUpdate"));
+        Assert.Equal(0, fixture.Get<int>("_compositionTransformDirty"));
+    }
+
     private static int ResultCodeOf(Exception failure)
     {
         var resultCode = failure.GetType().GetProperty("ResultCode")
@@ -139,6 +278,54 @@ public sealed class PreviewRendererDeviceLostTests
 
         public void SetWrapper(string name, IntPtr nativePointer)
             => Set(name, Activator.CreateInstance(Field(name).FieldType, nativePointer));
+
+        public void InitializeForRenderLoop()
+        {
+            Set("_frameReadyEvent", new ManualResetEventSlim(false));
+            Set("_pendingFrames", Activator.CreateInstance(Field("_pendingFrames").FieldType));
+            Set("_presentCadenceLock", new object());
+            Set("_presentFrameTimeHistory", Activator.CreateInstance(Field("_presentFrameTimeHistory").FieldType, new object?[] { 64, null }));
+            Set("_presentIntervalWindowMs", new double[16]);
+            Set("_pipelineLatencyLock", new object());
+            Set("_pipelineLatencyWindowMs", new double[16]);
+            Set("_renderCpuTimingLock", new object());
+            Set("_inputUploadCpuTimingWindowMs", new double[16]);
+            Set("_renderSubmitCpuTimingWindowMs", new double[16]);
+            Set("_presentCallTimingWindowMs", new double[16]);
+            Set("_renderTotalCpuTimingWindowMs", new double[16]);
+            Set("_frameLatencyWaitTimingLock", new object());
+            Set("_frameLatencyWaitTimingWindowMs", new double[16]);
+            Set("_slowFrameDiagnosticsLock", new object());
+            Set("_slowFrameDiagnostics", Array.CreateInstance(Field("_slowFrameDiagnostics").FieldType.GetElementType()!, 16));
+            Set("_dxgiFrameStatisticsLock", new object());
+            Set("_firstFrameRaised", 1);
+            Set("_externalInputViews", Activator.CreateInstance(Field("_externalInputViews").FieldType));
+            Set("_inputViews", Array.CreateInstance(Field("_inputViews").FieldType.GetElementType()!, 0));
+            Set("_hdrYPlaneSRVs", Array.CreateInstance(Field("_hdrYPlaneSRVs").FieldType.GetElementType()!, 0));
+            Set("_hdrUVPlaneSRVs", Array.CreateInstance(Field("_hdrUVPlaneSRVs").FieldType.GetElementType()!, 0));
+            Set("_hdrStagingTextures", Array.CreateInstance(Field("_hdrStagingTextures").FieldType.GetElementType()!, 0));
+            Set("_hdrInputTextures", Array.CreateInstance(Field("_hdrInputTextures").FieldType.GetElementType()!, 0));
+        }
+
+        public object CreateDummyFrame(long submissionGeneration)
+        {
+            var pendingFrameType = _rendererType.GetNestedType("PendingFrame", BindingFlags.NonPublic)!;
+            var ctor = pendingFrameType.GetConstructors()[0];
+            var frame = ctor.Invoke(new object?[]
+            {
+                null, 0, null, 0, 1920, 1080, false, 0L, 1L, 1L, 0L, 0L, null, IntPtr.Zero, IntPtr.Zero, null, null, false
+            });
+            pendingFrameType.GetProperty("SubmissionGeneration")!.SetValue(frame, submissionGeneration);
+            return frame;
+        }
+
+        public void EnqueueDummyFrame(long submissionGeneration)
+        {
+            var frame = CreateDummyFrame(submissionGeneration);
+            var queue = Get<object>("_pendingFrames");
+            queue.GetType().GetMethod("Enqueue")!.Invoke(queue, new[] { frame });
+            Set("_pendingFrameCount", 1);
+        }
 
         public void DisposeAndClear(string name)
         {
@@ -213,5 +400,95 @@ public sealed class PreviewRendererDeviceLostTests
 
         [UnmanagedCallersOnly]
         private static void GetImmediateContext(IntPtr self, IntPtr* context) => *context = self;
+    }
+
+    // Native COM stub for IDXGISwapChain1/2/3 where QueryInterface returns self,
+    // Present (slot 8) and SetMatrixTransform (slot 34) follow scripted HRESULT sequences,
+    // and every other method (such as ResizeBuffers slot 13 or SetColorSpace1) returns S_OK
+    // while incrementing OtherCalls so tests can assert exact native call behavior.
+    private sealed unsafe class ScriptedSwapChainComObject
+    {
+        private const int SlotCount = 64;
+        private const int PresentSlot = 8;
+        private const int SetMatrixTransformSlot = 34;
+        private static readonly IntPtr SharedVtable = CreateVtable();
+        private static readonly ConcurrentDictionary<IntPtr, ScriptedSwapChainComObject> Instances = new();
+
+        private readonly int[] _setMatrixHResults;
+        private readonly int[] _presentHResults;
+
+        public IntPtr Pointer { get; }
+        public int SetMatrixCalls { get; private set; }
+        public int PresentCalls { get; private set; }
+        public int OtherCalls { get; private set; }
+
+        private ScriptedSwapChainComObject(int[] setMatrixHResults, int[] presentHResults)
+        {
+            _setMatrixHResults = setMatrixHResults;
+            _presentHResults = presentHResults;
+            var instance = (IntPtr*)Marshal.AllocHGlobal(IntPtr.Size);
+            instance[0] = SharedVtable;
+            Pointer = (IntPtr)instance;
+            Instances[Pointer] = this;
+        }
+
+        public static ScriptedSwapChainComObject Create(int[] setMatrixHResults, int[] presentHResults)
+            => new(setMatrixHResults, presentHResults);
+
+        private int NextSetMatrixResult()
+        {
+            var index = SetMatrixCalls++;
+            return _setMatrixHResults[Math.Min(index, _setMatrixHResults.Length - 1)];
+        }
+
+        private int NextPresentResult()
+        {
+            var index = PresentCalls++;
+            return _presentHResults[Math.Min(index, _presentHResults.Length - 1)];
+        }
+
+        private int RecordOtherCall()
+        {
+            OtherCalls++;
+            return 0;
+        }
+
+        private static IntPtr CreateVtable()
+        {
+            var slots = (IntPtr*)Marshal.AllocHGlobal(SlotCount * IntPtr.Size);
+            slots[0] = (IntPtr)(delegate* unmanaged<IntPtr, Guid*, IntPtr*, int>)&QueryInterface;
+            slots[1] = (IntPtr)(delegate* unmanaged<IntPtr, uint>)&InertReference;
+            slots[2] = (IntPtr)(delegate* unmanaged<IntPtr, uint>)&InertReference;
+            for (var slot = 3; slot < SlotCount; slot++)
+            {
+                slots[slot] = (IntPtr)(delegate* unmanaged<IntPtr, int>)&OnOtherCall;
+            }
+
+            slots[PresentSlot] = (IntPtr)(delegate* unmanaged<IntPtr, uint, uint, int>)&OnPresent;
+            slots[SetMatrixTransformSlot] = (IntPtr)(delegate* unmanaged<IntPtr, IntPtr, int>)&OnSetMatrixTransform;
+            return (IntPtr)slots;
+        }
+
+        [UnmanagedCallersOnly]
+        private static int QueryInterface(IntPtr self, Guid* interfaceId, IntPtr* result)
+        {
+            *result = self;
+            return 0; // S_OK
+        }
+
+        [UnmanagedCallersOnly]
+        private static uint InertReference(IntPtr self) => 1;
+
+        [UnmanagedCallersOnly]
+        private static int OnPresent(IntPtr self, uint syncInterval, uint flags)
+            => Instances.TryGetValue(self, out var obj) ? obj.NextPresentResult() : 0;
+
+        [UnmanagedCallersOnly]
+        private static int OnSetMatrixTransform(IntPtr self, IntPtr matrix)
+            => Instances.TryGetValue(self, out var obj) ? obj.NextSetMatrixResult() : 0;
+
+        [UnmanagedCallersOnly]
+        private static int OnOtherCall(IntPtr self)
+            => Instances.TryGetValue(self, out var obj) ? obj.RecordOtherCall() : 0;
     }
 }

@@ -55,6 +55,22 @@
                            FontWeight="Normal"
                            Foreground="{StaticResource GxText2Brush}"
                            VerticalAlignment="Center"/>
+                <StackPanel x:Name="TitleBarBuildDatePanel"
+                            Orientation="Horizontal"
+                            Spacing="8"
+                            VerticalAlignment="Center"
+                            Visibility="Collapsed">
+                    <TextBlock Text="&#x00B7;"
+                               FontSize="11"
+                               Foreground="{StaticResource GxText3Brush}"
+                               VerticalAlignment="Center"/>
+                    <TextBlock x:Name="TitleBarBuildDateText"
+                               AutomationProperties.AutomationId="TitleBarBuildDateText"
+                               FontSize="11"
+                               FontFamily="Consolas"
+                               Foreground="{StaticResource GxText3Brush}"
+                               VerticalAlignment="Center"/>
+                </StackPanel>
             </StackPanel>
 
             <!-- Quiet Recording Tally in Title Bar (red dot + REC, no pill border) -->

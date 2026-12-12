@@ -141,6 +141,90 @@ internal static class FullScreenTransitionMath
                Math.Abs(hostHeightDip - expectedH) <= toleranceDip;
     }
 
+    /// <summary>
+    /// Verifies that the root window layout has finished resizing back to its windowed
+    /// logical DIP dimensions after <c>SetPresenter(Overlapped)</c> so chrome restoration and
+    /// visual reset run in one atomic layout pass without an intermediate monitor-wide frame.
+    /// Accounts for DPI changes while in fullscreen so saved DIP measurements from a previous
+    /// scale do not stall restoration until the fallback timer fires.
+    /// </summary>
+    public static bool IsWindowedRootLayoutReady(
+        double rootWidthDip,
+        double rootHeightDip,
+        double expectedRootWidthDip,
+        double expectedRootHeightDip,
+        ScreenRectInt preFullScreenBoundsPhys,
+        ScreenRectInt monitorOuterBoundsPhys,
+        double scale,
+        double savedScale = 0.0,
+        bool isMaximized = false,
+        double toleranceDip = 8.0)
+    {
+        if (!double.IsFinite(rootWidthDip) || !double.IsFinite(rootHeightDip) ||
+            rootWidthDip <= 0 || rootHeightDip <= 0)
+        {
+            return false;
+        }
+
+        var scaleUnchanged =
+            !double.IsFinite(savedScale) || savedScale <= 0 ||
+            !double.IsFinite(scale) || scale <= 0 ||
+            Math.Abs(savedScale - scale) <= 0.005;
+
+        if (scaleUnchanged &&
+            double.IsFinite(expectedRootWidthDip) && expectedRootWidthDip > 0 &&
+            double.IsFinite(expectedRootHeightDip) && expectedRootHeightDip > 0)
+        {
+            return Math.Abs(rootWidthDip - expectedRootWidthDip) <= toleranceDip &&
+                   Math.Abs(rootHeightDip - expectedRootHeightDip) <= toleranceDip;
+        }
+
+        if (!double.IsFinite(scale) || scale <= 0)
+        {
+            return true;
+        }
+
+        if (isMaximized)
+        {
+            if (!monitorOuterBoundsPhys.IsValid)
+            {
+                return true;
+            }
+
+            var monH = monitorOuterBoundsPhys.Height / scale;
+            // A maximized window on a monitor with a visible taskbar is shorter than the
+            // full monitor height; once rootHeightDip drops below monitor height (or if
+            // the window has no taskbar offset), accept immediately.
+            return rootHeightDip < monH - toleranceDip ||
+                   (scaleUnchanged &&
+                    double.IsFinite(expectedRootHeightDip) &&
+                    Math.Abs(expectedRootHeightDip - monH) <= toleranceDip);
+        }
+
+        if (!preFullScreenBoundsPhys.IsValid)
+        {
+            return true;
+        }
+
+        var maxWindowW = preFullScreenBoundsPhys.Width / scale;
+        var maxWindowH = preFullScreenBoundsPhys.Height / scale;
+        if (monitorOuterBoundsPhys.IsValid)
+        {
+            var monW = monitorOuterBoundsPhys.Width / scale;
+            var monH = monitorOuterBoundsPhys.Height / scale;
+            var windowSmallerThanMonitor =
+                maxWindowW < monW - toleranceDip ||
+                maxWindowH < monH - toleranceDip;
+            if (!windowSmallerThanMonitor)
+            {
+                return true;
+            }
+        }
+
+        return rootWidthDip <= maxWindowW + toleranceDip &&
+               rootHeightDip <= maxWindowH + toleranceDip;
+    }
+
     public static bool CanPreShrinkBeforeRestore(
         ScreenRectInt savedMonitorBounds,
         ScreenRectInt currentMonitorBounds,
@@ -154,14 +238,19 @@ internal static class FullScreenTransitionMath
         int? savedSourceWidth = null,
         int? savedSourceHeight = null,
         int? currentSourceWidth = null,
-        int? currentSourceHeight = null)
+        int? currentSourceHeight = null,
+        double savedScale = 1.0,
+        double currentScale = 1.0)
     {
         if (!savedWindowedVideoInMonDip.IsValid ||
             !savedMonitorBounds.IsValid ||
             savedMonitorBounds != currentMonitorBounds ||
             savedTimelineVisible != currentTimelineVisible ||
             savedStatsVisible != currentStatsVisible ||
-            savedSettingsVisible != currentSettingsVisible)
+            savedSettingsVisible != currentSettingsVisible ||
+            !double.IsFinite(savedScale) || savedScale <= 0 ||
+            !double.IsFinite(currentScale) || currentScale <= 0 ||
+            Math.Abs(savedScale - currentScale) > 0.005)
         {
             return false;
         }

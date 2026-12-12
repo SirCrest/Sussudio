@@ -143,4 +143,83 @@ public sealed class NoticesAndFullScreenContractsTests
         var actual = (string)formatMethod.Invoke(null, new object[] { count })!;
         Assert.Equal(expected, actual);
     }
+
+    [Fact]
+    public void PreviewRendererOrdersResizeAfterLatencyWaitAndDequeueAndAppliesTransformBeforePresent()
+    {
+        var repoRoot = RuntimeContractSource.GetRepoRoot();
+        var rendererPath = Path.Combine(repoRoot, "Sussudio", "Services", "Preview", "D3D11PreviewRenderer.cs");
+        var resourcesPath = Path.Combine(repoRoot, "Sussudio", "Services", "Preview", "D3D11PreviewRenderer.Resources.cs");
+        var passesPath = Path.Combine(repoRoot, "Sussudio", "Services", "Preview", "D3D11PreviewRenderer.RenderPasses.cs");
+
+        var rendererSource = File.ReadAllText(rendererPath);
+        var resourcesSource = File.ReadAllText(resourcesPath);
+        var passesSource = File.ReadAllText(passesPath);
+
+        // In ProcessRenderThreadFrameOrIdle, latency wait and frame dequeue must happen before ResizeBuffers,
+        // and ResizeBuffers must happen before RenderFrame so resize->render->transform->present is atomic.
+        var methodStart = rendererSource.IndexOf("private bool ProcessRenderThreadFrameOrIdle()", StringComparison.Ordinal);
+        var methodEnd = rendererSource.IndexOf("private void TryResizeOutputForPendingFrame()", methodStart, StringComparison.Ordinal);
+        Assert.True(methodStart >= 0 && methodEnd > methodStart);
+        var methodBody = rendererSource.Substring(methodStart, methodEnd - methodStart);
+
+        var waitIndex = methodBody.IndexOf("WaitForFrameLatencySignal()", StringComparison.Ordinal);
+        var dequeueIndex = methodBody.IndexOf("TryDequeuePendingFrame(out var frame)", StringComparison.Ordinal);
+        var resizeIndex = methodBody.IndexOf("TryResizeOutputForPendingFrameCore(enforceNativeFence: true)", StringComparison.Ordinal);
+        var renderIndex = methodBody.IndexOf("RenderFrame(frame)", StringComparison.Ordinal);
+
+        Assert.True(waitIndex > 0 && dequeueIndex > waitIndex && resizeIndex > dequeueIndex && renderIndex > resizeIndex,
+            $"Expected wait({waitIndex}) < dequeue({dequeueIndex}) < resize({resizeIndex}) < render({renderIndex}).");
+
+        // OnPanelSizeChanged must attempt immediate synchronous MatrixTransform update on the UI thread.
+        Assert.Contains("TryApplyCompositionScaleTransformImmediate()", rendererSource, StringComparison.Ordinal);
+
+        // SetLayoutTransitionActive(false) must not subtract ResizeDebounceMilliseconds (must respect settle window).
+        Assert.DoesNotContain("- PreviewOutputSizePolicy.ResizeDebounceMilliseconds", rendererSource, StringComparison.Ordinal);
+
+        // ResizeCompositionSwapChain must defer MatrixTransform via _pendingPostResizeTransformUpdate instead of calling it early.
+        var resizeStart = resourcesSource.IndexOf("private void ResizeCompositionSwapChain(", StringComparison.Ordinal);
+        Assert.True(resizeStart >= 0);
+        var resizeBody = resourcesSource.Substring(resizeStart, 1800);
+        Assert.Contains("_pendingPostResizeTransformUpdate", resizeBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("ApplyCompositionScaleTransform(", resizeBody, StringComparison.Ordinal);
+
+        // PresentAndTrackFrame must apply pending post-resize MatrixTransform right before Present
+        // and only clear _pendingPostResizeTransformUpdate after Present succeeds.
+        var presentStart = passesSource.IndexOf("private void PresentAndTrackFrame(", StringComparison.Ordinal);
+        Assert.True(presentStart >= 0);
+        var presentEnd = passesSource.IndexOf("private static void TraceRenderedFrame(", presentStart, StringComparison.Ordinal);
+        Assert.True(presentEnd > presentStart);
+        var presentBody = passesSource.Substring(presentStart, presentEnd - presentStart);
+        var applyBeforePresentIndex = presentBody.IndexOf("ApplyCompositionScaleTransform(", StringComparison.Ordinal);
+        var swapChainPresentIndex = presentBody.IndexOf("swapChain.Present(", StringComparison.Ordinal);
+        var clearPostResizeIndex = presentBody.IndexOf("Interlocked.Exchange(ref _pendingPostResizeTransformUpdate, 0)", StringComparison.Ordinal);
+        Assert.True(
+            applyBeforePresentIndex > 0 &&
+            swapChainPresentIndex > applyBeforePresentIndex &&
+            clearPostResizeIndex > swapChainPresentIndex,
+            $"Expected transform apply ({applyBeforePresentIndex}) < swapChain.Present ({swapChainPresentIndex}) < clearPostResize ({clearPostResizeIndex}).");
+    }
+
+    [Fact]
+    public void FullScreenControllerRestoresWindowedPresenterAtomicallyWithoutBlankChromeFlash()
+    {
+        var controllerPath = Path.Combine(
+            RuntimeContractSource.GetRepoRoot(),
+            "Sussudio", "Controllers", "FullScreen", "FullScreenController.cs");
+        var source = File.ReadAllText(controllerPath);
+
+        // Must use single atomic MoveAndResize rather than separate Move + Resize calls.
+        Assert.Contains("appWindow.MoveAndResize(_preFullScreenBounds)", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("appWindow.Move(", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("appWindow.Resize(", source, StringComparison.Ordinal);
+
+        // Must filter restored root layout readiness before unhiding chrome and never blank out chrome to opacity 0.
+        Assert.Contains("FullScreenTransitionMath.IsWindowedRootLayoutReady(", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("SetRestoredChromeOpacityImmediate(0f)", source, StringComparison.Ordinal);
+
+        // Must never swallow synchronous restoration exceptions and must support shutdown cancellation.
+        Assert.DoesNotContain("return done ? Task.CompletedTask : completion.Task;", source, StringComparison.Ordinal);
+        Assert.Contains("public void CancelForShutdown()", source, StringComparison.Ordinal);
+    }
 }

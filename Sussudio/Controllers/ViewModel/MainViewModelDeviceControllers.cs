@@ -1642,6 +1642,7 @@ internal sealed class MainViewModelSourceTelemetryController
     private SourceTelemetryOrigin _lastAppliedFrameRateOrigin = SourceTelemetryOrigin.Unknown;
     private bool _hasAppliedTelemetryEnums;
     private int? _lastTelemetryAgeBucket;
+    private NonCanonicalRateSuppressionState _nonCanonicalSuppressionState;
 
     public MainViewModelSourceTelemetryController(MainViewModelSourceTelemetryControllerContext context)
     {
@@ -1707,8 +1708,19 @@ internal sealed class MainViewModelSourceTelemetryController
 
         _context.SetSourceTelemetryDiagnosticSummary(snapshot.DiagnosticSummary);
         _context.SetSourceTelemetryTimestampUtc(snapshot.TimestampUtc);
-        _context.SetDetectedSourceFrameRate(snapshot.FrameRateExact);
-        _context.SetDetectedSourceFrameRateArg(snapshot.FrameRateArg);
+
+        var (suppressTransientNonCanonical, nextSuppressionState) = EvaluateNonCanonicalFrameRateSuppression(
+            _context.ModeSelection.LastSourceModeKey,
+            snapshot,
+            _nonCanonicalSuppressionState);
+        _nonCanonicalSuppressionState = nextSuppressionState;
+
+        if (!suppressTransientNonCanonical)
+        {
+            _context.SetDetectedSourceFrameRate(snapshot.FrameRateExact);
+            _context.SetDetectedSourceFrameRateArg(snapshot.FrameRateArg);
+        }
+
         if (!_hasAppliedTelemetryEnums || _lastAppliedFrameRateOrigin != snapshot.Origin)
         {
             _context.SetSourceFrameRateOrigin(snapshot.Origin != SourceTelemetryOrigin.Unknown
@@ -1724,7 +1736,8 @@ internal sealed class MainViewModelSourceTelemetryController
         var modeKey = snapshot.GetModeKey();
         var forceSourceAutoRetarget = false;
         if (!string.IsNullOrWhiteSpace(modeKey) &&
-            !string.Equals(modeKey, _context.ModeSelection.LastSourceModeKey, StringComparison.Ordinal))
+            !string.Equals(modeKey, _context.ModeSelection.LastSourceModeKey, StringComparison.Ordinal) &&
+            !suppressTransientNonCanonical)
         {
             if (allowAutoRetarget)
             {
@@ -1766,5 +1779,131 @@ internal sealed class MainViewModelSourceTelemetryController
         {
             _context.UpdateTargetSummary();
         }
+    }
+
+    private static readonly double[] CanonicalCaptureFrameRates =
+    {
+        24000.0 / 1001.0,
+        24.0,
+        25.0,
+        30000.0 / 1001.0,
+        30.0,
+        50.0,
+        60000.0 / 1001.0,
+        60.0,
+        100.0,
+        120000.0 / 1001.0,
+        120.0,
+        144.0,
+        240.0
+    };
+
+    private const int NonCanonicalRateConfirmationObservations = 3;
+    private const double NonCanonicalRateMatchToleranceHz = 0.25;
+    private static readonly TimeSpan NonCanonicalRateConfirmationWindow = TimeSpan.FromSeconds(4);
+
+    internal readonly record struct NonCanonicalRateSuppressionState(
+        string? BaseModeIdentity,
+        double? PendingRateHz,
+        DateTimeOffset? FirstObservedUtc,
+        DateTimeOffset? LastObservedUtc,
+        int ObservationCount);
+
+    /// <summary>
+    /// Suppresses short-lived non-canonical VRR/jitter frame-rate changes on the same resolution
+    /// and HDR mode while allowing genuine sustained unfamiliar refresh rates (e.g. 75, 90, 165,
+    /// 180 Hz) to take effect once observed consistently across fresh samples over the confirmation
+    /// window.
+    /// </summary>
+    internal static (bool Suppress, NonCanonicalRateSuppressionState NextState) EvaluateNonCanonicalFrameRateSuppression(
+        string? previousModeKey,
+        SourceSignalTelemetrySnapshot snapshot,
+        NonCanonicalRateSuppressionState previousState)
+    {
+        if (!IsTransientNonCanonicalFrameRateChange(previousModeKey, snapshot))
+        {
+            return (false, default);
+        }
+
+        var expectedHdr = snapshot.IsHdr.HasValue ? (snapshot.IsHdr.Value ? "hdr" : "sdr") : "unknown-hdr";
+        var baseIdentity = $"{snapshot.Width}x{snapshot.Height}:{expectedHdr}";
+        var rate = snapshot.FrameRateExact!.Value;
+        var timestampUtc = snapshot.TimestampUtc;
+
+        var matchesPending =
+            string.Equals(previousState.BaseModeIdentity, baseIdentity, StringComparison.Ordinal) &&
+            previousState.PendingRateHz.HasValue &&
+            Math.Abs(rate - previousState.PendingRateHz.Value) <= NonCanonicalRateMatchToleranceHz;
+
+        if (!matchesPending)
+        {
+            return (true, new NonCanonicalRateSuppressionState(
+                baseIdentity,
+                rate,
+                timestampUtc,
+                timestampUtc,
+                ObservationCount: 1));
+        }
+
+        // Ignore duplicate/replayed timestamps so repeated cached snapshots cannot satisfy confirmation.
+        if (previousState.LastObservedUtc.HasValue && timestampUtc <= previousState.LastObservedUtc.Value)
+        {
+            return (true, previousState);
+        }
+
+        var firstUtc = previousState.FirstObservedUtc ?? timestampUtc;
+        var nextCount = previousState.ObservationCount + 1;
+        if (nextCount >= NonCanonicalRateConfirmationObservations &&
+            timestampUtc - firstUtc >= NonCanonicalRateConfirmationWindow)
+        {
+            return (false, default);
+        }
+
+        return (true, new NonCanonicalRateSuppressionState(
+            baseIdentity,
+            previousState.PendingRateHz,
+            firstUtc,
+            timestampUtc,
+            nextCount));
+    }
+
+    /// <summary>
+    /// Defense-in-depth against instantaneous VRR or jittered telemetry readings (e.g. 54.82 Hz)
+    /// when the resolution and HDR state are unchanged from the currently locked signal mode.
+    /// </summary>
+    internal static bool IsTransientNonCanonicalFrameRateChange(
+        string? previousModeKey,
+        SourceSignalTelemetrySnapshot snapshot)
+    {
+        if (string.IsNullOrWhiteSpace(previousModeKey) || !snapshot.HasSignalData || !snapshot.FrameRateExact.HasValue)
+        {
+            return false;
+        }
+
+        var atIndex = previousModeKey.IndexOf('@');
+        var colonIndex = previousModeKey.LastIndexOf(':');
+        if (atIndex <= 0 || colonIndex <= atIndex)
+        {
+            return false;
+        }
+
+        var expectedDimensions = $"{snapshot.Width}x{snapshot.Height}";
+        var expectedHdr = snapshot.IsHdr.HasValue ? (snapshot.IsHdr.Value ? "hdr" : "sdr") : "unknown-hdr";
+        if (!previousModeKey.AsSpan(0, atIndex).Equals(expectedDimensions, StringComparison.Ordinal) ||
+            !previousModeKey.AsSpan(colonIndex + 1).Equals(expectedHdr, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var rate = snapshot.FrameRateExact.Value;
+        foreach (var canonical in CanonicalCaptureFrameRates)
+        {
+            if (Math.Abs(rate - canonical) <= 0.15)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }
