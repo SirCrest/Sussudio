@@ -1,8 +1,8 @@
 # Behavioral regression coverage for corpus directory pruning.
 # Failure modes covered:
-# 1. Descending into .claude/worktrees lets stale worktree references hide a live member finding.
-# 2. Excluding all of .claude loses operator knobs documented in .claude/napkin.md.
-# 3. Scanning generated bin/obj content lets generated references hide a live member finding.
+# 1. Descending into nested worktrees lets stale worktree references hide a live member finding.
+# 2. Scanning generated bin/obj content lets generated references hide a live member finding.
+# 3. Real script references under scripts/ still count toward the corpus.
 
 param(
     [string]$RepositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path,
@@ -20,7 +20,8 @@ try {
     $directories = @(
         'Sussudio',
         'tests',
-        '.claude/worktrees/old/Sussudio',
+        'scripts',
+        'scripts/.worktrees/old/Sussudio',
         'tests/bin/Generated',
         'tests/obj/Generated'
     )
@@ -38,8 +39,8 @@ public sealed class Fixture
     public void GeneratedOnlyReference() { }
 }
 '@
-    Set-Content -LiteralPath (Join-Path $fixtureRoot '.claude/napkin.md') -Encoding utf8 -Value 'The FIXTURE_KNOB setting controls fixture behavior.'
-    Set-Content -LiteralPath (Join-Path $fixtureRoot '.claude/worktrees/old/Sussudio/Old.cs') -Encoding utf8 -Value 'class Old { void Use() { new Fixture().WorktreeOnlyReference(); } }'
+    Set-Content -LiteralPath (Join-Path $fixtureRoot 'scripts/fixture-knob.ps1') -Encoding utf8 -Value '$env:FIXTURE_KNOB = "1"'
+    Set-Content -LiteralPath (Join-Path $fixtureRoot 'scripts/.worktrees/old/Sussudio/Old.cs') -Encoding utf8 -Value 'class Old { void Use() { new Fixture().WorktreeOnlyReference(); } }'
     Set-Content -LiteralPath (Join-Path $fixtureRoot 'tests/bin/Generated/Generated.cs') -Encoding utf8 -Value 'class Generated { void Use() { new Fixture().GeneratedOnlyReference(); } }'
     Set-Content -LiteralPath (Join-Path $fixtureRoot 'tests/obj/Generated/Generated.cs') -Encoding utf8 -Value 'class GeneratedAgain { void Use() { new Fixture().GeneratedOnlyReference(); } }'
     & git -C $fixtureRoot -c user.name=Fixture -c user.email=fixture@example.invalid add .
