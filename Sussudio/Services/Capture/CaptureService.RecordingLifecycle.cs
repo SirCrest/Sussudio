@@ -434,7 +434,7 @@ public partial class CaptureService
         // also covers a recording-only session, whose owned capture starts below.
         // A software recording on the D3D path needs the bytes, so restore the
         // readback for its duration; recording stop re-applies the preview policy.
-        if (unifiedVideoCapture.D3DManager != null)
+        if (unifiedVideoCapture.D3DManager != null && !unifiedVideoCapture.IsGpuMjpegPipelineActive)
         {
             // Remember the preview's policy so a failed start can put it back;
             // an owned capture is disposed on rollback and needs no restore.
@@ -444,6 +444,10 @@ public partial class CaptureService
             }
 
             unifiedVideoCapture.SetSkipCpuReadback(gpuEncoder != null);
+        }
+        else if (unifiedVideoCapture.IsGpuMjpegPipelineActive && gpuEncoder == null)
+        {
+            Logger.Log("GPU_MJPEG_RECORDING_CPU_READBACK_FALLBACK gpu_encoder=null");
         }
 
         activeLibAvSink.MarkRecordingBoundaryStarted();

@@ -18,7 +18,7 @@ namespace Sussudio.Services.Recording;
 // Bounded-queue recording sink that isolates capture callbacks from libav.
 // Capture threads enqueue raw/GPU video and audio quickly; one encoding
 // task drains the queues and serializes every LibAvEncoder call.
-public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncoder, IRawVideoFrameLeaseTryEncoder, IGpuVideoFrameTryEncoder
+public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncoder, IRawVideoFrameLeaseTryEncoder, IGpuVideoFrameTryEncoder, IGpuVideoFrameLeaseTryEncoder
 {
     private const int VideoQueueCapacity = 360;
     private const int AudioQueueCapacity = 3600;
@@ -1117,7 +1117,7 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
             }
             finally
             {
-                Marshal.Release(packet.Texture);
+                ReleaseGpuPacket(packet);
             }
 
             drainedAny = true;
@@ -1211,7 +1211,7 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
             _cts?.IsCancellationRequested == true ||
             Volatile.Read(ref _encodingFailure) != null)
         {
-            Marshal.Release(packet.Texture);
+            ReleaseGpuPacket(packet);
             return VideoEnqueueResult.Rejected;
         }
 
@@ -1226,11 +1226,11 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
             _cts?.IsCancellationRequested == true ||
             Volatile.Read(ref _encodingFailure) != null)
         {
-            Marshal.Release(packet.Texture);
+            ReleaseGpuPacket(packet);
             return VideoEnqueueResult.Rejected;
         }
 
-        Marshal.Release(packet.Texture);
+        ReleaseGpuPacket(packet);
         FailEncoding(new InvalidOperationException(
             $"LibAv GPU recording queue overloaded: capacity={GpuQueueCapacity} depth={Volatile.Read(ref _gpuQueueDepth)}"));
         return VideoEnqueueResult.Overloaded;
@@ -1273,10 +1273,25 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
 
         while (queue.Reader.TryRead(out var packet))
         {
-            Marshal.Release(packet.Texture);
+            ReleaseGpuPacket(packet);
         }
 
         Interlocked.Exchange(ref queueDepth, 0);
+    }
+
+    private static void ReleaseGpuPacket(GpuFramePacket packet)
+    {
+        try
+        {
+            if (packet.Texture != IntPtr.Zero)
+            {
+                Marshal.Release(packet.Texture);
+            }
+        }
+        finally
+        {
+            packet.Lease?.Dispose();
+        }
     }
 
     private static byte[] GetBuffer(int size)
@@ -1323,18 +1338,35 @@ public sealed class LibAvRecordingSink : IRecordingSink, IRawVideoFrameTryEncode
         public long EnqueueQpc { get; init; }
 
         public long ArrivalTick { get; init; }
+
+        public GpuVideoFrameLease? Lease { get; init; }
     }
 
     public bool TryEnqueueGpuVideoFrame(IntPtr d3d11Texture2D, int subresourceIndex, long arrivalTick = -1)
+        => TryEnqueueGpuVideoFrameCore(d3d11Texture2D, subresourceIndex, lease: null, arrivalTick);
+
+    bool IGpuVideoFrameLeaseTryEncoder.TryEnqueueGpuVideoFrame(GpuVideoFrameLease frame, long arrivalTick)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        return TryEnqueueGpuVideoFrameCore(frame.TexturePointer, frame.SubresourceIndex, frame, arrivalTick);
+    }
+
+    private bool TryEnqueueGpuVideoFrameCore(IntPtr d3d11Texture2D, int subresourceIndex, GpuVideoFrameLease? lease, long arrivalTick)
     {
         var queue = _gpuQueue;
         if (_disposed || !_started || queue == null || d3d11Texture2D == IntPtr.Zero)
         {
+            lease?.Dispose();
             return false;
         }
 
         Marshal.AddRef(d3d11Texture2D);
-        var packet = new GpuFramePacket(d3d11Texture2D, subresourceIndex) { EnqueueQpc = Stopwatch.GetTimestamp(), ArrivalTick = arrivalTick };
+        var packet = new GpuFramePacket(d3d11Texture2D, subresourceIndex)
+        {
+            EnqueueQpc = Stopwatch.GetTimestamp(),
+            ArrivalTick = arrivalTick,
+            Lease = lease
+        };
 
         var enqueueResult = TryEnqueueGpuPacket(queue, packet);
         if (enqueueResult != VideoEnqueueResult.Overloaded)

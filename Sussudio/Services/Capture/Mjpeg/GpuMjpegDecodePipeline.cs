@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Channels;
+using Sussudio.Services.Contracts;
 using Sussudio.Services.Gpu;
 using Sussudio.Services.Performance;
 using Sussudio.Services.Runtime;
@@ -33,18 +34,28 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
         long arrivalTick,
         long sequenceNumber);
 
+    public delegate void EmitGpuFrameLeaseCallback(
+        GpuVideoFrameLease frameLease,
+        long arrivalTick,
+        long sequenceNumber);
+
     private const long DefaultCompressedQueueByteBudget = 24L * 1024 * 1024;
+    private const long PreparedByteBudgetPerSlot = 16L * 1024 * 1024;
     private const int InitialSparseTokenCapacity = 1024 * 1024; // 2 MB per pooled workspace; grows if needed.
     private const int MaxPooledWorkspaces = 10;
     private const int MaxConsecutiveNvdecFailures = 5;
 
-    private readonly EmitGpuFrameCallback _emitCallback;
+    private readonly EmitGpuFrameCallback? _emitCallback;
+    private readonly EmitGpuFrameLeaseCallback? _emitLeaseCallback;
     private readonly Action<Exception>? _fatalErrorCallback;
     private readonly Func<bool>? _strictFrameConsumerActive;
+    private readonly Action<long>? _onBeforeNvdecInterop;
+    private readonly Action<long>? _onBeforeParseWorkerDecode;
     private readonly D3D11GpuMjpegDecoder _gpuDecoder;
     private readonly NvdecGpuMjpegDecoder? _nvdecDecoder;
     private int _nvdecDisabled;
-    private int _nvdecConsecutiveFailures;
+    private int _nvdecDecodeConsecutiveFailures;
+    private int _nvdecInteropConsecutiveFailures;
     private readonly Channel<CompressedWorkItem> _workQueue;
     private readonly FrameFingerprintCadenceTracker _packetHashTracker = new();
     private readonly int _parseWorkerCount;
@@ -58,9 +69,16 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
     private readonly object _reorderLock = new();
     private readonly Dictionary<long, PreparedGpuFrame> _reorderMap = new(32);
     private readonly HashSet<long> _knownMissing = new();
+    private readonly int _preparedReorderCapacity;
+    private readonly long _preparedQueueByteBudget;
+    private readonly long _strictReorderBackstopTicks = Stopwatch.Frequency; // 1000 ms safety backstop
     private long _nextEmitSeq;
     private long _waitingSeq = -1;
     private long _waitingSinceTick;
+    private int _preparedReorderDepth;
+    private long _preparedQueueBytes;
+    private long _peakPreparedQueueBytes;
+    private int _activeDecodeWorkers;
     private readonly long _reorderGapDeadlineTicks;
     private readonly long _shedAgeTicks;
     private readonly bool _loadSheddingEnabled =
@@ -137,6 +155,11 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
             SparseTokens = new ushort[initialSparseTokens];
         }
 
+        public long EstimatedBytes =>
+            ((long)BlockMeta.Length * sizeof(uint)) +
+            ((long)BlockDc.Length * sizeof(short)) +
+            ((long)SparseTokens.Length * sizeof(ushort));
+
         public void EnsureBlockCapacity(int totalBlocks)
         {
             if (BlockMeta.Length < totalBlocks)
@@ -175,9 +198,13 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
         public JpegParsedFrameHeader? RestartHeader;
         public NvdecGpuMjpegDecoder.CudaNv12Frame? NvdecFrame;
         public JpegSubsampling NvdecSubsampling;
+        public long EstimatedBytes;
     }
 
     public bool IsNvdecActive => _nvdecDecoder != null && Volatile.Read(ref _nvdecDisabled) == 0;
+    internal int PreparedReorderCapacity => _preparedReorderCapacity;
+    internal long PreparedQueueByteBudget => _preparedQueueByteBudget;
+    internal long PeakPreparedQueueBytes => Interlocked.Read(ref _peakPreparedQueueBytes);
 
     public GpuMjpegDecodePipeline(
         SharedD3DDeviceManager d3dManager,
@@ -187,7 +214,16 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
         Action<Exception>? fatalErrorCallback = null,
         double fps = 120.0,
         Func<bool>? strictFrameConsumerActive = null)
-        : this(d3dManager, width, height, emitCallback, fatalErrorCallback, fps, strictFrameConsumerActive, allowNvdec: true)
+        : this(
+            d3dManager,
+            width,
+            height,
+            emitCallback ?? throw new ArgumentNullException(nameof(emitCallback)),
+            emitLeaseCallback: null,
+            fatalErrorCallback,
+            fps,
+            strictFrameConsumerActive,
+            allowNvdec: true)
     {
     }
 
@@ -200,11 +236,76 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
         double fps,
         Func<bool>? strictFrameConsumerActive,
         bool allowNvdec)
+        : this(
+            d3dManager,
+            width,
+            height,
+            emitCallback ?? throw new ArgumentNullException(nameof(emitCallback)),
+            emitLeaseCallback: null,
+            fatalErrorCallback,
+            fps,
+            strictFrameConsumerActive,
+            allowNvdec)
+    {
+    }
+
+    internal GpuMjpegDecodePipeline(
+        SharedD3DDeviceManager d3dManager,
+        int width,
+        int height,
+        EmitGpuFrameLeaseCallback emitLeaseCallback,
+        Action<Exception>? fatalErrorCallback = null,
+        double fps = 120.0,
+        Func<bool>? strictFrameConsumerActive = null,
+        bool allowNvdec = true,
+        int preparedReorderCapacityOverride = 0,
+        long preparedQueueByteBudgetOverride = 0,
+        Action<long>? onBeforeNvdecInterop = null,
+        Action<long>? onBeforeParseWorkerDecode = null)
+        : this(
+            d3dManager,
+            width,
+            height,
+            emitCallback: null,
+            emitLeaseCallback ?? throw new ArgumentNullException(nameof(emitLeaseCallback)),
+            fatalErrorCallback,
+            fps,
+            strictFrameConsumerActive,
+            allowNvdec,
+            preparedReorderCapacityOverride,
+            preparedQueueByteBudgetOverride,
+            onBeforeNvdecInterop,
+            onBeforeParseWorkerDecode)
+    {
+    }
+
+    private GpuMjpegDecodePipeline(
+        SharedD3DDeviceManager d3dManager,
+        int width,
+        int height,
+        EmitGpuFrameCallback? emitCallback,
+        EmitGpuFrameLeaseCallback? emitLeaseCallback,
+        Action<Exception>? fatalErrorCallback,
+        double fps,
+        Func<bool>? strictFrameConsumerActive,
+        bool allowNvdec,
+        int preparedReorderCapacityOverride = 0,
+        long preparedQueueByteBudgetOverride = 0,
+        Action<long>? onBeforeNvdecInterop = null,
+        Action<long>? onBeforeParseWorkerDecode = null)
     {
         ArgumentNullException.ThrowIfNull(d3dManager);
-        _emitCallback = emitCallback ?? throw new ArgumentNullException(nameof(emitCallback));
+        if (emitCallback == null && emitLeaseCallback == null)
+        {
+            throw new ArgumentNullException(nameof(emitCallback));
+        }
+
+        _emitCallback = emitCallback;
+        _emitLeaseCallback = emitLeaseCallback;
         _fatalErrorCallback = fatalErrorCallback;
         _strictFrameConsumerActive = strictFrameConsumerActive;
+        _onBeforeNvdecInterop = onBeforeNvdecInterop;
+        _onBeforeParseWorkerDecode = onBeforeParseWorkerDecode;
 
         _gpuDecoder = new D3D11GpuMjpegDecoder(d3dManager, width, height, D3D11GpuMjpegDecoder.DefaultTextureRingSize);
         if (allowNvdec)
@@ -222,6 +323,13 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
         _parseWorkerCount = _nvdecDecoder != null
             ? _nvdecDecoder.WorkerCount
             : (Environment.ProcessorCount >= 12 ? 5 : (Environment.ProcessorCount >= 8 ? 4 : 2));
+
+        _preparedReorderCapacity = preparedReorderCapacityOverride > 0
+            ? Math.Max(2, preparedReorderCapacityOverride)
+            : Math.Clamp(_parseWorkerCount * 2 + 4, 8, 16);
+        _preparedQueueByteBudget = preparedQueueByteBudgetOverride > 0
+            ? preparedQueueByteBudgetOverride
+            : (long)_preparedReorderCapacity * PreparedByteBudgetPerSlot;
 
         var nominalFps = fps > 1.0 ? fps : 120.0;
         var framePeriodMs = 1000.0 / nominalFps;
@@ -296,6 +404,28 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
         }
 
         var seq = Interlocked.Increment(ref _nextDispatchSeq) - 1;
+
+        // When preview-only and the prepared-frame backlog is already at capacity (or byte
+        // budget), reject before allocating/queuing more frames so sustained GPU contention
+        // cannot grow memory or accumulate preview latency.
+        if (!IsStrictConsumerActive() &&
+            (Volatile.Read(ref _preparedReorderDepth) >= _preparedReorderCapacity ||
+             Interlocked.Read(ref _preparedQueueBytes) >= _preparedQueueByteBudget))
+        {
+            var dropped = Interlocked.Increment(ref _totalFramesDropped);
+            var fullDrops = Interlocked.Increment(ref _compressedDropsQueueFull);
+            MarkKnownMissing(seq);
+            if (dropped == 1 || dropped % 30 == 0)
+            {
+                Logger.Log(
+                    $"GPU_MJPEG_PIPELINE_PREPARED_BACKLOG_DROP seq={seq} drops={fullDrops} " +
+                    $"totalDropped={dropped} preparedDepth={Volatile.Read(ref _preparedReorderDepth)} " +
+                    $"preparedBytes={Interlocked.Read(ref _preparedQueueBytes)}");
+            }
+
+            return false;
+        }
+
         var buffer = ArrayPool<byte>.Shared.Rent(jpegData.Length);
         jpegData.CopyTo(buffer);
 
@@ -442,6 +572,11 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
 
         _stopped = true;
         _workQueue.Writer.TryComplete();
+        lock (_reorderLock)
+        {
+            Monitor.PulseAll(_reorderLock);
+        }
+
         _submitSignal.Set();
 
         var deadline = Stopwatch.GetTimestamp() + (long)(Math.Max(100.0, timeout.TotalMilliseconds) * Stopwatch.Frequency / 1000.0);
@@ -455,6 +590,11 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                 allStopped = false;
                 failureReason = $"parse_worker_{i}_join_timeout";
             }
+        }
+
+        lock (_reorderLock)
+        {
+            Monitor.PulseAll(_reorderLock);
         }
 
         _submitSignal.Set();
@@ -555,9 +695,12 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                 var parseStart = Stopwatch.GetTimestamp();
                 var rawBufferOwned = true;
                 SparseWorkspace? workspace = null;
+                Interlocked.Increment(ref _activeDecodeWorkers);
 
                 try
                 {
+                    _onBeforeParseWorkerDecode?.Invoke(item.SeqNo);
+
                     var jpegSpan = item.JpegBuffer.AsSpan(0, item.JpegLength);
                     if (!JpegFrameParser.TryParseHeader(jpegSpan, localHeader, out var parseError))
                     {
@@ -598,6 +741,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                             RawJpegBuffer = item.JpegBuffer,
                             RawJpegLength = item.JpegLength,
                             RestartHeader = restartHeader,
+                            EstimatedBytes = item.JpegLength,
                         };
                         rawBufferOwned = false; // Transferred to reorder map / GPU submitter.
                         EnqueuePreparedFrame(prepared);
@@ -613,7 +757,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                         if (_nvdecDecoder.TryDecodeOnWorker(workerIndex, jpegSpan, localHeader, out var nvdecFrame, out var nvdecErr) &&
                             nvdecFrame != null)
                         {
-                            Volatile.Write(ref _nvdecConsecutiveFailures, 0);
+                            Volatile.Write(ref _nvdecDecodeConsecutiveFailures, 0);
                             var nvdecDone = Stopwatch.GetTimestamp();
                             var nvdecTicks = nvdecDone - parseStart;
                             RecordPerWorkerTiming(workerIndex, GetElapsedMs(parseStart, nvdecDone));
@@ -628,12 +772,13 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                                 UseGpuRestartPath = false,
                                 NvdecFrame = nvdecFrame,
                                 NvdecSubsampling = localHeader.Subsampling,
+                                EstimatedBytes = nvdecFrame.ByteSize,
                             };
                             EnqueuePreparedFrame(preparedNvdec);
                             continue;
                         }
 
-                        var consecutive = Interlocked.Increment(ref _nvdecConsecutiveFailures);
+                        var consecutive = Interlocked.Increment(ref _nvdecDecodeConsecutiveFailures);
                         if (consecutive <= 3)
                         {
                             Logger.Log(
@@ -645,7 +790,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                             Interlocked.Exchange(ref _nvdecDisabled, 1) == 0)
                         {
                             Logger.Log(
-                                $"GPU_MJPEG_NVDEC_DISABLED reason={nvdecErr ?? "unknown"} " +
+                                $"GPU_MJPEG_NVDEC_DISABLED stage=decode reason={nvdecErr ?? "unknown"} " +
                                 $"failures={consecutive} fallback=d3d11_sparse_idct");
                         }
                     }
@@ -697,6 +842,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                         UseGpuRestartPath = false,
                         Workspace = workspace,
                         SparseTokenCount = sparseCount,
+                        EstimatedBytes = workspace.EstimatedBytes,
                     };
                     workspace = null; // Ownership transferred to reorder map.
                     EnqueuePreparedFrame(preparedSparse);
@@ -710,6 +856,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                 }
                 finally
                 {
+                    Interlocked.Decrement(ref _activeDecodeWorkers);
                     if (workspace != null)
                     {
                         ReturnWorkspace(workspace);
@@ -758,7 +905,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                     continue;
                 }
 
-                if (_stopped)
+                if (_stopped && !HasAliveParseWorkers())
                 {
                     bool empty;
                     lock (_reorderLock)
@@ -797,7 +944,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
             var reorderMs = GetElapsedMs(frame.ParseDoneTick, submitStart);
             RecordReorderTiming(reorderMs);
 
-            IntPtr gpuTexture;
+            GpuVideoFrameLease frameLease;
             int width;
             int height;
             JpegSubsampling subsampling;
@@ -809,7 +956,9 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                 height = frame.NvdecFrame.Height;
                 subsampling = frame.NvdecSubsampling;
                 decodeMode = "gpu_nvdec_d3d11";
-                gpuTexture = _nvdecDecoder!.CopyFrameToD3D11RingTexture(frame.NvdecFrame, _gpuDecoder);
+                _onBeforeNvdecInterop?.Invoke(frame.SeqNo);
+                frameLease = _nvdecDecoder!.CopyFrameToD3D11LeasedTexture(frame.NvdecFrame, _gpuDecoder);
+                Volatile.Write(ref _nvdecInteropConsecutiveFailures, 0);
             }
             else if (frame.UseGpuRestartPath)
             {
@@ -818,7 +967,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                 height = header.Height;
                 subsampling = header.Subsampling;
                 decodeMode = "gpu_full_restart";
-                gpuTexture = _gpuDecoder.DecodeFromRestartIntervals(
+                frameLease = _gpuDecoder.DecodeFromRestartIntervalsLeased(
                     frame.RawJpegBuffer.AsSpan(0, frame.RawJpegLength),
                     header);
             }
@@ -829,7 +978,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                 height = ws.Header.Height;
                 subsampling = ws.Header.Subsampling;
                 decodeMode = "gpu_sparse_idct";
-                gpuTexture = _gpuDecoder.DecodeFromSparseTokens(
+                frameLease = _gpuDecoder.DecodeFromSparseTokensLeased(
                     ws.Header,
                     ws.BlockMeta,
                     ws.BlockDc,
@@ -837,36 +986,47 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                     frame.SparseTokenCount);
             }
 
-            var gpuDone = Stopwatch.GetTimestamp();
-            var totalDecodeTicks = frame.ParseTicks + (gpuDone - submitStart);
-            PerfMetrics.MjpegDecode.RecordTicks(totalDecodeTicks);
-            FrameTrace.Record(FrameTraceEventKind.MjpegDecode, submitStart, totalDecodeTicks, frame.ArrivalTick, frame.WorkerTraceArg);
-
-            if (Interlocked.Exchange(ref _firstDecodePathLogged, 1) == 0)
+            using (frameLease)
             {
-                Logger.Log(
-                    $"GPU_MJPEG_FIRST_FRAME mode={decodeMode} " +
-                    $"size={width}x{height} subsampling={subsampling} workers={_parseWorkerCount} ring={_gpuDecoder.RingSize} " +
-                    $"copy_to_vp={_gpuDecoder.RequiresCopyToVideoSurface.ToString().ToLowerInvariant()}");
-            }
+                var gpuDone = Stopwatch.GetTimestamp();
+                var totalDecodeTicks = frame.ParseTicks + (gpuDone - submitStart);
+                PerfMetrics.MjpegDecode.RecordTicks(totalDecodeTicks);
+                FrameTrace.Record(FrameTraceEventKind.MjpegDecode, submitStart, totalDecodeTicks, frame.ArrivalTick, frame.WorkerTraceArg);
 
-            Interlocked.Increment(ref _totalFramesDecoded);
-            var pipelineDone = Stopwatch.GetTimestamp();
-            var pipelineTicks = pipelineDone - frame.ArrivalTick;
-            RecordPipelineTiming(GetElapsedMs(frame.ArrivalTick, pipelineDone));
-            PerfMetrics.MjpegPipeline.RecordTicks(pipelineTicks);
-            FrameTrace.Record(FrameTraceEventKind.MjpegPipeline, frame.ArrivalTick, pipelineTicks, frame.ArrivalTick);
+                if (Interlocked.Exchange(ref _firstDecodePathLogged, 1) == 0)
+                {
+                    Logger.Log(
+                        $"GPU_MJPEG_FIRST_FRAME mode={decodeMode} " +
+                        $"size={width}x{height} subsampling={subsampling} workers={_parseWorkerCount} ring={_gpuDecoder.RingSize} " +
+                        $"copy_to_vp={_gpuDecoder.RequiresCopyToVideoSurface.ToString().ToLowerInvariant()}");
+                }
 
-            try
-            {
-                _emitCallback(gpuTexture, 0, width, height, frame.ArrivalTick, frame.SeqNo);
-                Interlocked.Increment(ref _totalFramesEmitted);
-            }
-            catch (Exception emitEx)
-            {
-                Interlocked.Increment(ref _emitFailures);
-                Interlocked.Increment(ref _totalFramesDropped);
-                Logger.Log($"GPU_MJPEG_EMIT_FAIL seq={frame.SeqNo} type={emitEx.GetType().Name} msg='{emitEx.Message}'");
+                Interlocked.Increment(ref _totalFramesDecoded);
+                var pipelineDone = Stopwatch.GetTimestamp();
+                var pipelineTicks = pipelineDone - frame.ArrivalTick;
+                RecordPipelineTiming(GetElapsedMs(frame.ArrivalTick, pipelineDone));
+                PerfMetrics.MjpegPipeline.RecordTicks(pipelineTicks);
+                FrameTrace.Record(FrameTraceEventKind.MjpegPipeline, frame.ArrivalTick, pipelineTicks, frame.ArrivalTick);
+
+                try
+                {
+                    if (_emitLeaseCallback != null)
+                    {
+                        _emitLeaseCallback(frameLease, frame.ArrivalTick, frame.SeqNo);
+                    }
+                    else
+                    {
+                        _emitCallback!(frameLease.TexturePointer, frameLease.SubresourceIndex, width, height, frame.ArrivalTick, frame.SeqNo);
+                    }
+
+                    Interlocked.Increment(ref _totalFramesEmitted);
+                }
+                catch (Exception emitEx)
+                {
+                    Interlocked.Increment(ref _emitFailures);
+                    Interlocked.Increment(ref _totalFramesDropped);
+                    Logger.Log($"GPU_MJPEG_EMIT_FAIL seq={frame.SeqNo} type={emitEx.GetType().Name} msg='{emitEx.Message}'");
+                }
             }
         }
         catch (Exception ex)
@@ -874,7 +1034,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
             Interlocked.Increment(ref _decodeFailures);
             Interlocked.Increment(ref _totalFramesDropped);
             if (frame.NvdecFrame != null &&
-                Interlocked.Increment(ref _nvdecConsecutiveFailures) >= MaxConsecutiveNvdecFailures &&
+                Interlocked.Increment(ref _nvdecInteropConsecutiveFailures) >= MaxConsecutiveNvdecFailures &&
                 Interlocked.Exchange(ref _nvdecDisabled, 1) == 0)
             {
                 Logger.Log($"GPU_MJPEG_NVDEC_DISABLED stage=interop type={ex.GetType().Name} msg='{ex.Message}' fallback=d3d11_sparse_idct");
@@ -891,10 +1051,57 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
     private void EnqueuePreparedFrame(PreparedGpuFrame frame)
     {
         var droppedLate = false;
-        PreparedGpuFrame? evicted = null;
+        List<PreparedGpuFrame>? evictedFrames = null;
 
         lock (_reorderLock)
         {
+            long missingHeadWaitStart = 0;
+
+            while (!_stopped &&
+                   frame.SeqNo >= _nextEmitSeq &&
+                   frame.SeqNo != _nextEmitSeq &&
+                   IsPreparedBacklogFullUnderLock(frame.EstimatedBytes))
+            {
+                if (!IsStrictConsumerActive())
+                {
+                    if (!TryEvictOldestPreparedUnderLock(ref evictedFrames))
+                    {
+                        break;
+                    }
+
+                    continue;
+                }
+
+                // Strict consumer active (recording/Flashback): apply backpressure to workers
+                // rather than letting _reorderMap grow unboundedly. If _nextEmitSeq is already
+                // queued, GpuSubmitLoop owns forward progress; if _nextEmitSeq is missing for a
+                // full backstop window, evict the oldest queued entry to guarantee no deadlock.
+                if (_reorderMap.ContainsKey(_nextEmitSeq))
+                {
+                    missingHeadWaitStart = 0;
+                }
+                else
+                {
+                    var now = Stopwatch.GetTimestamp();
+                    if (missingHeadWaitStart == 0)
+                    {
+                        missingHeadWaitStart = now;
+                    }
+                    else if (now - missingHeadWaitStart >= _strictReorderBackstopTicks)
+                    {
+                        if (!TryEvictOldestPreparedUnderLock(ref evictedFrames))
+                        {
+                            break;
+                        }
+
+                        missingHeadWaitStart = 0;
+                        continue;
+                    }
+                }
+
+                Monitor.Wait(_reorderLock, TimeSpan.FromMilliseconds(8));
+            }
+
             if (_stopped || frame.SeqNo < _nextEmitSeq)
             {
                 droppedLate = true;
@@ -903,12 +1110,16 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
             {
                 if (_reorderMap.TryGetValue(frame.SeqNo, out var existing))
                 {
-                    evicted = existing;
+                    evictedFrames ??= new List<PreparedGpuFrame>(2);
+                    evictedFrames.Add(existing);
+                    SubtractPreparedBytesUnderLock(existing.EstimatedBytes);
                     Interlocked.Increment(ref _reorderCollisions);
                     Interlocked.Increment(ref _totalFramesDropped);
                 }
 
                 _reorderMap[frame.SeqNo] = frame;
+                AddPreparedBytesUnderLock(frame.EstimatedBytes);
+                Volatile.Write(ref _preparedReorderDepth, _reorderMap.Count);
                 if (_reorderMap.Count > _peakReorderDepth)
                 {
                     _peakReorderDepth = _reorderMap.Count;
@@ -916,9 +1127,12 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
             }
         }
 
-        if (evicted != null)
+        if (evictedFrames != null)
         {
-            ReleasePreparedFrame(evicted);
+            foreach (var evicted in evictedFrames)
+            {
+                ReleasePreparedFrame(evicted);
+            }
         }
 
         if (droppedLate)
@@ -931,6 +1145,75 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
         _submitSignal.Set();
     }
 
+    private bool IsPreparedBacklogFullUnderLock(long incomingBytes)
+    {
+        var effectiveCountLimit = _reorderMap.ContainsKey(_nextEmitSeq)
+            ? _preparedReorderCapacity
+            : Math.Max(1, _preparedReorderCapacity - 1);
+        if (_reorderMap.Count >= effectiveCountLimit)
+        {
+            return true;
+        }
+
+        return _reorderMap.Count > 0 &&
+               Volatile.Read(ref _preparedQueueBytes) + incomingBytes > _preparedQueueByteBudget;
+    }
+
+    private bool TryEvictOldestPreparedUnderLock(ref List<PreparedGpuFrame>? evictedFrames)
+    {
+        if (_reorderMap.Count == 0)
+        {
+            return false;
+        }
+
+        var oldestSeq = _reorderMap.Keys.Min();
+        if (!_reorderMap.Remove(oldestSeq, out var oldest))
+        {
+            return false;
+        }
+
+        SubtractPreparedBytesUnderLock(oldest.EstimatedBytes);
+        Volatile.Write(ref _preparedReorderDepth, _reorderMap.Count);
+        evictedFrames ??= new List<PreparedGpuFrame>(2);
+        evictedFrames.Add(oldest);
+
+        if (oldestSeq == _nextEmitSeq)
+        {
+            _knownMissing.Remove(oldestSeq);
+            _nextEmitSeq++;
+            _waitingSeq = -1;
+            Interlocked.Increment(ref _reorderSkips);
+        }
+        else if (oldestSeq > _nextEmitSeq)
+        {
+            _knownMissing.Add(oldestSeq);
+        }
+
+        Interlocked.Increment(ref _reorderForceDrops);
+        Interlocked.Increment(ref _totalFramesDropped);
+        Monitor.PulseAll(_reorderLock);
+        return true;
+    }
+
+    private void AddPreparedBytesUnderLock(long bytes)
+    {
+        var next = Interlocked.Add(ref _preparedQueueBytes, Math.Max(0, bytes));
+        var peak = Interlocked.Read(ref _peakPreparedQueueBytes);
+        if (next > peak)
+        {
+            Interlocked.CompareExchange(ref _peakPreparedQueueBytes, next, peak);
+        }
+    }
+
+    private void SubtractPreparedBytesUnderLock(long bytes)
+    {
+        var next = Interlocked.Add(ref _preparedQueueBytes, -Math.Max(0, bytes));
+        if (next < 0)
+        {
+            Interlocked.Exchange(ref _preparedQueueBytes, 0);
+        }
+    }
+
     private void MarkKnownMissing(long seqNo)
     {
         lock (_reorderLock)
@@ -938,6 +1221,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
             if (seqNo >= _nextEmitSeq)
             {
                 _knownMissing.Add(seqNo);
+                Monitor.PulseAll(_reorderLock);
             }
         }
 
@@ -948,6 +1232,8 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
     {
         frame = null!;
         waitMs = 10;
+        List<PreparedGpuFrame>? shedFrames = null;
+        var gotFrame = false;
 
         lock (_reorderLock)
         {
@@ -956,10 +1242,30 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                 if (_reorderMap.Remove(_nextEmitSeq, out var ready))
                 {
                     _knownMissing.Remove(_nextEmitSeq);
+                    SubtractPreparedBytesUnderLock(ready.EstimatedBytes);
+                    Volatile.Write(ref _preparedReorderDepth, _reorderMap.Count);
                     _nextEmitSeq++;
                     _waitingSeq = -1;
+                    Monitor.PulseAll(_reorderLock);
+
+                    // Preview-only latency protection: if a sustained GPU stall left stale
+                    // prepared frames behind fresher ones, skip directly to the live edge.
+                    if (_loadSheddingEnabled &&
+                        _shedAgeTicks > 0 &&
+                        !IsStrictConsumerActive() &&
+                        _reorderMap.Count > 0 &&
+                        Stopwatch.GetTimestamp() - ready.ArrivalTick > _shedAgeTicks)
+                    {
+                        shedFrames ??= new List<PreparedGpuFrame>(2);
+                        shedFrames.Add(ready);
+                        Interlocked.Increment(ref _loadShedDrops);
+                        Interlocked.Increment(ref _totalFramesDropped);
+                        continue;
+                    }
+
                     frame = ready;
-                    return true;
+                    gotFrame = true;
+                    break;
                 }
 
                 if (_knownMissing.Remove(_nextEmitSeq))
@@ -967,6 +1273,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                     _nextEmitSeq++;
                     _waitingSeq = -1;
                     Interlocked.Increment(ref _reorderSkips);
+                    Monitor.PulseAll(_reorderLock);
                     continue;
                 }
 
@@ -974,7 +1281,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                 {
                     _waitingSeq = -1;
                     waitMs = 15;
-                    return false;
+                    break;
                 }
 
                 var now = Stopwatch.GetTimestamp();
@@ -985,14 +1292,23 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                 }
 
                 var waitedTicks = now - _waitingSinceTick;
-                if (_stopped || waitedTicks >= _reorderGapDeadlineTicks || _reorderMap.Count > _parseWorkerCount * 4)
+                var strictActive = IsStrictConsumerActive();
+                var workersFinishedOnStop = _stopped && !HasAliveParseWorkers();
+                var previewSpeculativeSkip = !strictActive &&
+                    (waitedTicks >= _reorderGapDeadlineTicks || _reorderMap.Count >= _preparedReorderCapacity);
+                var strictIdleBackstop = strictActive &&
+                    waitedTicks >= _strictReorderBackstopTicks &&
+                    Volatile.Read(ref _activeDecodeWorkers) == 0 &&
+                    Volatile.Read(ref _compressedQueueDepth) == 0;
+
+                if (workersFinishedOnStop || previewSpeculativeSkip || strictIdleBackstop)
                 {
                     var minReadySeq = _reorderMap.Keys.Min();
                     var skipped = minReadySeq - _nextEmitSeq;
                     if (skipped > 0)
                     {
                         Interlocked.Add(ref _reorderSkips, skipped);
-                        if (_reorderMap.Count > _parseWorkerCount * 4)
+                        if (previewSpeculativeSkip && _reorderMap.Count >= _preparedReorderCapacity)
                         {
                             Interlocked.Add(ref _reorderForceDrops, skipped);
                         }
@@ -1001,14 +1317,50 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
                     _knownMissing.RemoveWhere(seq => seq < minReadySeq);
                     _nextEmitSeq = minReadySeq;
                     _waitingSeq = -1;
+                    Monitor.PulseAll(_reorderLock);
                     continue;
+                }
+
+                if (strictActive)
+                {
+                    waitMs = 10;
+                    break;
                 }
 
                 var remainingTicks = _reorderGapDeadlineTicks - waitedTicks;
                 waitMs = Math.Clamp((int)(remainingTicks * 1000.0 / Stopwatch.Frequency), 1, 10);
-                return false;
+                break;
             }
         }
+
+        if (shedFrames != null)
+        {
+            foreach (var shed in shedFrames)
+            {
+                ReleasePreparedFrame(shed);
+            }
+        }
+
+        return gotFrame;
+    }
+
+    private bool HasAliveParseWorkers()
+    {
+        for (var i = 0; i < _parseWorkers.Length; i++)
+        {
+            if (_parseWorkers[i] is { IsAlive: true })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool IsStrictConsumerActive()
+    {
+        var strict = _strictFrameConsumerActive;
+        return strict == null || strict();
     }
 
     private bool ShouldShedStaleCompressedFrame(long arrivalTick)
@@ -1028,8 +1380,7 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
             return false;
         }
 
-        var strict = _strictFrameConsumerActive;
-        return strict != null && !strict();
+        return !IsStrictConsumerActive();
     }
 
     private SparseWorkspace RentWorkspace(int requiredBlocks)
@@ -1103,6 +1454,9 @@ internal sealed class GpuMjpegDecodePipeline : IDisposable
             }
 
             _knownMissing.Clear();
+            Volatile.Write(ref _preparedReorderDepth, 0);
+            Interlocked.Exchange(ref _preparedQueueBytes, 0);
+            Monitor.PulseAll(_reorderLock);
         }
 
         if (leftover != null)

@@ -2,6 +2,8 @@ using System;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using Sussudio.Services.Contracts;
 using Sussudio.Services.Gpu;
 using Sussudio.Services.Runtime;
 using Vortice.Direct3D;
@@ -106,15 +108,110 @@ internal sealed class D3D11GpuMjpegDecoder : IDisposable
     private int _intervalCapacity;
 
     // Output NV12 texture ring (+ optional UAV scratch surface if driver disallows VideoProcessorInputView on UAV textures).
-    private ID3D11Texture2D[] _ringTextures = Array.Empty<ID3D11Texture2D>();
-    private ID3D11UnorderedAccessView[] _ringUavY = Array.Empty<ID3D11UnorderedAccessView>();
-    private ID3D11UnorderedAccessView[] _ringUavUv = Array.Empty<ID3D11UnorderedAccessView>();
+    // Each slot tracks an active consumer lease flag so round-robin reuse never overwrites
+    // a texture that is still queued in Preview, Recording, or Flashback.
+    private sealed class OutputSlot
+    {
+        private readonly object _lock = new();
+        private bool _inUse;
+        private bool _retired;
+        private bool _disposed;
+
+        public OutputSlot(
+            ID3D11Texture2D texture,
+            ID3D11UnorderedAccessView? uavY,
+            ID3D11UnorderedAccessView? uavUv,
+            int width,
+            int height,
+            bool initiallyInUse = false,
+            bool initiallyRetired = false)
+        {
+            Texture = texture;
+            UavY = uavY;
+            UavUv = uavUv;
+            Width = width;
+            Height = height;
+            _inUse = initiallyInUse;
+            _retired = initiallyRetired;
+        }
+
+        public ID3D11Texture2D Texture { get; }
+        public ID3D11UnorderedAccessView? UavY { get; }
+        public ID3D11UnorderedAccessView? UavUv { get; }
+        public int Width { get; }
+        public int Height { get; }
+
+        public bool TryAcquireForWrite()
+        {
+            lock (_lock)
+            {
+                if (_inUse || _retired || _disposed)
+                {
+                    return false;
+                }
+
+                _inUse = true;
+                return true;
+            }
+        }
+
+        public void ReleaseFromConsumers()
+        {
+            bool disposeNow;
+            lock (_lock)
+            {
+                _inUse = false;
+                disposeNow = _retired && !_disposed;
+                if (disposeNow)
+                {
+                    _disposed = true;
+                }
+            }
+
+            if (disposeNow)
+            {
+                DisposeNativeResources();
+            }
+        }
+
+        public void Retire()
+        {
+            bool disposeNow;
+            lock (_lock)
+            {
+                _retired = true;
+                disposeNow = !_inUse && !_disposed;
+                if (disposeNow)
+                {
+                    _disposed = true;
+                }
+            }
+
+            if (disposeNow)
+            {
+                DisposeNativeResources();
+            }
+        }
+
+        private void DisposeNativeResources()
+        {
+            UavUv?.Dispose();
+            UavY?.Dispose();
+            Texture.Dispose();
+        }
+    }
+
+    private OutputSlot[] _ringSlots = Array.Empty<OutputSlot>();
     private ID3D11Texture2D? _scratchUavTexture;
     private ID3D11UnorderedAccessView? _scratchUavY;
     private ID3D11UnorderedAccessView? _scratchUavUv;
+    private ID3D11Texture2D? _readbackStagingTexture;
+    private int _readbackStagingWidth;
+    private int _readbackStagingHeight;
     private int _ringWidth;
     private int _ringHeight;
     private int _ringCursor;
+    private long _overflowSlotAllocations;
 
     private bool _disposed;
 
@@ -125,6 +222,7 @@ internal sealed class D3D11GpuMjpegDecoder : IDisposable
 
     public int RingSize => _ringSize;
     public bool RequiresCopyToVideoSurface => _requiresCopyToVideoSurface;
+    public long OverflowSlotAllocations => Interlocked.Read(ref _overflowSlotAllocations);
     internal ID3D11Device Device => _device;
 
     public D3D11GpuMjpegDecoder(
@@ -369,9 +467,25 @@ internal sealed class D3D11GpuMjpegDecoder : IDisposable
 
     /// <summary>
     /// Runs the GPU AAN 8x8 IDCT compute shader from pre-unpacked compact sparse tokens
-    /// directly into the next NV12 texture in the GPU ring and returns its native ID3D11Texture2D pointer.
+    /// directly into the next free NV12 texture slot and returns its native ID3D11Texture2D pointer.
     /// </summary>
-    public unsafe IntPtr DecodeFromSparseTokens(
+    public IntPtr DecodeFromSparseTokens(
+        JpegParsedFrameHeader header,
+        uint[] blockMeta,
+        short[] blockDc,
+        ushort[] sparseTokens,
+        int sparseTokenCount)
+    {
+        using var lease = DecodeFromSparseTokensLeased(header, blockMeta, blockDc, sparseTokens, sparseTokenCount);
+        return lease.TexturePointer;
+    }
+
+    /// <summary>
+    /// Runs the GPU AAN 8x8 IDCT compute shader from pre-unpacked compact sparse tokens
+    /// directly into an exclusively leased NV12 texture slot. The slot will not be overwritten
+    /// until the returned lease (and all child leases derived from it) are disposed.
+    /// </summary>
+    public unsafe GpuVideoFrameLease DecodeFromSparseTokensLeased(
         JpegParsedFrameHeader header,
         uint[] blockMeta,
         short[] blockDc,
@@ -383,102 +497,108 @@ internal sealed class D3D11GpuMjpegDecoder : IDisposable
         var width = header.Width;
         var height = header.Height;
         var totalBlocks = header.TotalBlocks;
-        EnsureOutputRing(width, height);
-        EnsureSparseBuffers(totalBlocks, Math.Max(2, sparseTokenCount));
-
-        var slot = _ringCursor;
-        _ringCursor = (_ringCursor + 1) % _ringSize;
-        var targetTexture = _ringTextures[slot];
-        var uavY = _requiresCopyToVideoSurface ? _scratchUavY! : _ringUavY[slot];
-        var uavUv = _requiresCopyToVideoSurface ? _scratchUavUv! : _ringUavUv[slot];
-
-        var shader = GetSparseShader(header.Subsampling);
-        var mcusPerGroup = header.Subsampling == JpegSubsampling.Yuv444 ? 32 : 16;
-        var dispatchGroups = (uint)((header.TotalMcus + mcusPerGroup - 1) / mcusPerGroup);
-
-        _multithread?.Enter();
+        var slot = AcquireWritableSlot(width, height);
         try
         {
-            var mappedCb = _context.Map(_sparseConstantBuffer, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+            EnsureSparseBuffers(totalBlocks, Math.Max(2, sparseTokenCount));
+
+            var targetTexture = slot.Texture;
+            var uavY = _requiresCopyToVideoSurface ? _scratchUavY! : slot.UavY!;
+            var uavUv = _requiresCopyToVideoSurface ? _scratchUavUv! : slot.UavUv!;
+
+            var shader = GetSparseShader(header.Subsampling);
+            var mcusPerGroup = header.Subsampling == JpegSubsampling.Yuv444 ? 32 : 16;
+            var dispatchGroups = (uint)((header.TotalMcus + mcusPerGroup - 1) / mcusPerGroup);
+
+            _multithread?.Enter();
             try
             {
-                var cbU32 = (uint*)mappedCb.DataPointer;
-                var cbF32 = (float*)mappedCb.DataPointer;
-                cbU32[0] = (uint)width;
-                cbU32[1] = (uint)height;
-                cbU32[2] = (uint)header.McusX;
-                cbU32[3] = (uint)header.McusY;
-                WriteAanQuantTables(header, cbF32 + 4);
-            }
-            finally
-            {
-                _context.Unmap(_sparseConstantBuffer, 0);
-            }
-
-            var mappedMeta = _context.Map(_blockMetaBuffer!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
-            try
-            {
-                fixed (uint* src = blockMeta)
-                {
-                    Buffer.MemoryCopy(src, (void*)mappedMeta.DataPointer, (long)_blockCapacity * 4, (long)totalBlocks * 4);
-                }
-            }
-            finally
-            {
-                _context.Unmap(_blockMetaBuffer!, 0);
-            }
-
-            var dcCopyBytes = (long)((totalBlocks + 1) & ~1) * 2;
-            var mappedDc = _context.Map(_blockDcBuffer!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
-            try
-            {
-                fixed (short* src = blockDc)
-                {
-                    Buffer.MemoryCopy(src, (void*)mappedDc.DataPointer, (long)((_blockCapacity + 1) & ~1) * 2, dcCopyBytes);
-                }
-            }
-            finally
-            {
-                _context.Unmap(_blockDcBuffer!, 0);
-            }
-
-            if (sparseTokenCount > 0)
-            {
-                var tokenCopyBytes = (long)((sparseTokenCount + 1) & ~1) * 2;
-                var mappedSp = _context.Map(_sparseTokenBuffer!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+                var mappedCb = _context.Map(_sparseConstantBuffer, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
                 try
                 {
-                    fixed (ushort* src = sparseTokens)
+                    var cbU32 = (uint*)mappedCb.DataPointer;
+                    var cbF32 = (float*)mappedCb.DataPointer;
+                    cbU32[0] = (uint)width;
+                    cbU32[1] = (uint)height;
+                    cbU32[2] = (uint)header.McusX;
+                    cbU32[3] = (uint)header.McusY;
+                    WriteAanQuantTables(header, cbF32 + 4);
+                }
+                finally
+                {
+                    _context.Unmap(_sparseConstantBuffer, 0);
+                }
+
+                var mappedMeta = _context.Map(_blockMetaBuffer!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+                try
+                {
+                    fixed (uint* src = blockMeta)
                     {
-                        Buffer.MemoryCopy(src, (void*)mappedSp.DataPointer, (long)_sparseTokenCapacity * 2, tokenCopyBytes);
+                        Buffer.MemoryCopy(src, (void*)mappedMeta.DataPointer, (long)_blockCapacity * 4, (long)totalBlocks * 4);
                     }
                 }
                 finally
                 {
-                    _context.Unmap(_sparseTokenBuffer!, 0);
+                    _context.Unmap(_blockMetaBuffer!, 0);
+                }
+
+                var dcCopyBytes = (long)((totalBlocks + 1) & ~1) * 2;
+                var mappedDc = _context.Map(_blockDcBuffer!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+                try
+                {
+                    fixed (short* src = blockDc)
+                    {
+                        Buffer.MemoryCopy(src, (void*)mappedDc.DataPointer, (long)((_blockCapacity + 1) & ~1) * 2, dcCopyBytes);
+                    }
+                }
+                finally
+                {
+                    _context.Unmap(_blockDcBuffer!, 0);
+                }
+
+                if (sparseTokenCount > 0)
+                {
+                    var tokenCopyBytes = (long)((sparseTokenCount + 1) & ~1) * 2;
+                    var mappedSp = _context.Map(_sparseTokenBuffer!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+                    try
+                    {
+                        fixed (ushort* src = sparseTokens)
+                        {
+                            Buffer.MemoryCopy(src, (void*)mappedSp.DataPointer, (long)_sparseTokenCapacity * 2, tokenCopyBytes);
+                        }
+                    }
+                    finally
+                    {
+                        _context.Unmap(_sparseTokenBuffer!, 0);
+                    }
+                }
+
+                _context.CSSetShader(shader);
+                _context.CSSetConstantBuffer(0, _sparseConstantBuffer);
+                _context.CSSetShaderResources(0, [_blockMetaSrv!, _blockDcSrv!, _sparseTokenSrv!]);
+                _context.CSSetUnorderedAccessViews(0, [uavY, uavUv]);
+                _context.Dispatch(dispatchGroups, 1, 1);
+
+                _context.CSSetUnorderedAccessViews(0, NullUavs);
+                _context.CSSetShaderResources(0, NullSrvs3);
+
+                if (_requiresCopyToVideoSurface)
+                {
+                    _context.CopyResource(targetTexture, _scratchUavTexture!);
                 }
             }
-
-            _context.CSSetShader(shader);
-            _context.CSSetConstantBuffer(0, _sparseConstantBuffer);
-            _context.CSSetShaderResources(0, [_blockMetaSrv!, _blockDcSrv!, _sparseTokenSrv!]);
-            _context.CSSetUnorderedAccessViews(0, [uavY, uavUv]);
-            _context.Dispatch(dispatchGroups, 1, 1);
-
-            _context.CSSetUnorderedAccessViews(0, NullUavs);
-            _context.CSSetShaderResources(0, NullSrvs3);
-
-            if (_requiresCopyToVideoSurface)
+            finally
             {
-                _context.CopyResource(targetTexture, _scratchUavTexture!);
+                _multithread?.Leave();
             }
-        }
-        finally
-        {
-            _multithread?.Leave();
-        }
 
-        return targetTexture.NativePointer;
+            return CreateSlotLease(slot);
+        }
+        catch
+        {
+            slot.ReleaseFromConsumers();
+            throw;
+        }
     }
 
     /// <summary>
@@ -486,7 +606,19 @@ internal sealed class D3D11GpuMjpegDecoder : IDisposable
     /// uploads only the compressed JPEG scan bytes + tiny interval table, then runs
     /// fused parallel GPU Huffman + AAN IDCT directly into the NV12 texture ring.
     /// </summary>
-    public unsafe IntPtr DecodeFromRestartIntervals(
+    public IntPtr DecodeFromRestartIntervals(
+        ReadOnlySpan<byte> jpegData,
+        JpegParsedFrameHeader header)
+    {
+        using var lease = DecodeFromRestartIntervalsLeased(jpegData, header);
+        return lease.TexturePointer;
+    }
+
+    /// <summary>
+    /// 100% pure GPU path for MJPEG frames with restart markers (DRI &gt; 0) returning an
+    /// exclusively leased NV12 texture slot protected from reuse until all consumers release it.
+    /// </summary>
+    public unsafe GpuVideoFrameLease DecodeFromRestartIntervalsLeased(
         ReadOnlySpan<byte> jpegData,
         JpegParsedFrameHeader header)
     {
@@ -501,143 +633,163 @@ internal sealed class D3D11GpuMjpegDecoder : IDisposable
             throw new ArgumentException("Frame has no valid restart intervals for GPU entropy decode.");
         }
 
-        EnsureOutputRing(width, height);
-        EnsureRestartBuffers(scanLen, intervalCount);
-
-        var slot = _ringCursor;
-        _ringCursor = (_ringCursor + 1) % _ringSize;
-        var targetTexture = _ringTextures[slot];
-        var uavY = _requiresCopyToVideoSurface ? _scratchUavY! : _ringUavY[slot];
-        var uavUv = _requiresCopyToVideoSurface ? _scratchUavUv! : _ringUavUv[slot];
-
-        var shader = GetRestartShader(header.Subsampling);
-        var packedTables =
-            ((uint)(header.CompDcTbl[0] & 3)) |
-            ((uint)(header.CompAcTbl[0] & 3) << 4) |
-            ((uint)(header.CompDcTbl[1] & 3) << 8) |
-            ((uint)(header.CompAcTbl[1] & 3) << 12) |
-            ((uint)(header.CompDcTbl[2] & 3) << 16) |
-            ((uint)(header.CompAcTbl[2] & 3) << 20);
-
-        var dispatchGroups = (uint)((intervalCount + 63) / 64);
-
-        _multithread?.Enter();
+        var slot = AcquireWritableSlot(width, height);
         try
         {
-            if (!_hasUploadedHuffman || _uploadedHuffmanHash != header.HuffmanSetHash)
+            EnsureRestartBuffers(scanLen, intervalCount);
+
+            var targetTexture = slot.Texture;
+            var uavY = _requiresCopyToVideoSurface ? _scratchUavY! : slot.UavY!;
+            var uavUv = _requiresCopyToVideoSurface ? _scratchUavUv! : slot.UavUv!;
+
+            var shader = GetRestartShader(header.Subsampling);
+            var packedTables =
+                ((uint)(header.CompDcTbl[0] & 3)) |
+                ((uint)(header.CompAcTbl[0] & 3) << 4) |
+                ((uint)(header.CompDcTbl[1] & 3) << 8) |
+                ((uint)(header.CompAcTbl[1] & 3) << 12) |
+                ((uint)(header.CompDcTbl[2] & 3) << 16) |
+                ((uint)(header.CompAcTbl[2] & 3) << 20);
+
+            var dispatchGroups = (uint)((intervalCount + 63) / 64);
+
+            _multithread?.Enter();
+            try
             {
-                for (var t = 0; t < 8; t++)
+                if (!_hasUploadedHuffman || _uploadedHuffmanHash != header.HuffmanSetHash)
                 {
-                    Array.Copy(
-                        header.ActiveTables[t].GpuPacked,
-                        0,
-                        _huffUploadScratch,
-                        t * JpegHuffmanTable.GpuTableStrideUints,
-                        JpegHuffmanTable.GpuTableStrideUints);
+                    for (var t = 0; t < 8; t++)
+                    {
+                        Array.Copy(
+                            header.ActiveTables[t].GpuPacked,
+                            0,
+                            _huffUploadScratch,
+                            t * JpegHuffmanTable.GpuTableStrideUints,
+                            JpegHuffmanTable.GpuTableStrideUints);
+                    }
+
+                    var mappedHuff = _context.Map(_huffTableBuffer, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+                    try
+                    {
+                        fixed (uint* src = _huffUploadScratch)
+                        {
+                            Buffer.MemoryCopy(
+                                src,
+                                (void*)mappedHuff.DataPointer,
+                                (long)_huffUploadScratch.Length * 4,
+                                (long)_huffUploadScratch.Length * 4);
+                        }
+                    }
+                    finally
+                    {
+                        _context.Unmap(_huffTableBuffer, 0);
+                    }
+
+                    _uploadedHuffmanHash = header.HuffmanSetHash;
+                    _hasUploadedHuffman = true;
                 }
 
-                var mappedHuff = _context.Map(_huffTableBuffer, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+                var mappedCb = _context.Map(_restartConstantBuffer, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
                 try
                 {
-                    fixed (uint* src = _huffUploadScratch)
+                    var cbU32 = (uint*)mappedCb.DataPointer;
+                    var cbF32 = (float*)mappedCb.DataPointer;
+                    cbU32[0] = (uint)width;
+                    cbU32[1] = (uint)height;
+                    cbU32[2] = (uint)header.McusX;
+                    cbU32[3] = (uint)header.McusY;
+                    cbU32[4] = (uint)header.RestartInterval;
+                    cbU32[5] = (uint)intervalCount;
+                    cbU32[6] = (uint)header.Subsampling;
+                    cbU32[7] = packedTables;
+                    WriteAanQuantTables(header, cbF32 + 8);
+                }
+                finally
+                {
+                    _context.Unmap(_restartConstantBuffer, 0);
+                }
+
+                var mappedScan = _context.Map(_scanDataBuffer!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+                try
+                {
+                    fixed (byte* srcBase = jpegData)
                     {
                         Buffer.MemoryCopy(
-                            src,
-                            (void*)mappedHuff.DataPointer,
-                            (long)_huffUploadScratch.Length * 4,
-                            (long)_huffUploadScratch.Length * 4);
+                            srcBase + header.ScanOffset,
+                            (void*)mappedScan.DataPointer,
+                            _scanDataCapacityBytes,
+                            scanLen);
                     }
                 }
                 finally
                 {
-                    _context.Unmap(_huffTableBuffer, 0);
+                    _context.Unmap(_scanDataBuffer!, 0);
                 }
 
-                _uploadedHuffmanHash = header.HuffmanSetHash;
-                _hasUploadedHuffman = true;
-            }
-
-            var mappedCb = _context.Map(_restartConstantBuffer, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
-            try
-            {
-                var cbU32 = (uint*)mappedCb.DataPointer;
-                var cbF32 = (float*)mappedCb.DataPointer;
-                cbU32[0] = (uint)width;
-                cbU32[1] = (uint)height;
-                cbU32[2] = (uint)header.McusX;
-                cbU32[3] = (uint)header.McusY;
-                cbU32[4] = (uint)header.RestartInterval;
-                cbU32[5] = (uint)intervalCount;
-                cbU32[6] = (uint)header.Subsampling;
-                cbU32[7] = packedTables;
-                WriteAanQuantTables(header, cbF32 + 8);
-            }
-            finally
-            {
-                _context.Unmap(_restartConstantBuffer, 0);
-            }
-
-            var mappedScan = _context.Map(_scanDataBuffer!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
-            try
-            {
-                fixed (byte* srcBase = jpegData)
+                var mappedIntervals = _context.Map(_intervalBuffer!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+                try
                 {
-                    Buffer.MemoryCopy(
-                        srcBase + header.ScanOffset,
-                        (void*)mappedScan.DataPointer,
-                        _scanDataCapacityBytes,
-                        scanLen);
+                    var dst = (uint*)mappedIntervals.DataPointer;
+                    for (var i = 0; i < intervalCount; i++)
+                    {
+                        var slice = header.RestartIntervals[i];
+                        dst[i * 2] = slice.ByteOffset;
+                        dst[i * 2 + 1] = slice.ByteLength;
+                    }
                 }
-            }
-            finally
-            {
-                _context.Unmap(_scanDataBuffer!, 0);
-            }
-
-            var mappedIntervals = _context.Map(_intervalBuffer!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
-            try
-            {
-                var dst = (uint*)mappedIntervals.DataPointer;
-                for (var i = 0; i < intervalCount; i++)
+                finally
                 {
-                    var slice = header.RestartIntervals[i];
-                    dst[i * 2] = slice.ByteOffset;
-                    dst[i * 2 + 1] = slice.ByteLength;
+                    _context.Unmap(_intervalBuffer!, 0);
+                }
+
+                _context.CSSetShader(shader);
+                _context.CSSetConstantBuffer(0, _restartConstantBuffer);
+                _context.CSSetShaderResources(0, [_scanDataSrv!, _intervalSrv!, _huffTableSrv]);
+                _context.CSSetUnorderedAccessViews(0, [uavY, uavUv]);
+                _context.Dispatch(dispatchGroups, 1, 1);
+
+                _context.CSSetUnorderedAccessViews(0, NullUavs);
+                _context.CSSetShaderResources(0, NullSrvs3);
+
+                if (_requiresCopyToVideoSurface)
+                {
+                    _context.CopyResource(targetTexture, _scratchUavTexture!);
                 }
             }
             finally
             {
-                _context.Unmap(_intervalBuffer!, 0);
+                _multithread?.Leave();
             }
 
-            _context.CSSetShader(shader);
-            _context.CSSetConstantBuffer(0, _restartConstantBuffer);
-            _context.CSSetShaderResources(0, [_scanDataSrv!, _intervalSrv!, _huffTableSrv]);
-            _context.CSSetUnorderedAccessViews(0, [uavY, uavUv]);
-            _context.Dispatch(dispatchGroups, 1, 1);
-
-            _context.CSSetUnorderedAccessViews(0, NullUavs);
-            _context.CSSetShaderResources(0, NullSrvs3);
-
-            if (_requiresCopyToVideoSurface)
-            {
-                _context.CopyResource(targetTexture, _scratchUavTexture!);
-            }
+            return CreateSlotLease(slot);
         }
-        finally
+        catch
         {
-            _multithread?.Leave();
+            slot.ReleaseFromConsumers();
+            throw;
         }
-
-        return targetTexture.NativePointer;
     }
 
     /// <summary>
     /// Copies a GPU-resident tightly-packed raw NV12 ByteAddressBuffer (populated via CUDA/NVDEC
-    /// interop directly in VRAM) into the next DXGI_FORMAT_NV12 ring texture via a lightweight
+    /// interop directly in VRAM) into the next free DXGI_FORMAT_NV12 ring texture via a lightweight
     /// compute shader pass with zero CPU readback.
     /// </summary>
-    public unsafe IntPtr CopyRawNv12BufferToNextRingTexture(
+    public IntPtr CopyRawNv12BufferToNextRingTexture(
+        ID3D11ShaderResourceView rawNv12Srv,
+        int width,
+        int height,
+        int rowStrideBytes)
+    {
+        using var lease = CopyRawNv12BufferToLeasedTexture(rawNv12Srv, width, height, rowStrideBytes);
+        return lease.TexturePointer;
+    }
+
+    /// <summary>
+    /// Copies a GPU-resident tightly-packed raw NV12 ByteAddressBuffer (populated via CUDA/NVDEC
+    /// interop directly in VRAM) into an exclusively leased DXGI_FORMAT_NV12 texture slot.
+    /// </summary>
+    public unsafe GpuVideoFrameLease CopyRawNv12BufferToLeasedTexture(
         ID3D11ShaderResourceView rawNv12Srv,
         int width,
         int height,
@@ -650,58 +802,204 @@ internal sealed class D3D11GpuMjpegDecoder : IDisposable
         var groupsY = (uint)((height + 15) / 16);
         var yPlaneBytes = (uint)(height * rowStrideBytes);
 
-        ID3D11Texture2D targetTexture;
-        _multithread?.Enter();
+        OutputSlot? slot = null;
         try
         {
-            EnsureOutputRing(width, height);
-            _copyRawNv12Cs ??= GetOrCreateShader(
-                GpuMjpegShaders.CopyRawNv12Source,
-                "CopyRawNv12Main",
-                "gpu_mjpeg_copy_nv12.hlsl",
-                D3DCompileOptimizationLevel3);
-            _copyRawConstantBuffer ??= CreateConstantBuffer(_device, 16);
-
-            var slot = _ringCursor;
-            _ringCursor = (_ringCursor + 1) % _ringSize;
-            targetTexture = _ringTextures[slot];
-            var uavY = _requiresCopyToVideoSurface ? _scratchUavY! : _ringUavY[slot];
-            var uavUv = _requiresCopyToVideoSurface ? _scratchUavUv! : _ringUavUv[slot];
-
-            var mappedCb = _context.Map(_copyRawConstantBuffer, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+            _multithread?.Enter();
             try
             {
-                var cbU32 = (uint*)mappedCb.DataPointer;
-                cbU32[0] = (uint)width;
-                cbU32[1] = (uint)height;
-                cbU32[2] = (uint)rowStrideBytes;
-                cbU32[3] = yPlaneBytes;
+                slot = AcquireWritableSlot(width, height);
+                _copyRawNv12Cs ??= GetOrCreateShader(
+                    GpuMjpegShaders.CopyRawNv12Source,
+                    "CopyRawNv12Main",
+                    "gpu_mjpeg_copy_nv12.hlsl",
+                    D3DCompileOptimizationLevel3);
+                _copyRawConstantBuffer ??= CreateConstantBuffer(_device, 16);
+
+                var targetTexture = slot.Texture;
+                var uavY = _requiresCopyToVideoSurface ? _scratchUavY! : slot.UavY!;
+                var uavUv = _requiresCopyToVideoSurface ? _scratchUavUv! : slot.UavUv!;
+
+                var mappedCb = _context.Map(_copyRawConstantBuffer, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+                try
+                {
+                    var cbU32 = (uint*)mappedCb.DataPointer;
+                    cbU32[0] = (uint)width;
+                    cbU32[1] = (uint)height;
+                    cbU32[2] = (uint)rowStrideBytes;
+                    cbU32[3] = yPlaneBytes;
+                }
+                finally
+                {
+                    _context.Unmap(_copyRawConstantBuffer, 0);
+                }
+
+                _context.CSSetShader(_copyRawNv12Cs);
+                _context.CSSetConstantBuffer(0, _copyRawConstantBuffer);
+                _context.CSSetShaderResource(0, rawNv12Srv);
+                _context.CSSetUnorderedAccessViews(0, [uavY, uavUv]);
+                _context.Dispatch(groupsX, groupsY, 1);
+
+                _context.CSSetUnorderedAccessViews(0, NullUavs);
+                _context.CSSetShaderResources(0, NullSrvs1);
+
+                if (_requiresCopyToVideoSurface)
+                {
+                    _context.CopyResource(targetTexture, _scratchUavTexture!);
+                }
             }
             finally
             {
-                _context.Unmap(_copyRawConstantBuffer, 0);
+                _multithread?.Leave();
             }
 
-            _context.CSSetShader(_copyRawNv12Cs);
-            _context.CSSetConstantBuffer(0, _copyRawConstantBuffer);
-            _context.CSSetShaderResource(0, rawNv12Srv);
-            _context.CSSetUnorderedAccessViews(0, [uavY, uavUv]);
-            _context.Dispatch(groupsX, groupsY, 1);
+            return CreateSlotLease(slot);
+        }
+        catch
+        {
+            slot?.ReleaseFromConsumers();
+            throw;
+        }
+    }
 
-            _context.CSSetUnorderedAccessViews(0, NullUavs);
-            _context.CSSetShaderResources(0, NullSrvs1);
+    private GpuVideoFrameLease CreateSlotLease(OutputSlot slot)
+        => new(
+            slot.Texture.NativePointer,
+            subresourceIndex: 0,
+            slot.Width,
+            slot.Height,
+            slot.ReleaseFromConsumers,
+            destination => TryReadbackSlotNv12(slot, destination));
 
-            if (_requiresCopyToVideoSurface)
+    private OutputSlot AcquireWritableSlot(int width, int height)
+    {
+        EnsureOutputRing(width, height);
+
+        var count = _ringSlots.Length;
+        for (var i = 0; i < count; i++)
+        {
+            var idx = (_ringCursor + i) % count;
+            var candidate = _ringSlots[idx];
+            if (candidate.TryAcquireForWrite())
             {
-                _context.CopyResource(targetTexture, _scratchUavTexture!);
+                _ringCursor = (idx + 1) % count;
+                return candidate;
             }
+        }
+
+        // Every ring slot is currently leased by downstream consumers (e.g., Flashback stall
+        // during segment rotation). Allocate a transient overflow slot that retires and frees
+        // its D3D11 resources automatically as soon as its last consumer releases the lease.
+        var overflow = CreateOutputSlot(width, height, initiallyInUse: true, initiallyRetired: true);
+        var totalOverflow = Interlocked.Increment(ref _overflowSlotAllocations);
+        if (totalOverflow == 1 || totalOverflow % 60 == 0)
+        {
+            Logger.Log(
+                $"GPU_MJPEG_RING_OVERFLOW_SLOT_ALLOC count={totalOverflow} ring_size={count} " +
+                $"size={width}x{height}");
+        }
+
+        return overflow;
+    }
+
+    private unsafe bool TryReadbackSlotNv12(OutputSlot slot, Span<byte> destination)
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        var width = slot.Width;
+        var height = slot.Height;
+        var expectedBytes = PooledVideoFrame.GetFrameSizeBytes(width, height, isP010: false);
+        if (expectedBytes <= 0 || destination.Length < expectedBytes)
+        {
+            return false;
+        }
+
+        _multithread?.Enter();
+        try
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            EnsureReadbackStagingTexture(width, height);
+            var staging = _readbackStagingTexture!;
+            _context.CopyResource(staging, slot.Texture);
+
+            var mapped = _context.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+            try
+            {
+                var rowPitch = checked((int)mapped.RowPitch);
+                var totalRows = height + (height >> 1);
+                var srcBase = (byte*)mapped.DataPointer;
+                fixed (byte* dstBase = destination)
+                {
+                    if (rowPitch == width)
+                    {
+                        Buffer.MemoryCopy(srcBase, dstBase, expectedBytes, expectedBytes);
+                    }
+                    else
+                    {
+                        for (var row = 0; row < totalRows; row++)
+                        {
+                            Buffer.MemoryCopy(
+                                srcBase + ((long)row * rowPitch),
+                                dstBase + ((long)row * width),
+                                width,
+                                width);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _context.Unmap(staging, 0);
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"GPU_MJPEG_NV12_READBACK_FAIL size={width}x{height} type={ex.GetType().Name} msg='{ex.Message}'");
+            return false;
         }
         finally
         {
             _multithread?.Leave();
         }
+    }
 
-        return targetTexture.NativePointer;
+    private void EnsureReadbackStagingTexture(int width, int height)
+    {
+        if (_readbackStagingTexture != null &&
+            _readbackStagingWidth == width &&
+            _readbackStagingHeight == height)
+        {
+            return;
+        }
+
+        _readbackStagingTexture?.Dispose();
+        _readbackStagingTexture = null;
+
+        var desc = new Texture2DDescription
+        {
+            Width = (uint)width,
+            Height = (uint)height,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = Format.NV12,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Staging,
+            BindFlags = BindFlags.None,
+            CPUAccessFlags = CpuAccessFlags.Read,
+            MiscFlags = ResourceOptionFlags.None,
+        };
+        _readbackStagingTexture = _device.CreateTexture2D(desc);
+        _readbackStagingWidth = width;
+        _readbackStagingHeight = height;
     }
 
     private static unsafe void WriteAanQuantTables(JpegParsedFrameHeader header, float* dst)
@@ -727,15 +1025,8 @@ internal sealed class D3D11GpuMjpegDecoder : IDisposable
         }
     }
 
-    private void EnsureOutputRing(int width, int height)
+    private OutputSlot CreateOutputSlot(int width, int height, bool initiallyInUse, bool initiallyRetired)
     {
-        if (_ringWidth == width && _ringHeight == height && _ringTextures.Length == _ringSize)
-        {
-            return;
-        }
-
-        DisposeOutputRing();
-
         var ringBindFlags = _requiresCopyToVideoSurface
             ? BindFlags.ShaderResource | BindFlags.RenderTarget
             : BindFlags.ShaderResource | BindFlags.UnorderedAccess | BindFlags.RenderTarget;
@@ -754,43 +1045,77 @@ internal sealed class D3D11GpuMjpegDecoder : IDisposable
             MiscFlags = ResourceOptionFlags.None,
         };
 
-        var textures = new ID3D11Texture2D[_ringSize];
-        var uavYs = _requiresCopyToVideoSurface ? Array.Empty<ID3D11UnorderedAccessView>() : new ID3D11UnorderedAccessView[_ringSize];
-        var uavUvs = _requiresCopyToVideoSurface ? Array.Empty<ID3D11UnorderedAccessView>() : new ID3D11UnorderedAccessView[_ringSize];
+        var texture = _device.CreateTexture2D(ringDesc);
+        ID3D11UnorderedAccessView? uavY = null;
+        ID3D11UnorderedAccessView? uavUv = null;
+        try
+        {
+            if (!_requiresCopyToVideoSurface)
+            {
+                uavY = CreateNv12YPlaneUav(_device, texture);
+                uavUv = CreateNv12UvPlaneUav(_device, texture);
+            }
 
+            return new OutputSlot(texture, uavY, uavUv, width, height, initiallyInUse, initiallyRetired);
+        }
+        catch
+        {
+            uavUv?.Dispose();
+            uavY?.Dispose();
+            texture.Dispose();
+            throw;
+        }
+    }
+
+    private void EnsureOutputRing(int width, int height)
+    {
+        if (_ringWidth == width && _ringHeight == height && _ringSlots.Length == _ringSize)
+        {
+            return;
+        }
+
+        DisposeOutputRing();
+
+        var slots = new OutputSlot[_ringSize];
         try
         {
             for (var i = 0; i < _ringSize; i++)
             {
-                textures[i] = _device.CreateTexture2D(ringDesc);
-                if (!_requiresCopyToVideoSurface)
-                {
-                    uavYs[i] = CreateNv12YPlaneUav(_device, textures[i]);
-                    uavUvs[i] = CreateNv12UvPlaneUav(_device, textures[i]);
-                }
+                slots[i] = CreateOutputSlot(width, height, initiallyInUse: false, initiallyRetired: false);
             }
 
             if (_requiresCopyToVideoSurface)
             {
-                var scratchDesc = ringDesc;
-                scratchDesc.BindFlags = BindFlags.UnorderedAccess;
+                var scratchDesc = new Texture2DDescription
+                {
+                    Width = (uint)width,
+                    Height = (uint)height,
+                    MipLevels = 1,
+                    ArraySize = 1,
+                    Format = Format.NV12,
+                    SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Default,
+                    BindFlags = BindFlags.UnorderedAccess,
+                    CPUAccessFlags = CpuAccessFlags.None,
+                    MiscFlags = ResourceOptionFlags.None,
+                };
                 _scratchUavTexture = _device.CreateTexture2D(scratchDesc);
                 _scratchUavY = CreateNv12YPlaneUav(_device, _scratchUavTexture);
                 _scratchUavUv = CreateNv12UvPlaneUav(_device, _scratchUavTexture);
             }
 
-            _ringTextures = textures;
-            _ringUavY = uavYs;
-            _ringUavUv = uavUvs;
+            _ringSlots = slots;
             _ringWidth = width;
             _ringHeight = height;
             _ringCursor = 0;
         }
         catch
         {
-            foreach (var u in uavUvs) u?.Dispose();
-            foreach (var u in uavYs) u?.Dispose();
-            foreach (var t in textures) t?.Dispose();
+            foreach (var s in slots)
+            {
+                s?.Retire();
+            }
+
             DisposeOutputRing();
             throw;
         }
@@ -1043,12 +1368,12 @@ internal sealed class D3D11GpuMjpegDecoder : IDisposable
         _scratchUavY?.Dispose(); _scratchUavY = null;
         _scratchUavTexture?.Dispose(); _scratchUavTexture = null;
 
-        foreach (var u in _ringUavUv) u?.Dispose();
-        foreach (var u in _ringUavY) u?.Dispose();
-        foreach (var t in _ringTextures) t?.Dispose();
-        _ringUavUv = Array.Empty<ID3D11UnorderedAccessView>();
-        _ringUavY = Array.Empty<ID3D11UnorderedAccessView>();
-        _ringTextures = Array.Empty<ID3D11Texture2D>();
+        foreach (var slot in _ringSlots)
+        {
+            slot?.Retire();
+        }
+
+        _ringSlots = Array.Empty<OutputSlot>();
         _ringWidth = 0;
         _ringHeight = 0;
     }
@@ -1062,6 +1387,10 @@ internal sealed class D3D11GpuMjpegDecoder : IDisposable
 
         _disposed = true;
         DisposeOutputRing();
+        _readbackStagingTexture?.Dispose();
+        _readbackStagingTexture = null;
+        _readbackStagingWidth = 0;
+        _readbackStagingHeight = 0;
         _intervalSrv?.Dispose();
         _intervalBuffer?.Dispose();
         _scanDataSrv?.Dispose();

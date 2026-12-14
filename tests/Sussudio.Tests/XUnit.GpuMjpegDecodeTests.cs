@@ -431,6 +431,689 @@ public sealed class GpuMjpegDecodeTests
         Assert.True((bool)canReuse.Invoke(service, new[] { uvc, settings })!);
     }
 
+    [Theory]
+    [InlineData(0)] // Sparse IDCT path
+    [InlineData(4)] // Pure GPU restart-interval path
+    public void D3D11GpuMjpegDecoder_LeasedSlotsAreNotOverwrittenAcrossRingWrapAndOverflow(int restartInterval)
+    {
+        const int width = 320;
+        const int height = 192;
+        var darkFrame = SyntheticJpegEncoder.Encode(width, height, subsamplingMode: 0, restartInterval, includeDht: true, includeEscapeAcCoeff: false, lumaDcOffset: -55);
+        var brightFrame = SyntheticJpegEncoder.Encode(width, height, subsamplingMode: 0, restartInterval, includeDht: true, includeEscapeAcCoeff: false, lumaDcOffset: 55);
+
+        using var gpu = CreateGpuTestContext(width, height);
+        var ringSize = (int)gpu.Decoder.GetType().GetProperty("RingSize")!.GetValue(gpu.Decoder)!;
+        Assert.Equal(6, ringSize);
+
+        // Hold an entire ring worth of leases on darkFrame (simulating a stalled Flashback queue).
+        var heldLeases = new List<IDisposable>(ringSize);
+        var heldPointers = new HashSet<IntPtr>();
+        try
+        {
+            for (var i = 0; i < ringSize; i++)
+            {
+                var lease = DecodeFrameLeased(gpu.Decoder, darkFrame.JpegBytes, restartInterval);
+                var ptr = (IntPtr)lease.GetType().GetProperty("TexturePointer")!.GetValue(lease)!;
+                Assert.True(heldPointers.Add(ptr), $"Expected unique ring slot pointer for held lease {i}.");
+                heldLeases.Add(lease);
+            }
+
+            // Decode more than a full ring of bright frames while dark leases stay held.
+            // None of the held textures may be reused or overwritten; overflow slots must serve them.
+            for (var i = 0; i < ringSize + 4; i++)
+            {
+                using var brightLease = DecodeFrameLeased(gpu.Decoder, brightFrame.JpegBytes, restartInterval);
+                var brightPtr = (IntPtr)brightLease.GetType().GetProperty("TexturePointer")!.GetValue(brightLease)!;
+                Assert.DoesNotContain(brightPtr, heldPointers);
+            }
+
+            var overflowAllocs = (long)gpu.Decoder.GetType().GetProperty("OverflowSlotAllocations")!.GetValue(gpu.Decoder)!;
+            Assert.True(overflowAllocs >= ringSize + 4, $"Expected overflow allocations >= {ringSize + 4}, got {overflowAllocs}.");
+
+            // Every held dark frame must still contain dark pixels (uncorrupted by bright frames).
+            foreach (var held in heldLeases)
+            {
+                var heldPtr = (IntPtr)held.GetType().GetProperty("TexturePointer")!.GetValue(held)!;
+                var (actualY, actualUv) = ReadBackNv12Texture(gpu.DevicePtr, gpu.ContextPtr, heldPtr, width, height);
+                AssertPlaneAccuracy("HeldDark-Y", darkFrame.ExpectedY, actualY, maxAllowedDiff: 1);
+                AssertPlaneAccuracy("HeldDark-UV", darkFrame.ExpectedUv, actualUv, maxAllowedDiff: 2);
+            }
+
+            // Also validate TryReadbackNv12 directly on a held lease.
+            var nv12Buf = new byte[width * height * 3 / 2];
+            Assert.True(InvokeLeaseTryReadbackNv12(heldLeases[0], nv12Buf));
+            AssertPlaneAccuracy("LeaseReadback-Y", darkFrame.ExpectedY, nv12Buf[..(width * height)], maxAllowedDiff: 1);
+            AssertPlaneAccuracy("LeaseReadback-UV", darkFrame.ExpectedUv, nv12Buf[(width * height)..], maxAllowedDiff: 2);
+        }
+        finally
+        {
+            foreach (var held in heldLeases)
+            {
+                held.Dispose();
+            }
+        }
+
+        // Once leases are released, subsequent decodes must reuse the base ring without new overflow allocations.
+        var overflowAfterRelease = (long)gpu.Decoder.GetType().GetProperty("OverflowSlotAllocations")!.GetValue(gpu.Decoder)!;
+        for (var i = 0; i < ringSize; i++)
+        {
+            using var reused = DecodeFrameLeased(gpu.Decoder, brightFrame.JpegBytes, restartInterval);
+            var reusedPtr = (IntPtr)reused.GetType().GetProperty("TexturePointer")!.GetValue(reused)!;
+            Assert.Contains(reusedPtr, heldPointers);
+        }
+
+        var overflowAfterReuse = (long)gpu.Decoder.GetType().GetProperty("OverflowSlotAllocations")!.GetValue(gpu.Decoder)!;
+        Assert.Equal(overflowAfterRelease, overflowAfterReuse);
+    }
+
+    [Fact]
+    public void NvdecGpuMjpegDecoder_CopyFrameToD3D11LeasedTexture_PreservesHeldSlotAcrossRingWrap()
+    {
+        const int width = 320;
+        const int height = 192;
+
+        var d3dManagerType = RequireType("Sussudio.Services.Gpu.SharedD3DDeviceManager");
+        var d3dDecoderType = RequireType("Sussudio.Services.Capture.Mjpeg.D3D11GpuMjpegDecoder");
+        var nvdecType = RequireType("Sussudio.Services.Capture.Mjpeg.NvdecGpuMjpegDecoder");
+
+        using var d3dManager = (IDisposable)Activator.CreateInstance(d3dManagerType)!;
+        var device = d3dManagerType.GetProperty("Device")!.GetValue(d3dManager)!;
+        var context = d3dManagerType.GetProperty("ImmediateContext")!.GetValue(d3dManager)!;
+        var probeMethod = d3dDecoderType.GetMethod("TryProbeSupport", BindingFlags.Public | BindingFlags.Static)!;
+        var probeArgs = new object?[] { device, null, false, false };
+        if (!(bool)probeMethod.Invoke(null, probeArgs)!)
+        {
+            return;
+        }
+
+        using var d3dDecoder = (IDisposable)Activator.CreateInstance(d3dDecoderType, d3dManager, width, height, 6, false)!;
+        var ownedDev = d3dDecoderType.GetProperty("Device", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(d3dDecoder)!;
+        var tryCreate = nvdecType.GetMethod("TryCreate", BindingFlags.Public | BindingFlags.Static)!;
+        var createArgs = new object?[] { ownedDev, width, height, null, null };
+        if (!(bool)tryCreate.Invoke(null, createArgs)!)
+        {
+            return;
+        }
+
+        using var nvdec = (IDisposable)createArgs[3]!;
+        var darkFrame = SyntheticJpegEncoder.Encode(width, height, subsamplingMode: 0, restartInterval: 0, includeDht: true, includeEscapeAcCoeff: false, lumaDcOffset: -55);
+        var brightFrame = SyntheticJpegEncoder.Encode(width, height, subsamplingMode: 0, restartInterval: 0, includeDht: true, includeEscapeAcCoeff: false, lumaDcOffset: 55);
+        var (darkHeader, _) = ParseJpegHeader(darkFrame.JpegBytes);
+        var (brightHeader, _) = ParseJpegHeader(brightFrame.JpegBytes);
+
+        var attach = nvdecType.GetMethod("AttachCurrentThread", BindingFlags.Public | BindingFlags.Instance)!;
+        var detach = nvdecType.GetMethod("DetachCurrentThread", BindingFlags.Public | BindingFlags.Instance)!;
+        var copyLeased = nvdecType.GetMethod("CopyFrameToD3D11LeasedTexture", BindingFlags.Public | BindingFlags.Instance)!;
+        var returnFrame = nvdecType.GetMethod("ReturnFrame", BindingFlags.Public | BindingFlags.Instance)!;
+
+        attach.Invoke(nvdec, null);
+        try
+        {
+            var decodedDark = InvokeNvdecDecode(nvdec, 0, darkFrame.JpegBytes, darkHeader, out var darkErr);
+            Assert.NotNull(decodedDark);
+            Assert.Null(darkErr);
+
+            using var heldDarkLease = (IDisposable)copyLeased.Invoke(nvdec, [decodedDark, d3dDecoder])!;
+            returnFrame.Invoke(nvdec, [decodedDark]);
+            var heldDarkPtr = (IntPtr)heldDarkLease.GetType().GetProperty("TexturePointer")!.GetValue(heldDarkLease)!;
+
+            // Wrap well past the 6-slot ring with bright frames while dark lease remains held.
+            for (var i = 0; i < 10; i++)
+            {
+                var decodedBright = InvokeNvdecDecode(nvdec, 0, brightFrame.JpegBytes, brightHeader, out var brightErr);
+                Assert.NotNull(decodedBright);
+                Assert.Null(brightErr);
+                try
+                {
+                    using var brightLease = (IDisposable)copyLeased.Invoke(nvdec, [decodedBright, d3dDecoder])!;
+                    var brightPtr = (IntPtr)brightLease.GetType().GetProperty("TexturePointer")!.GetValue(brightLease)!;
+                    Assert.NotEqual(heldDarkPtr, brightPtr);
+                }
+                finally
+                {
+                    returnFrame.Invoke(nvdec, [decodedBright]);
+                }
+            }
+
+            var devPtr = (IntPtr)device.GetType().GetProperty("NativePointer")!.GetValue(device)!;
+            var ctxPtr = (IntPtr)context.GetType().GetProperty("NativePointer")!.GetValue(context)!;
+            var (actualY, actualUv) = ReadBackNv12Texture(devPtr, ctxPtr, heldDarkPtr, width, height);
+            AssertPlaneAccuracy("NvdecHeldDark-Y", darkFrame.ExpectedY, actualY, maxAllowedDiff: 2);
+            AssertPlaneAccuracy("NvdecHeldDark-UV", darkFrame.ExpectedUv, actualUv, maxAllowedDiff: 3);
+        }
+        finally
+        {
+            detach.Invoke(nvdec, null);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GpuMjpegDecodePipeline_BoundsPreparedBacklog_WhenGpuSubmitStalls(bool strictConsumer)
+    {
+        var d3dManagerType = RequireType("Sussudio.Services.Gpu.SharedD3DDeviceManager");
+        var pipelineType = RequireType("Sussudio.Services.Capture.Mjpeg.GpuMjpegDecodePipeline");
+        var probeType = RequireType("Sussudio.Services.Capture.Mjpeg.D3D11GpuMjpegDecoder");
+
+        using var d3dManager = (IDisposable)Activator.CreateInstance(d3dManagerType)!;
+        var device = d3dManagerType.GetProperty("Device")!.GetValue(d3dManager)!;
+        var probeMethod = probeType.GetMethod("TryProbeSupport", BindingFlags.Public | BindingFlags.Static)!;
+        var probeArgs = new object?[] { device, null, false, false };
+        if (!(bool)probeMethod.Invoke(null, probeArgs)!)
+        {
+            return;
+        }
+
+        const int width = 320;
+        const int height = 192;
+        const int reorderCap = 4;
+        var sample = SyntheticJpegEncoder.Encode(width, height, subsamplingMode: 0, restartInterval: 0, includeDht: true, includeEscapeAcCoeff: false);
+
+        using var firstEmitted = new ManualResetEventSlim(false);
+        using var releaseSubmit = new ManualResetEventSlim(false);
+        var emittedCount = 0;
+
+        using var pipeline = CreateLeasePipeline(
+            pipelineType,
+            d3dManager,
+            width,
+            height,
+            onLeaseEmit: (_, _, seq) =>
+            {
+                var count = Interlocked.Increment(ref emittedCount);
+                if (count == 1)
+                {
+                    firstEmitted.Set();
+                    releaseSubmit.Wait(TimeSpan.FromSeconds(5));
+                }
+            },
+            fps: 120.0,
+            strictFrameConsumerActive: () => strictConsumer,
+            allowNvdec: false,
+            preparedReorderCapacityOverride: reorderCap);
+
+        var enqueueMethod = pipelineType.GetMethod("EnqueueFrame", BindingFlags.Public | BindingFlags.Instance)!;
+        Assert.True(InvokeEnqueueFrame(enqueueMethod, pipeline, sample.JpegBytes, width, height, System.Diagnostics.Stopwatch.GetTimestamp()));
+        Assert.True(firstEmitted.Wait(TimeSpan.FromSeconds(5)), "First frame never reached GPU submit thread.");
+
+        var rejectedCount = 0;
+        for (var i = 0; i < 64; i++)
+        {
+            var accepted = InvokeEnqueueFrame(enqueueMethod, pipeline, sample.JpegBytes, width, height, System.Diagnostics.Stopwatch.GetTimestamp());
+            if (!accepted)
+            {
+                rejectedCount++;
+            }
+
+            if (i < 16)
+            {
+                Thread.Sleep(2);
+            }
+        }
+
+        var timingWhileStalled = pipelineType.GetMethod("GetTimingMetrics", BindingFlags.Public | BindingFlags.Instance)!.Invoke(pipeline, null)!;
+        var peakReorder = Convert.ToInt32(timingWhileStalled.GetType().GetProperty("PeakReorderDepth")!.GetValue(timingWhileStalled));
+        var currentReorder = Convert.ToInt32(timingWhileStalled.GetType().GetProperty("ReorderBufferDepth")!.GetValue(timingWhileStalled));
+        var forceDrops = Convert.ToInt64(timingWhileStalled.GetType().GetProperty("ReorderRingForceDrops")!.GetValue(timingWhileStalled));
+
+        Assert.True(peakReorder <= reorderCap, $"PeakReorderDepth={peakReorder} exceeded bound {reorderCap} (strict={strictConsumer}).");
+        Assert.True(currentReorder <= reorderCap, $"ReorderBufferDepth={currentReorder} exceeded bound {reorderCap} (strict={strictConsumer}).");
+        Assert.True(
+            rejectedCount > 0 || forceDrops > 0,
+            $"Expected backpressure rejection or bounded eviction under GPU submit stall (strict={strictConsumer}, rejected={rejectedCount}, forceDrops={forceDrops}).");
+
+        releaseSubmit.Set();
+        var tryStopArgs = new object?[] { TimeSpan.FromSeconds(5), null };
+        Assert.True((bool)pipelineType.GetMethod("TryStop", BindingFlags.Public | BindingFlags.Instance)!.Invoke(pipeline, tryStopArgs)!);
+    }
+
+    [Fact]
+    public void GpuMjpegDecodePipeline_DisablesNvdecAfterPersistentInteropFailures_AndFallsBackToD3D11Sparse()
+    {
+        var d3dManagerType = RequireType("Sussudio.Services.Gpu.SharedD3DDeviceManager");
+        var pipelineType = RequireType("Sussudio.Services.Capture.Mjpeg.GpuMjpegDecodePipeline");
+        var probeType = RequireType("Sussudio.Services.Capture.Mjpeg.D3D11GpuMjpegDecoder");
+
+        using var d3dManager = (IDisposable)Activator.CreateInstance(d3dManagerType)!;
+        var device = d3dManagerType.GetProperty("Device")!.GetValue(d3dManager)!;
+        var probeMethod = probeType.GetMethod("TryProbeSupport", BindingFlags.Public | BindingFlags.Static)!;
+        var probeArgs = new object?[] { device, null, false, false };
+        if (!(bool)probeMethod.Invoke(null, probeArgs)!)
+        {
+            return;
+        }
+
+        const int width = 320;
+        const int height = 192;
+        var sample = SyntheticJpegEncoder.Encode(width, height, subsamplingMode: 0, restartInterval: 0, includeDht: true, includeEscapeAcCoeff: false);
+
+        var interopAttempts = 0;
+        var emittedFallbackFrames = 0;
+        using var fallbackEmitted = new ManualResetEventSlim(false);
+        byte[]? fallbackNv12 = null;
+
+        using var pipeline = CreateLeasePipeline(
+            pipelineType,
+            d3dManager,
+            width,
+            height,
+            onLeaseEmit: (lease, _, _) =>
+            {
+                var buf = new byte[width * height * 3 / 2];
+                if (InvokeLeaseTryReadbackNv12(lease, buf))
+                {
+                    fallbackNv12 = buf;
+                }
+
+                if (Interlocked.Increment(ref emittedFallbackFrames) >= 3)
+                {
+                    fallbackEmitted.Set();
+                }
+            },
+            fps: 120.0,
+            strictFrameConsumerActive: () => true,
+            allowNvdec: true,
+            onBeforeNvdecInterop: _ =>
+            {
+                Interlocked.Increment(ref interopAttempts);
+                throw new InvalidOperationException("injected_persistent_nvdec_interop_failure");
+            });
+
+        var isNvdecProp = pipelineType.GetProperty("IsNvdecActive", BindingFlags.Public | BindingFlags.Instance)!;
+        if (!(bool)isNvdecProp.GetValue(pipeline)!)
+        {
+            // Non-NVIDIA environment where NVDEC is unavailable.
+            return;
+        }
+
+        var enqueueMethod = pipelineType.GetMethod("EnqueueFrame", BindingFlags.Public | BindingFlags.Instance)!;
+        for (var i = 0; i < 16; i++)
+        {
+            InvokeEnqueueFrame(enqueueMethod, pipeline, sample.JpegBytes, width, height, System.Diagnostics.Stopwatch.GetTimestamp());
+            Thread.Sleep(10);
+        }
+
+        Assert.True(fallbackEmitted.Wait(TimeSpan.FromSeconds(10)), "Expected pipeline to switch to D3D11 sparse fallback after 5 interop failures.");
+        Assert.False((bool)isNvdecProp.GetValue(pipeline)!, "NVDEC should be disabled after 5 consecutive interop failures even when decode workers succeed.");
+        Assert.True(Volatile.Read(ref interopAttempts) >= 5, $"Expected at least 5 interop attempts before fallback, got {interopAttempts}.");
+        Assert.NotNull(fallbackNv12);
+        AssertPlaneAccuracy("Fallback-Y", sample.ExpectedY, fallbackNv12![..(width * height)], maxAllowedDiff: 2);
+        AssertPlaneAccuracy("Fallback-UV", sample.ExpectedUv, fallbackNv12[(width * height)..], maxAllowedDiff: 3);
+
+        var tryStopArgs = new object?[] { TimeSpan.FromSeconds(5), null };
+        Assert.True((bool)pipelineType.GetMethod("TryStop", BindingFlags.Public | BindingFlags.Instance)!.Invoke(pipeline, tryStopArgs)!);
+    }
+
+    [Fact]
+    public void GpuMjpegDecodePipeline_StrictConsumerWaitsForDelayedWorker_WhilePreviewSkipsPastDeadline()
+    {
+        var d3dManagerType = RequireType("Sussudio.Services.Gpu.SharedD3DDeviceManager");
+        var pipelineType = RequireType("Sussudio.Services.Capture.Mjpeg.GpuMjpegDecodePipeline");
+        var probeType = RequireType("Sussudio.Services.Capture.Mjpeg.D3D11GpuMjpegDecoder");
+
+        using var d3dManager = (IDisposable)Activator.CreateInstance(d3dManagerType)!;
+        var device = d3dManagerType.GetProperty("Device")!.GetValue(d3dManager)!;
+        var probeMethod = probeType.GetMethod("TryProbeSupport", BindingFlags.Public | BindingFlags.Static)!;
+        var probeArgs = new object?[] { device, null, false, false };
+        if (!(bool)probeMethod.Invoke(null, probeArgs)!)
+        {
+            return;
+        }
+
+        const int width = 320;
+        const int height = 192;
+        const int totalFrames = 8;
+        var sample = SyntheticJpegEncoder.Encode(width, height, subsamplingMode: 0, restartInterval: 0, includeDht: true, includeEscapeAcCoeff: false);
+        var enqueueMethod = pipelineType.GetMethod("EnqueueFrame", BindingFlags.Public | BindingFlags.Instance)!;
+
+        // 1) Strict consumer active (recording/Flashback): worker delayed 80 ms (> ~21 ms 120fps preview deadline)
+        //    must NOT be speculatively skipped.
+        var strictSeqs = new List<long>();
+        using var strictDone = new ManualResetEventSlim(false);
+        using (var strictPipeline = CreateLeasePipeline(
+            pipelineType,
+            d3dManager,
+            width,
+            height,
+            onLeaseEmit: (_, _, seq) =>
+            {
+                lock (strictSeqs)
+                {
+                    strictSeqs.Add(seq);
+                    if (strictSeqs.Count >= totalFrames)
+                    {
+                        strictDone.Set();
+                    }
+                }
+            },
+            fps: 120.0,
+            strictFrameConsumerActive: () => true,
+            allowNvdec: false,
+            onBeforeParseWorkerDecode: seq =>
+            {
+                if (seq == 1)
+                {
+                    Thread.Sleep(80);
+                }
+            }))
+        {
+            for (var i = 0; i < totalFrames; i++)
+            {
+                Assert.True(InvokeEnqueueFrame(enqueueMethod, strictPipeline, sample.JpegBytes, width, height, System.Diagnostics.Stopwatch.GetTimestamp()));
+            }
+
+            Assert.True(strictDone.Wait(TimeSpan.FromSeconds(10)), $"Strict pipeline only emitted {strictSeqs.Count}/{totalFrames} frames.");
+            Assert.Equal(Enumerable.Range(0, totalFrames).Select(i => (long)i).ToArray(), strictSeqs);
+
+            var strictTiming = pipelineType.GetMethod("GetTimingMetrics", BindingFlags.Public | BindingFlags.Instance)!.Invoke(strictPipeline, null)!;
+            Assert.Equal(0L, Convert.ToInt64(strictTiming.GetType().GetProperty("ReorderSkips")!.GetValue(strictTiming)));
+            Assert.Equal(0L, Convert.ToInt64(strictTiming.GetType().GetProperty("TotalDropped")!.GetValue(strictTiming)));
+        }
+
+        // 2) Preview-only consumer: worker delayed 140 ms (>> ~21 ms deadline) IS skipped so preview stays responsive.
+        var previewSeqs = new List<long>();
+        using var seq2Emitted = new ManualResetEventSlim(false);
+        using (var previewPipeline = CreateLeasePipeline(
+            pipelineType,
+            d3dManager,
+            width,
+            height,
+            onLeaseEmit: (_, _, seq) =>
+            {
+                lock (previewSeqs)
+                {
+                    previewSeqs.Add(seq);
+                    if (seq >= 2)
+                    {
+                        seq2Emitted.Set();
+                    }
+                }
+            },
+            fps: 120.0,
+            strictFrameConsumerActive: () => false,
+            allowNvdec: false,
+            onBeforeParseWorkerDecode: seq =>
+            {
+                if (seq == 1)
+                {
+                    Thread.Sleep(140);
+                }
+            }))
+        {
+            for (var i = 0; i < totalFrames; i++)
+            {
+                InvokeEnqueueFrame(enqueueMethod, previewPipeline, sample.JpegBytes, width, height, System.Diagnostics.Stopwatch.GetTimestamp());
+            }
+
+            Assert.True(seq2Emitted.Wait(TimeSpan.FromSeconds(5)), "Preview pipeline did not advance past delayed seq=1.");
+            var previewTiming = pipelineType.GetMethod("GetTimingMetrics", BindingFlags.Public | BindingFlags.Instance)!.Invoke(previewPipeline, null)!;
+            Assert.True(Convert.ToInt64(previewTiming.GetType().GetProperty("ReorderSkips")!.GetValue(previewTiming)) > 0);
+        }
+    }
+
+    [Fact]
+    public void UnifiedVideoCapture_OnGpuMjpegFrameEmitted_ReadsBackNv12ForCpuRecordingSinkFallback()
+    {
+        const int width = 320;
+        const int height = 192;
+        var sample = SyntheticJpegEncoder.Encode(width, height, subsamplingMode: 0, restartInterval: 0, includeDht: true, includeEscapeAcCoeff: false);
+
+        using var gpu = CreateGpuTestContext(width, height);
+        using var lease = DecodeFrameLeased(gpu.Decoder, sample.JpegBytes, restartInterval: 0);
+
+        var uvcType = RequireType("Sussudio.Services.Capture.UnifiedVideoCapture");
+        var uvc = Activator.CreateInstance(uvcType)!;
+        var receivedFrames = new List<byte[]>();
+        var rawEncoder = CreateRawFrameCapturingEncoder(frameBytes => receivedFrames.Add(frameBytes));
+
+        // Simulate LibAvEncoder falling back to software ingestion: _recordingActive=true,
+        // _recordingEncoder != null, _gpuRecordingEncoder == null.
+        SetField(uvc, "_recordingActive", true);
+        SetField(uvc, "_recordingEncoder", rawEncoder);
+        SetField(uvc, "_gpuRecordingEncoder", null);
+
+        var onGpuEmitted = uvcType.GetMethod("OnGpuMjpegFrameEmitted", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        onGpuEmitted.Invoke(uvc, [lease, System.Diagnostics.Stopwatch.GetTimestamp(), 0L]);
+
+        Assert.Single(receivedFrames);
+        var nv12 = receivedFrames[0];
+        Assert.Equal(width * height * 3 / 2, nv12.Length);
+        AssertPlaneAccuracy("CpuFallbackRec-Y", sample.ExpectedY, nv12[..(width * height)], maxAllowedDiff: 1);
+        AssertPlaneAccuracy("CpuFallbackRec-UV", sample.ExpectedUv, nv12[(width * height)..], maxAllowedDiff: 2);
+        Assert.Equal(1L, Convert.ToInt64(uvcType.GetProperty("VideoFramesWrittenToSink")!.GetValue(uvc)));
+        Assert.Equal(1L, Convert.ToInt64(uvcType.GetProperty("RecordingFramesDelivered")!.GetValue(uvc)));
+    }
+
+    [Fact]
+    public void UnifiedVideoCapture_OnGpuMjpegFrameEmitted_HandsLeasedTextureToGpuEncoderWithoutCpuReadback()
+    {
+        const int width = 320;
+        const int height = 192;
+        var darkFrame = SyntheticJpegEncoder.Encode(width, height, subsamplingMode: 0, restartInterval: 0, includeDht: true, includeEscapeAcCoeff: false, lumaDcOffset: -55);
+        var brightFrame = SyntheticJpegEncoder.Encode(width, height, subsamplingMode: 0, restartInterval: 0, includeDht: true, includeEscapeAcCoeff: false, lumaDcOffset: 55);
+
+        using var gpu = CreateGpuTestContext(width, height);
+        var heldConsumerLeases = new List<IDisposable>();
+        var cpuFallbackCount = 0;
+
+        try
+        {
+            var uvcType = RequireType("Sussudio.Services.Capture.UnifiedVideoCapture");
+            var uvc = Activator.CreateInstance(uvcType)!;
+            var rawEncoder = CreateRawFrameCapturingEncoder(_ => Interlocked.Increment(ref cpuFallbackCount));
+            var gpuLeaseEncoder = CreateGpuLeaseCapturingEncoder(consumerLease =>
+            {
+                heldConsumerLeases.Add(consumerLease);
+                return true;
+            });
+
+            SetField(uvc, "_recordingActive", true);
+            SetField(uvc, "_recordingEncoder", rawEncoder);
+            SetField(uvc, "_gpuRecordingEncoder", gpuLeaseEncoder);
+
+            var onGpuEmitted = uvcType.GetMethod("OnGpuMjpegFrameEmitted", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            IntPtr darkPtr;
+            using (var darkLease = DecodeFrameLeased(gpu.Decoder, darkFrame.JpegBytes, restartInterval: 0))
+            {
+                darkPtr = (IntPtr)darkLease.GetType().GetProperty("TexturePointer")!.GetValue(darkLease)!;
+                onGpuEmitted.Invoke(uvc, [darkLease, System.Diagnostics.Stopwatch.GetTimestamp(), 0L]);
+            }
+
+            // Producer lease is now disposed, but the recording consumer still holds its child lease.
+            Assert.Equal(0, Volatile.Read(ref cpuFallbackCount));
+            Assert.Single(heldConsumerLeases);
+
+            // Decode 10 bright frames (> ring size of 6); the held dark texture must remain untouched.
+            for (var i = 0; i < 10; i++)
+            {
+                using var brightLease = DecodeFrameLeased(gpu.Decoder, brightFrame.JpegBytes, restartInterval: 0);
+                var brightPtr = (IntPtr)brightLease.GetType().GetProperty("TexturePointer")!.GetValue(brightLease)!;
+                Assert.NotEqual(darkPtr, brightPtr);
+            }
+
+            var (actualY, actualUv) = ReadBackNv12Texture(gpu.DevicePtr, gpu.ContextPtr, darkPtr, width, height);
+            AssertPlaneAccuracy("ConsumerLeased-Y", darkFrame.ExpectedY, actualY, maxAllowedDiff: 1);
+            AssertPlaneAccuracy("ConsumerLeased-UV", darkFrame.ExpectedUv, actualUv, maxAllowedDiff: 2);
+        }
+        finally
+        {
+            foreach (var held in heldConsumerLeases)
+            {
+                held.Dispose();
+            }
+        }
+    }
+
+    public static bool CopySpanToCallback(ReadOnlySpan<byte> data, int expectedSize, Action<byte[]> onFrame)
+    {
+        onFrame(data[..expectedSize].ToArray());
+        return true;
+    }
+
+    private static object CreateRawFrameCapturingEncoder(Action<byte[]> onFrame)
+    {
+        var assembly = System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName("Sussudio.Tests"),
+            System.Reflection.Emit.AssemblyBuilderAccess.RunAndCollect);
+        var type = assembly.DefineDynamicModule("GpuMjpegRawFallback")
+            .DefineType("RawFrameCapturingEncoder", TypeAttributes.Public | TypeAttributes.Sealed);
+        type.DefineDefaultConstructor(MethodAttributes.Public);
+        var rawContract = RequireType("Sussudio.Services.Contracts.IRawVideoFrameTryEncoder");
+        type.AddInterfaceImplementation(rawContract);
+        var source = rawContract.GetMethods().Single();
+        var field = type.DefineField("Callback", typeof(Action<byte[]>), FieldAttributes.Public);
+        var method = type.DefineMethod(
+            source.Name,
+            MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Final,
+            typeof(bool),
+            source.GetParameters().Select(p => p.ParameterType).ToArray());
+        var il = method.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_1);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_2);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldfld, field);
+        il.Emit(System.Reflection.Emit.OpCodes.Call, typeof(GpuMjpegDecodeTests).GetMethod(nameof(CopySpanToCallback), BindingFlags.Public | BindingFlags.Static)!);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        type.DefineMethodOverride(method, source);
+
+        var instance = Activator.CreateInstance(type.CreateType()!)!;
+        instance.GetType().GetField("Callback")!.SetValue(instance, onFrame);
+        return instance;
+    }
+
+    private static object CreateGpuLeaseCapturingEncoder(Func<IDisposable, bool> onLease)
+    {
+        var assembly = System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName("Sussudio.Tests"),
+            System.Reflection.Emit.AssemblyBuilderAccess.RunAndCollect);
+        var type = assembly.DefineDynamicModule("GpuMjpegLeaseCapture")
+            .DefineType("GpuLeaseCapturingEncoder", TypeAttributes.Public | TypeAttributes.Sealed);
+        type.DefineDefaultConstructor(MethodAttributes.Public);
+
+        var gpuContract = RequireType("Sussudio.Services.Contracts.IGpuVideoFrameTryEncoder");
+        var gpuLeaseContract = RequireType("Sussudio.Services.Contracts.IGpuVideoFrameLeaseTryEncoder");
+        type.AddInterfaceImplementation(gpuContract);
+        type.AddInterfaceImplementation(gpuLeaseContract);
+
+        var gpuSource = gpuContract.GetMethods().Single();
+        var gpuMethod = type.DefineMethod(
+            gpuSource.Name,
+            MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Final,
+            typeof(bool),
+            gpuSource.GetParameters().Select(p => p.ParameterType).ToArray());
+        var gpuIl = gpuMethod.GetILGenerator();
+        gpuIl.Emit(System.Reflection.Emit.OpCodes.Ldc_I4_0);
+        gpuIl.Emit(System.Reflection.Emit.OpCodes.Ret);
+        type.DefineMethodOverride(gpuMethod, gpuSource);
+
+        var field = type.DefineField("Callback", typeof(Func<IDisposable, bool>), FieldAttributes.Public);
+        var leaseSource = gpuLeaseContract.GetMethods().Single();
+        var leaseMethod = type.DefineMethod(
+            leaseSource.Name,
+            MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Final,
+            typeof(bool),
+            leaseSource.GetParameters().Select(p => p.ParameterType).ToArray());
+        var leaseIl = leaseMethod.GetILGenerator();
+        leaseIl.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        leaseIl.Emit(System.Reflection.Emit.OpCodes.Ldfld, field);
+        leaseIl.Emit(System.Reflection.Emit.OpCodes.Ldarg_1);
+        leaseIl.Emit(System.Reflection.Emit.OpCodes.Callvirt, typeof(Func<IDisposable, bool>).GetMethod("Invoke")!);
+        leaseIl.Emit(System.Reflection.Emit.OpCodes.Ret);
+        type.DefineMethodOverride(leaseMethod, leaseSource);
+
+        var instance = Activator.CreateInstance(type.CreateType()!)!;
+        instance.GetType().GetField("Callback")!.SetValue(instance, onLease);
+        return instance;
+    }
+
+    private static IDisposable DecodeFrameLeased(object decoder, byte[] jpegBytes, int restartInterval)
+    {
+        var (parsedHeader, parserType) = ParseJpegHeader(jpegBytes);
+        if (restartInterval > 0)
+        {
+            var scanMethod = parserType.GetMethod("TryScanRestartIntervals", BindingFlags.Public | BindingFlags.Static)!;
+            Assert.True(InvokeTryScanRestartIntervals(scanMethod, jpegBytes, parsedHeader));
+            return InvokeDecodeFromRestartIntervalsLeased(decoder, jpegBytes, parsedHeader);
+        }
+
+        var totalBlocks = GetField<int>(parsedHeader, "TotalBlocks");
+        var blockMeta = new uint[totalBlocks];
+        var blockDc = new short[totalBlocks];
+        var sparseTokens = new ushort[Math.Max(4096, totalBlocks * 8)];
+        var decodeSparse = parserType.GetMethod("DecodeHuffmanToSparseTokens", BindingFlags.Public | BindingFlags.Static)!;
+        var tokenCount = InvokeDecodeSparse(decodeSparse, jpegBytes, parsedHeader, blockMeta, blockDc, sparseTokens);
+        Assert.True(tokenCount > 0);
+
+        var gpuDecodeMethod = decoder.GetType().GetMethod("DecodeFromSparseTokensLeased", BindingFlags.Public | BindingFlags.Instance)!;
+        return (IDisposable)gpuDecodeMethod.Invoke(decoder, [parsedHeader, blockMeta, blockDc, sparseTokens, tokenCount])!;
+    }
+
+    private static IDisposable CreateLeasePipeline(
+        Type pipelineType,
+        object d3dManager,
+        int width,
+        int height,
+        Action<object, long, long> onLeaseEmit,
+        double fps,
+        Func<bool>? strictFrameConsumerActive,
+        bool allowNvdec,
+        int preparedReorderCapacityOverride = 0,
+        long preparedQueueByteBudgetOverride = 0,
+        Action<long>? onBeforeNvdecInterop = null,
+        Action<long>? onBeforeParseWorkerDecode = null)
+    {
+        var leaseType = RequireType("Sussudio.Services.Contracts.GpuVideoFrameLease");
+        var leaseDelegateType = pipelineType.GetNestedType("EmitGpuFrameLeaseCallback", BindingFlags.Public)!;
+        var dm = new System.Reflection.Emit.DynamicMethod(
+            "InvokeLeaseEmitCallback",
+            typeof(void),
+            [typeof(Action<object, long, long>), leaseType, typeof(long), typeof(long)],
+            typeof(GpuMjpegDecodeTests).Module,
+            skipVisibility: true);
+        var il = dm.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_1);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_2);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_3);
+        il.Emit(System.Reflection.Emit.OpCodes.Callvirt, typeof(Action<object, long, long>).GetMethod("Invoke")!);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        var emitDelegate = dm.CreateDelegate(leaseDelegateType, onLeaseEmit);
+
+        var ctor = pipelineType.GetConstructor(
+            BindingFlags.Instance | BindingFlags.NonPublic,
+            null,
+            [
+                d3dManager.GetType(),
+                typeof(int),
+                typeof(int),
+                leaseDelegateType,
+                typeof(Action<Exception>),
+                typeof(double),
+                typeof(Func<bool>),
+                typeof(bool),
+                typeof(int),
+                typeof(long),
+                typeof(Action<long>),
+                typeof(Action<long>)
+            ],
+            null)!;
+
+        return (IDisposable)ctor.Invoke([
+            d3dManager,
+            width,
+            height,
+            emitDelegate,
+            null,
+            fps,
+            strictFrameConsumerActive,
+            allowNvdec,
+            preparedReorderCapacityOverride,
+            preparedQueueByteBudgetOverride,
+            onBeforeNvdecInterop,
+            onBeforeParseWorkerDecode]);
+    }
+
     private sealed class GpuTestContext : IDisposable
     {
         public required IDisposable D3DManager { get; init; }
@@ -499,6 +1182,8 @@ public sealed class GpuMjpegDecodeTests
     private delegate bool TryScanRestartDelegate(ReadOnlySpan<byte> data, object header);
     private delegate int DecodeSparseDelegate(ReadOnlySpan<byte> data, object header, uint[] blockMeta, short[] blockDc, ushort[] sparseOut);
     private delegate IntPtr DecodeRestartDelegate(object decoder, ReadOnlySpan<byte> data, object header);
+    private delegate IDisposable DecodeRestartLeasedDelegate(object decoder, ReadOnlySpan<byte> data, object header);
+    private delegate bool LeaseReadbackDelegate(object lease, Span<byte> destination);
     private delegate bool EnqueueFrameDelegate(object pipeline, ReadOnlySpan<byte> data, int width, int height, long arrivalTick);
 
     private static bool TryParseHeaderRaw(Type parserType, byte[] data, object header, out string? errorReason)
@@ -579,6 +1264,46 @@ public sealed class GpuMjpegDecodeTests
         il.Emit(System.Reflection.Emit.OpCodes.Ret);
         var del = (DecodeRestartDelegate)dm.CreateDelegate(typeof(DecodeRestartDelegate));
         return del(decoder, data, header);
+    }
+
+    private static IDisposable InvokeDecodeFromRestartIntervalsLeased(object decoder, byte[] data, object header)
+    {
+        var method = decoder.GetType().GetMethod("DecodeFromRestartIntervalsLeased", BindingFlags.Public | BindingFlags.Instance)!;
+        var dm = new System.Reflection.Emit.DynamicMethod(
+            "InvokeDecodeRestartLeased",
+            typeof(IDisposable),
+            [typeof(object), typeof(ReadOnlySpan<byte>), typeof(object)],
+            typeof(GpuMjpegDecodeTests).Module,
+            skipVisibility: true);
+        var il = dm.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Castclass, decoder.GetType());
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_1);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_2);
+        il.Emit(System.Reflection.Emit.OpCodes.Castclass, method.GetParameters()[1].ParameterType);
+        il.Emit(System.Reflection.Emit.OpCodes.Callvirt, method);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        var del = (DecodeRestartLeasedDelegate)dm.CreateDelegate(typeof(DecodeRestartLeasedDelegate));
+        return del(decoder, data, header);
+    }
+
+    private static bool InvokeLeaseTryReadbackNv12(object lease, byte[] destination)
+    {
+        var method = lease.GetType().GetMethod("TryReadbackNv12", BindingFlags.Public | BindingFlags.Instance)!;
+        var dm = new System.Reflection.Emit.DynamicMethod(
+            "InvokeLeaseReadbackNv12",
+            typeof(bool),
+            [typeof(object), typeof(Span<byte>)],
+            typeof(GpuMjpegDecodeTests).Module,
+            skipVisibility: true);
+        var il = dm.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Castclass, lease.GetType());
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_1);
+        il.Emit(System.Reflection.Emit.OpCodes.Callvirt, method);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        var del = (LeaseReadbackDelegate)dm.CreateDelegate(typeof(LeaseReadbackDelegate));
+        return del(lease, destination);
     }
 
     private static bool InvokeEnqueueFrame(MethodInfo method, object pipeline, byte[] data, int width, int height, long arrivalTick)
@@ -810,7 +1535,8 @@ public sealed class GpuMjpegDecodeTests
             int subsamplingMode,
             int restartInterval,
             bool includeDht,
-            bool includeEscapeAcCoeff)
+            bool includeEscapeAcCoeff,
+            int lumaDcOffset = 0)
         {
             var (h0, v0, lumaBlocks) = subsamplingMode switch
             {
@@ -896,7 +1622,7 @@ public sealed class GpuMjpegDecodeTests
                 for (var b = 0; b < lumaBlocks; b++)
                 {
                     Array.Clear(zz);
-                    var dc = ((mx * 7 + my * 13 + b * 19) % 160) - 80;
+                    var dc = (((mx * 7 + my * 13 + b * 19) % 160) - 80) + lumaDcOffset;
                     zz[0] = dc;
                     zz[1] = ((mx + b) % 15) - 7;
                     zz[2] = ((my + b) % 15) - 7;

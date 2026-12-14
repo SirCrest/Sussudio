@@ -148,6 +148,18 @@ namespace Sussudio.Services.Contracts
             PreviewFrameTracking tracking);
     }
 
+    internal interface IPreviewGpuTextureLeaseSink
+    {
+        /// <summary>
+        /// Submit a leased D3D11 texture. Callee owns and disposes the lease once
+        /// rendering completes or the frame is dropped.
+        /// </summary>
+        void SubmitTextureLease(
+            GpuVideoFrameLease frame,
+            bool isHdr,
+            PreviewFrameTracking tracking);
+    }
+
     public readonly record struct GpuPipelineHandles(
         IntPtr D3D11DevicePtr,
         IntPtr D3D11DeviceContextPtr)
@@ -397,6 +409,15 @@ namespace Sussudio.Services.Contracts
         bool TryEnqueueRawVideoFrame(PooledVideoFrameLease frame);
     }
 
+    /// <summary>
+    /// On either normal return, the callee owns the GPU texture lease, including disposal
+    /// when admission is rejected. The caller disposes its lease if the call throws.
+    /// </summary>
+    internal interface IGpuVideoFrameLeaseTryEncoder
+    {
+        bool TryEnqueueGpuVideoFrame(GpuVideoFrameLease frame, long arrivalTick = -1);
+    }
+
     public interface IRecordingSink : IDisposable, IAsyncDisposable
     {
         Task StartAsync(RecordingContext context, CancellationToken cancellationToken = default);
@@ -640,6 +661,161 @@ namespace Sussudio.Services.Contracts
         {
             var frame = Interlocked.Exchange(ref _frame, null);
             frame?.ReleaseLease();
+        }
+    }
+
+    internal delegate bool GpuTextureNv12ReadbackFunc(Span<byte> destination);
+
+    // Reference-counted consumer lease over a GPU-resident D3D11 NV12 texture slot.
+    // The producer's output slot stays protected from overwrite until every queued
+    // consumer (preview, recording, Flashback) disposes its lease.
+    internal sealed class GpuVideoFrameLease : IDisposable
+    {
+        private sealed class LeaseState
+        {
+            public readonly object Sync = new();
+            public readonly IntPtr TexturePointer;
+            public readonly int SubresourceIndex;
+            public readonly int Width;
+            public readonly int Height;
+            private readonly Action _onAllReleased;
+            private readonly GpuTextureNv12ReadbackFunc? _readbackNv12;
+            private int _refCount = 1;
+            private bool _released;
+
+            public LeaseState(
+                IntPtr texturePointer,
+                int subresourceIndex,
+                int width,
+                int height,
+                Action onAllReleased,
+                GpuTextureNv12ReadbackFunc? readbackNv12)
+            {
+                TexturePointer = texturePointer;
+                SubresourceIndex = subresourceIndex;
+                Width = width;
+                Height = height;
+                _onAllReleased = onAllReleased;
+                _readbackNv12 = readbackNv12;
+            }
+
+            public bool TryAddRef()
+            {
+                lock (Sync)
+                {
+                    if (_released || _refCount <= 0)
+                    {
+                        return false;
+                    }
+
+                    _refCount++;
+                    return true;
+                }
+            }
+
+            public bool TryReadbackNv12(Span<byte> destination)
+            {
+                lock (Sync)
+                {
+                    if (_released || _refCount <= 0)
+                    {
+                        return false;
+                    }
+                }
+
+                return _readbackNv12?.Invoke(destination) ?? false;
+            }
+
+            public void ReleaseRef()
+            {
+                bool invokeCallback;
+                lock (Sync)
+                {
+                    var remaining = --_refCount;
+                    if (remaining < 0)
+                    {
+                        throw new InvalidOperationException("GPU video frame lease count went negative.");
+                    }
+
+                    invokeCallback = remaining == 0 && !_released;
+                    if (invokeCallback)
+                    {
+                        _released = true;
+                    }
+                }
+
+                if (invokeCallback)
+                {
+                    _onAllReleased();
+                }
+            }
+        }
+
+        private LeaseState? _state;
+
+        public GpuVideoFrameLease(
+            IntPtr texturePointer,
+            int subresourceIndex,
+            int width,
+            int height,
+            Action onAllReleased,
+            GpuTextureNv12ReadbackFunc? readbackNv12 = null)
+        {
+            if (texturePointer == IntPtr.Zero) throw new ArgumentException("Texture pointer cannot be zero.", nameof(texturePointer));
+            if (subresourceIndex < 0) throw new ArgumentOutOfRangeException(nameof(subresourceIndex));
+            if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
+            if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
+            ArgumentNullException.ThrowIfNull(onAllReleased);
+
+            _state = new LeaseState(texturePointer, subresourceIndex, width, height, onAllReleased, readbackNv12);
+            TexturePointer = texturePointer;
+            SubresourceIndex = subresourceIndex;
+            Width = width;
+            Height = height;
+        }
+
+        private GpuVideoFrameLease(LeaseState state)
+        {
+            _state = state;
+            TexturePointer = state.TexturePointer;
+            SubresourceIndex = state.SubresourceIndex;
+            Width = state.Width;
+            Height = state.Height;
+        }
+
+        public IntPtr TexturePointer { get; }
+        public int SubresourceIndex { get; }
+        public int Width { get; }
+        public int Height { get; }
+
+        public bool TryAddLease([NotNullWhen(true)] out GpuVideoFrameLease? lease)
+        {
+            var state = Volatile.Read(ref _state);
+            if (state != null && state.TryAddRef())
+            {
+                lease = new GpuVideoFrameLease(state);
+                return true;
+            }
+
+            lease = null;
+            return false;
+        }
+
+        public bool TryReadbackNv12(Span<byte> destination)
+        {
+            var state = Volatile.Read(ref _state);
+            if (state == null)
+            {
+                return false;
+            }
+
+            return state.TryReadbackNv12(destination);
+        }
+
+        public void Dispose()
+        {
+            var state = Interlocked.Exchange(ref _state, null);
+            state?.ReleaseRef();
         }
     }
 }

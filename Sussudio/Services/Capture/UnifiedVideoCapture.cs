@@ -59,6 +59,8 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
     private int _fatalErrorSignaled;
     private int _consecutiveTextureFailures;
     private int _visualCadenceCpuDataUnavailable;
+    private int _gpuMjpegCpuReadbackLogged;
+    private long _gpuMjpegCpuReadbackFailures;
     private const int MaxConsecutiveTextureFailures = 5;
     private int _width;
     private int _height;
@@ -1044,13 +1046,15 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
     }
 
     private void OnGpuMjpegFrameEmitted(
-        IntPtr gpuTexture,
-        int gpuSubresource,
-        int width,
-        int height,
+        GpuVideoFrameLease frameLease,
         long arrivalTick,
         long sourceSequence)
     {
+        ArgumentNullException.ThrowIfNull(frameLease);
+        var gpuTexture = frameLease.TexturePointer;
+        var gpuSubresource = frameLease.SubresourceIndex;
+        var width = frameLease.Width;
+        var height = frameLease.Height;
         if (gpuTexture == IntPtr.Zero)
         {
             return;
@@ -1070,19 +1074,38 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
             {
                 var previewPresentId = Interlocked.Increment(ref _livePreviewPresentId);
                 var submitTick = Stopwatch.GetTimestamp();
-                previewSink.SubmitTexture(
-                    gpuTexture,
-                    gpuSubresource,
-                    width,
-                    height,
-                    isHdr: false,
-                    PreviewFrameTracking.Default with
+                var tracking = PreviewFrameTracking.Default with
+                {
+                    ArrivalTick = arrivalTick,
+                    SourceSequenceNumber = sourceSequence,
+                    PreviewPresentId = previewPresentId,
+                    SchedulerSubmitTick = submitTick,
+                };
+
+                if (previewSink is IPreviewGpuTextureLeaseSink leasePreviewSink &&
+                    frameLease.TryAddLease(out var previewLease))
+                {
+                    try
                     {
-                        ArrivalTick = arrivalTick,
-                        SourceSequenceNumber = sourceSequence,
-                        PreviewPresentId = previewPresentId,
-                        SchedulerSubmitTick = submitTick,
-                    });
+                        leasePreviewSink.SubmitTextureLease(previewLease, isHdr: false, tracking);
+                        previewLease = null;
+                    }
+                    finally
+                    {
+                        previewLease?.Dispose();
+                    }
+                }
+                else
+                {
+                    previewSink.SubmitTexture(
+                        gpuTexture,
+                        gpuSubresource,
+                        width,
+                        height,
+                        isHdr: false,
+                        tracking);
+                }
+
                 _frameLedger.RecordEvent(
                     sourceSequence,
                     FrameLedgerStage.PreviewEnqueued,
@@ -1102,13 +1125,115 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
             }
         }
 
+        var recordingActive = Volatile.Read(ref _recordingActive);
         var gpuEncoder = Volatile.Read(ref _gpuRecordingEncoder);
-        if (Volatile.Read(ref _recordingActive) && gpuEncoder != null)
+        var cpuRecordingEncoder = recordingActive && gpuEncoder == null
+            ? Volatile.Read(ref _recordingEncoder)
+            : null;
+        if (recordingActive && gpuEncoder != null)
         {
-            EnqueueGpuRecordingFrame(gpuEncoder, gpuTexture, gpuSubresource, sourceSequence, arrivalTick);
+            EnqueueGpuRecordingFrameLease(gpuEncoder, frameLease, sourceSequence, arrivalTick);
         }
 
-        EnqueueFlashbackGpuFrame(gpuTexture, gpuSubresource, sourceSequence, arrivalTick);
+        var flashbackSink = Volatile.Read(ref _flashbackSink);
+        var cpuFlashbackNeeded = flashbackSink != null && !flashbackSink.GpuEncodingEnabled;
+        if (flashbackSink != null && flashbackSink.GpuEncodingEnabled)
+        {
+            EnqueueFlashbackGpuFrameLease(flashbackSink, frameLease, sourceSequence, arrivalTick);
+        }
+
+        // If recording or Flashback fell back to software frame ingestion (null GPU encoder
+        // or hw_frames init failure), read back the decoded NV12 texture on demand into a
+        // single pooled CPU frame rather than silently dropping video.
+        if (cpuRecordingEncoder != null || cpuFlashbackNeeded)
+        {
+            DeliverGpuMjpegCpuFallbackFrame(
+                frameLease,
+                sourceSequence,
+                arrivalTick,
+                deliverRecording: cpuRecordingEncoder != null,
+                deliverFlashback: cpuFlashbackNeeded);
+        }
+    }
+
+    private void DeliverGpuMjpegCpuFallbackFrame(
+        GpuVideoFrameLease frameLease,
+        long sourceSequence,
+        long arrivalTick,
+        bool deliverRecording,
+        bool deliverFlashback)
+    {
+        var expectedSize = PooledVideoFrame.GetFrameSizeBytes(frameLease.Width, frameLease.Height, isP010: false);
+        if (expectedSize <= 0)
+        {
+            RecordGpuMjpegCpuFallbackFailure(sourceSequence, deliverRecording, deliverFlashback, "invalid_frame_size");
+            return;
+        }
+
+        var frame = PooledVideoFrame.Rent(
+            sourceSequence,
+            arrivalTick,
+            decodedTick: Stopwatch.GetTimestamp(),
+            frameLease.Width,
+            frameLease.Height,
+            PooledVideoPixelFormat.Nv12,
+            expectedSize);
+        try
+        {
+            if (!frameLease.TryReadbackNv12(frame.Span))
+            {
+                RecordGpuMjpegCpuFallbackFailure(sourceSequence, deliverRecording, deliverFlashback, "gpu_readback_failed");
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _gpuMjpegCpuReadbackLogged, 1, 0) == 0)
+            {
+                Logger.Log(
+                    $"UNIFIED_VIDEO_GPU_MJPEG_CPU_READBACK_FALLBACK width={frame.Width} height={frame.Height} " +
+                    $"recording={deliverRecording.ToString().ToLowerInvariant()} " +
+                    $"flashback={deliverFlashback.ToString().ToLowerInvariant()}");
+            }
+
+            if (deliverRecording)
+            {
+                EnqueueRecordingFrame(frame);
+            }
+
+            if (deliverFlashback)
+            {
+                EnqueueFlashbackFrame(frame);
+            }
+        }
+        finally
+        {
+            frame.Dispose();
+        }
+    }
+
+    private void RecordGpuMjpegCpuFallbackFailure(
+        long sourceSequence,
+        bool deliverRecording,
+        bool deliverFlashback,
+        string reason)
+    {
+        var failures = Interlocked.Increment(ref _gpuMjpegCpuReadbackFailures);
+        if (failures == 1 || failures % 60 == 0)
+        {
+            Logger.Log(
+                $"UNIFIED_VIDEO_GPU_MJPEG_CPU_READBACK_FAIL count={failures} seq={sourceSequence} reason={reason}");
+        }
+
+        if (deliverRecording)
+        {
+            Interlocked.Increment(ref _recordingFramesDelivered);
+            Interlocked.Increment(ref _videoFramesDropped);
+            RecordRecordingEnqueue(sourceSequence, accepted: false, reason);
+        }
+
+        if (deliverFlashback && Volatile.Read(ref _flashbackSink) is { } fbSink)
+        {
+            RecordFlashbackOutcome(fbSink, sourceSequence, accepted: false, rejectReason: reason);
+        }
     }
 
     private void OnDualFrameArrived(
@@ -1729,6 +1854,44 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         }
     }
 
+    private void EnqueueGpuRecordingFrameLease(IGpuVideoFrameTryEncoder encoder, GpuVideoFrameLease frameLease, long sourceSequence, long arrivalTick)
+    {
+        Interlocked.Increment(ref _recordingFramesDelivered);
+        try
+        {
+            bool accepted;
+            if (encoder is IGpuVideoFrameLeaseTryEncoder leaseEncoder &&
+                frameLease.TryAddLease(out var consumerLease))
+            {
+                try
+                {
+                    accepted = leaseEncoder.TryEnqueueGpuVideoFrame(consumerLease, arrivalTick);
+                    consumerLease = null;
+                }
+                finally
+                {
+                    consumerLease?.Dispose();
+                }
+            }
+            else
+            {
+                accepted = encoder.TryEnqueueGpuVideoFrame(frameLease.TexturePointer, frameLease.SubresourceIndex, arrivalTick);
+            }
+
+            if (accepted)
+            {
+                Interlocked.Increment(ref _videoFramesWrittenToSink);
+            }
+            RecordRecordingEnqueue(sourceSequence, accepted, accepted ? null : "queue_rejected");
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Increment(ref _videoFramesDropped);
+            RecordRecordingEnqueue(sourceSequence, accepted: false, reason: "exception");
+            Logger.Log($"UNIFIED_VIDEO_GPU_RECORDING_FAIL type={ex.GetType().Name} msg={ex.Message}");
+        }
+    }
+
     private void RecordFlashbackEnqueue(long sourceSequence, bool accepted, string? reason)
     {
         _frameLedger.RecordEvent(
@@ -1837,6 +2000,37 @@ internal sealed class UnifiedVideoCapture : IAsyncDisposable, ILiveVideoSource
         try
         {
             var accepted = sink.TryEnqueueGpuVideoFrame(texture, subresource, arrivalTick);
+            RecordFlashbackOutcome(sink, sourceSequence, accepted);
+        }
+        catch (Exception ex)
+        {
+            RecordFlashbackOutcome(sink, sourceSequence, accepted: false, rejectReason: "exception");
+            Logger.Log($"UNIFIED_VIDEO_FLASHBACK_GPU_FAIL type={ex.GetType().Name} msg={ex.Message}");
+        }
+    }
+
+    private void EnqueueFlashbackGpuFrameLease(FlashbackEncoderSink sink, GpuVideoFrameLease frameLease, long sourceSequence, long arrivalTick)
+    {
+        try
+        {
+            bool accepted;
+            if (frameLease.TryAddLease(out var consumerLease))
+            {
+                try
+                {
+                    accepted = sink.TryEnqueueGpuVideoFrame(consumerLease, arrivalTick);
+                    consumerLease = null;
+                }
+                finally
+                {
+                    consumerLease?.Dispose();
+                }
+            }
+            else
+            {
+                accepted = sink.TryEnqueueGpuVideoFrame(frameLease.TexturePointer, frameLease.SubresourceIndex, arrivalTick);
+            }
+
             RecordFlashbackOutcome(sink, sourceSequence, accepted);
         }
         catch (Exception ex)

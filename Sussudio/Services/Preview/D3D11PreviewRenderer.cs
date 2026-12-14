@@ -35,7 +35,7 @@ internal interface IPreviewFrameQueueControl
     int DropPendingFrames(string reason);
 }
 
-internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreviewFrameQueueControl, IPreviewDisplayClock, IDisposable
+internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreviewGpuTextureLeaseSink, IPreviewFrameQueueControl, IPreviewDisplayClock, IDisposable
 {
     [ComImport]
     [Guid("63aad0b8-7c24-40ff-85a8-640d944cc325")]
@@ -195,6 +195,7 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
         public byte[]? RawData { get; private set; }
         public int RawDataLength { get; private set; }
         public PooledVideoFrameLease? FrameLease { get; private set; }
+        public GpuVideoFrameLease? TextureLease { get; set; }
         public int Width { get; }
         public int Height { get; }
         public bool IsHdr { get; }
@@ -246,6 +247,9 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
 
             FrameLease?.Dispose();
             FrameLease = null;
+
+            TextureLease?.Dispose();
+            TextureLease = null;
         }
     }
 
@@ -528,6 +532,77 @@ internal sealed partial class D3D11PreviewRenderer : IPreviewFrameSink, IPreview
             tracking.SourcePtsTicks,
             countForPresentCadence: tracking.CountForPresentCadence);
         EnqueuePendingFrame(frame);
+    }
+
+    public void SubmitTextureLease(
+        GpuVideoFrameLease textureLease,
+        bool isHdr,
+        PreviewFrameTracking tracking)
+    {
+        ArgumentNullException.ThrowIfNull(textureLease);
+
+        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _stopRequested) != 0)
+        {
+            textureLease.Dispose();
+            return;
+        }
+
+        var d3dTexture = textureLease.TexturePointer;
+        var width = textureLease.Width;
+        var height = textureLease.Height;
+        if (d3dTexture == IntPtr.Zero || width <= 0 || height <= 0)
+        {
+            textureLease.Dispose();
+            return;
+        }
+
+        if (Volatile.Read(ref _sharedDeviceActive) == 0)
+        {
+            textureLease.Dispose();
+            throw new InvalidOperationException("Shared D3D11 device is not active for texture submission.");
+        }
+
+        IntPtr ownedTexturePtr = IntPtr.Zero;
+        ID3D11Texture2D? texture = null;
+        GpuVideoFrameLease? ownedLease = textureLease;
+        try
+        {
+            Marshal.AddRef(d3dTexture);
+            ownedTexturePtr = d3dTexture;
+            texture = new ID3D11Texture2D(ownedTexturePtr);
+
+            var frame = new PendingFrame(
+                texture,
+                textureLease.SubresourceIndex,
+                null,
+                0,
+                width,
+                height,
+                isHdr,
+                tracking.ArrivalTick,
+                tracking.SourceSequenceNumber,
+                tracking.PreviewPresentId,
+                tracking.SchedulerSubmitTick,
+                tracking.SourcePtsTicks,
+                countForPresentCadence: tracking.CountForPresentCadence)
+            {
+                TextureLease = ownedLease
+            };
+            texture = null;
+            ownedTexturePtr = IntPtr.Zero;
+            ownedLease = null;
+            EnqueuePendingFrame(frame);
+        }
+        finally
+        {
+            texture?.Dispose();
+            if (texture == null && ownedTexturePtr != IntPtr.Zero)
+            {
+                Marshal.Release(ownedTexturePtr);
+            }
+
+            ownedLease?.Dispose();
+        }
     }
 
     public void SubmitNv12PlaneTextures(

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using System.Threading;
+using Sussudio.Services.Contracts;
 using Sussudio.Services.Runtime;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
@@ -27,6 +29,7 @@ internal sealed unsafe class NvdecGpuMjpegDecoder : IDisposable
 
     private const uint CuD3D11DeviceListAll = 1;
     private const uint CuCtxSchedBlockingSync = 4;
+    private const uint CuStreamDefault = 0;
     private const uint CuStreamNonBlocking = 1;
     private const uint CuEventDisableTiming = 2;
     private const uint CuGraphicsMapFlagsWriteDiscard = 2;
@@ -39,6 +42,8 @@ internal sealed unsafe class NvdecGpuMjpegDecoder : IDisposable
     private readonly string _deviceName;
     private readonly WorkerSlot[] _workers;
     private readonly ConcurrentBag<CudaNv12Frame> _framePool = new();
+    private int _pooledFrameCount;
+    private int MaxPooledCudaFrames => Math.Max(8, _workers.Length * 3 + 4);
 
     private readonly bool _supports420;
     private readonly bool _supports422;
@@ -205,7 +210,10 @@ internal sealed unsafe class NvdecGpuMjpegDecoder : IDisposable
                     return false;
                 }
 
-                var rcWStream = api.CuStreamCreate(out var wStream, CuStreamNonBlocking);
+                // Use CU_STREAM_DEFAULT (0) rather than CU_STREAM_NON_BLOCKING so worker
+                // cuMemcpy2DAsync calls implicitly order after CUVID JPEG kernels launched
+                // on the legacy default stream (stream 0).
+                var rcWStream = api.CuStreamCreate(out var wStream, CuStreamDefault);
                 if (rcWStream != 0 || wStream == IntPtr.Zero)
                 {
                     api.CuvidCtxLockDestroy(vidLock);
@@ -418,6 +426,16 @@ internal sealed unsafe class NvdecGpuMjpegDecoder : IDisposable
                 return false;
             }
 
+            // Ensure the async VRAM copy from the mapped CUVID surface finishes before
+            // cuvidUnmapVideoFrame64 releases the mapping in finally; under heavy GPU
+            // contention unmapping early can let CUVID reclaim/zero the surface mid-copy.
+            var rcSync = _api.CuStreamSynchronize(slot.Stream);
+            if (rcSync != 0)
+            {
+                errorReason = $"cuStreamSynchronize_worker_rc_{rcSync}";
+                return false;
+            }
+
             var rcEv = _api.CuEventRecord(frame.ReadyEvent, slot.Stream);
             if (rcEv != 0)
             {
@@ -450,6 +468,18 @@ internal sealed unsafe class NvdecGpuMjpegDecoder : IDisposable
     /// Must be called strictly from the GPU submit thread after <see cref="AttachCurrentThread"/>.
     /// </summary>
     public IntPtr CopyFrameToD3D11RingTexture(CudaNv12Frame frame, D3D11GpuMjpegDecoder d3dDecoder)
+    {
+        using var lease = CopyFrameToD3D11LeasedTexture(frame, d3dDecoder);
+        return lease.TexturePointer;
+    }
+
+    /// <summary>
+    /// Copies a worker-decoded VRAM NV12 frame into the shared D3D11 interop ByteAddressBuffer
+    /// and dispatches <see cref="D3D11GpuMjpegDecoder.CopyRawNv12BufferToLeasedTexture"/>
+    /// returning an exclusively leased DXGI_FORMAT_NV12 texture slot.
+    /// Must be called strictly from the GPU submit thread after <see cref="AttachCurrentThread"/>.
+    /// </summary>
+    public GpuVideoFrameLease CopyFrameToD3D11LeasedTexture(CudaNv12Frame frame, D3D11GpuMjpegDecoder d3dDecoder)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(frame);
@@ -495,7 +525,7 @@ internal sealed unsafe class NvdecGpuMjpegDecoder : IDisposable
             throw new InvalidOperationException($"cuStreamSynchronize failed (rc={rcSync}).");
         }
 
-        return d3dDecoder.CopyRawNv12BufferToNextRingTexture(
+        return d3dDecoder.CopyRawNv12BufferToLeasedTexture(
             _rawNv12Srv!,
             frame.Width,
             frame.Height,
@@ -513,10 +543,37 @@ internal sealed unsafe class NvdecGpuMjpegDecoder : IDisposable
         {
             // During disposal the disposing thread frees everything inside _framePool.
             _framePool.Add(frame);
+            Interlocked.Increment(ref _pooledFrameCount);
             return;
         }
 
-        _framePool.Add(frame);
+        if (Interlocked.Increment(ref _pooledFrameCount) <= MaxPooledCudaFrames)
+        {
+            _framePool.Add(frame);
+            return;
+        }
+
+        Interlocked.Decrement(ref _pooledFrameCount);
+        var pushed = _api.CuCtxPushCurrent(_cuCtx) == 0;
+        try
+        {
+            if (pushed)
+            {
+                FreeCudaFrame(frame);
+            }
+            else
+            {
+                _framePool.Add(frame);
+                Interlocked.Increment(ref _pooledFrameCount);
+            }
+        }
+        finally
+        {
+            if (pushed)
+            {
+                _api.CuCtxPopCurrent(out _);
+            }
+        }
     }
 
     private CudaNv12Frame? RentCudaFrame(int width, int height, out string? errorReason)
@@ -527,6 +584,7 @@ internal sealed unsafe class NvdecGpuMjpegDecoder : IDisposable
 
         while (_framePool.TryTake(out var cached))
         {
+            Interlocked.Decrement(ref _pooledFrameCount);
             if (cached.ByteSize == byteSize)
             {
                 cached.Width = width;
