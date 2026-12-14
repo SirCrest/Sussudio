@@ -56,7 +56,8 @@ internal readonly record struct MainViewModelSettingsLoadPlan(
     string? PendingMicrophoneDeviceId,
     string? PendingDeviceAudioMode,
     double? PendingAnalogAudioGainPercent,
-    string? SelectedVideoFormat);
+    string? SelectedVideoFormat,
+    bool? MjpegGpuDecode);
 
 internal readonly record struct MainViewModelSettingsSaveInput(
     string? SelectedDeviceId,
@@ -80,7 +81,8 @@ internal readonly record struct MainViewModelSettingsSaveInput(
     double AnalogAudioGainPercent,
     bool FlashbackGpuDecode,
     int FlashbackBufferMinutes,
-    string SelectedVideoFormat);
+    string SelectedVideoFormat,
+    bool MjpegGpuDecode);
 
 /// <summary>
 /// Pure settings projection between persisted settings and MainViewModel load state.
@@ -142,7 +144,8 @@ internal static class MainViewModelSettingsPersistenceProjection
             PendingMicrophoneDeviceId: settings.SelectedMicrophoneDeviceId,
             PendingDeviceAudioMode: settings.SelectedDeviceAudioMode,
             PendingAnalogAudioGainPercent: settings.AnalogAudioGainPercent,
-            SelectedVideoFormat: settings.SelectedVideoFormat);
+            SelectedVideoFormat: settings.SelectedVideoFormat,
+            MjpegGpuDecode: settings.MjpegGpuDecode);
     }
 
     internal static UserSettings BuildSaveSettings(MainViewModelSettingsSaveInput input)
@@ -171,6 +174,7 @@ internal static class MainViewModelSettingsPersistenceProjection
             FlashbackGpuDecode = input.FlashbackGpuDecode,
             FlashbackBufferMinutes = input.FlashbackBufferMinutes,
             SelectedVideoFormat = input.SelectedVideoFormat,
+            MjpegGpuDecode = input.MjpegGpuDecode,
         };
     }
 
@@ -383,7 +387,8 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
                     AnalogAudioGainPercent,
                     FlashbackGpuDecode,
                     FlashbackBufferMinutes,
-                    SelectedVideoFormat));
+                    SelectedVideoFormat,
+                    MjpegGpuDecode));
 
             var serialized = SettingsService.Serialize(settings);
             if (string.Equals(serialized, _lastPersistedSettingsJson, StringComparison.Ordinal))
@@ -464,6 +469,11 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
         if (loadPlan.IsHdrEnabled.HasValue)
         {
             IsHdrEnabled = loadPlan.IsHdrEnabled.Value;
+        }
+
+        if (loadPlan.MjpegGpuDecode.HasValue)
+        {
+            MjpegGpuDecode = loadPlan.MjpegGpuDecode.Value;
         }
     }
 
@@ -724,6 +734,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
             AutoResolvedFrameRate,
             SelectedVideoFormat,
             MjpegDecoderCount,
+            MjpegGpuDecode,
             SelectedFormat,
             IsHdrAvailable,
             IsHdrEnabled,
@@ -810,6 +821,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
             AutoResolvedFrameRate = snapshot.AutoResolvedFrameRate;
             SelectedVideoFormat = snapshot.SelectedVideoFormat;
             MjpegDecoderCount = snapshot.MjpegDecoderCount;
+            MjpegGpuDecode = snapshot.MjpegGpuDecode;
             SelectedFormat = snapshot.SelectedFormat;
             IsAutoFrameRateSelected = snapshot.IsAutoFrameRateSelected;
             SelectedFriendlyFrameRate = snapshot.SelectedFriendlyFrameRate;
@@ -1171,6 +1183,21 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
         {
             Logger.Log($"=== MJPEG decoder count changed to {value} - reinitializing device ===");
             EnqueueUiOperation(() => ReinitializeDeviceAsync("mjpeg decoder count"), "mjpeg decoder count reinitialize");
+        }
+    }
+
+    partial void OnMjpegGpuDecodeChanged(bool value)
+    {
+        SaveSettings();
+
+        if (!_isChangingDevice &&
+            !IsRecording &&
+            IsPreviewing &&
+            IsInitialized &&
+            BuildCaptureSettings().UseMjpegHighFrameRateMode)
+        {
+            Logger.Log($"=== MJPEG decode mode changed to {(value ? "GPU" : "CPU")} - reinitializing device ===");
+            EnqueueUiOperation(() => ReinitializeDeviceAsync("mjpeg decode mode"), "mjpeg decode mode reinitialize");
         }
     }
 
@@ -1985,6 +2012,9 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
     public partial int MjpegDecoderCount { get; set; } = 6;
 
     [ObservableProperty]
+    public partial bool MjpegGpuDecode { get; set; } = true;
+
+    [ObservableProperty]
     public partial double? SelectedFriendlyFrameRate { get; set; }
 
     [ObservableProperty]
@@ -2271,6 +2301,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IAsyncDispos
             IsHdrEnabled = IsHdrEnabled,
             IsTrueHdrPreviewEnabled = IsTrueHdrPreviewEnabled,
             MjpegDecoderCount = MjpegDecoderCount,
+            MjpegGpuDecode = MjpegGpuDecode,
             SelectedRecordingFormat = SelectedRecordingFormat,
             SelectedQuality = SelectedQuality,
             SelectedPreset = SelectedPreset,

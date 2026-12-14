@@ -3885,7 +3885,7 @@ internal static Task MainViewModelRuntimeControllers_UseDependencyCompositionCon
         var build = policyType.GetMethod("Build", BindingFlags.Static | BindingFlags.NonPublic)
             ?? throw new InvalidOperationException("CaptureOptionPresentationPolicy.Build was not found.");
         var constructor = inputType.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-            .Single(ctor => ctor.GetParameters().Length == 12);
+            .Single(ctor => ctor.GetParameters().Length == 15);
 
         object Build(
             string? selectedVideoFormat,
@@ -3899,7 +3899,10 @@ internal static Task MainViewModelRuntimeControllers_UseDependencyCompositionCon
             bool? sourceIsHdr = true,
             bool isHdrEnabled = true,
             bool isCustomBitrateVisible = false,
-            bool audioClipping = false)
+            bool audioClipping = false,
+            bool mjpegGpuDecode = false,
+            uint selectedFormatWidth = 0,
+            uint selectedFormatHeight = 0)
         {
             var input = constructor.Invoke(new object?[]
             {
@@ -3914,7 +3917,10 @@ internal static Task MainViewModelRuntimeControllers_UseDependencyCompositionCon
                 sourceIsHdr,
                 isHdrEnabled,
                 isCustomBitrateVisible,
-                audioClipping
+                audioClipping,
+                mjpegGpuDecode,
+                selectedFormatWidth,
+                selectedFormatHeight
             });
 
             return build.Invoke(null, new[] { input })
@@ -3923,9 +3929,23 @@ internal static Task MainViewModelRuntimeControllers_UseDependencyCompositionCon
 
         var explicitMjpgHighFps = Build("MJPG", null, 90d, null, 60d);
         AssertEqual(true, GetBoolProperty(explicitMjpgHighFps, "ShowDecoderCount"), "explicit MJPG at 90 FPS shows decoder count");
+        AssertEqual(true, GetBoolProperty(explicitMjpgHighFps, "ShowMjpegGpuDecode"), "explicit MJPG at 90 FPS shows GPU/CPU toggle");
+        AssertEqual(true, GetBoolProperty(explicitMjpgHighFps, "EnableMjpegGpuDecodeToggle"), "idle enables MJPEG GPU/CPU toggle");
+
+        var explicitMjpgHighFpsGpu = Build("MJPG", null, 120d, null, 60d, mjpegGpuDecode: true);
+        AssertEqual(true, GetBoolProperty(explicitMjpgHighFpsGpu, "ShowMjpegGpuDecode"), "GPU mode still shows GPU/CPU toggle");
+        AssertEqual(false, GetBoolProperty(explicitMjpgHighFpsGpu, "ShowDecoderCount"), "GPU mode hides CPU decode thread count");
+
+        var autoFourKHfrSdr = Build("Auto", "NV12", null, 120d, 60d, isHdrEnabled: false, mjpegGpuDecode: false, selectedFormatWidth: 3840, selectedFormatHeight: 2160);
+        AssertEqual(true, GetBoolProperty(autoFourKHfrSdr, "ShowMjpegGpuDecode"), "Auto 4K120 SDR shows GPU/CPU toggle");
+        AssertEqual(true, GetBoolProperty(autoFourKHfrSdr, "ShowDecoderCount"), "Auto 4K120 SDR in CPU mode shows decoder count");
+
+        var autoFourKHfrHdr = Build("Auto", "NV12", null, 120d, 60d, isHdrEnabled: true, mjpegGpuDecode: false, selectedFormatWidth: 3840, selectedFormatHeight: 2160);
+        AssertEqual(false, GetBoolProperty(autoFourKHfrHdr, "ShowMjpegGpuDecode"), "Auto 4K120 HDR hides MJPEG toggle");
 
         var explicitMjpgLowFps = Build("MJPG", null, 89.99d, null, 120d);
         AssertEqual(false, GetBoolProperty(explicitMjpgLowFps, "ShowDecoderCount"), "explicit MJPG below 90 FPS hides decoder count");
+        AssertEqual(false, GetBoolProperty(explicitMjpgLowFps, "ShowMjpegGpuDecode"), "explicit MJPG below 90 FPS hides GPU/CPU toggle");
 
         var autoMjpgValueFps = Build("Auto", "MJPG", 0d, 120d, 60d);
         AssertEqual(true, GetBoolProperty(autoMjpgValueFps, "ShowDecoderCount"), "Auto with MJPG device format uses frame-rate option value fallback");
@@ -3945,6 +3965,8 @@ internal static Task MainViewModelRuntimeControllers_UseDependencyCompositionCon
         var recording = Build("Auto", "NV12", null, null, 60d, isRecording: true);
         AssertEqual(false, GetBoolProperty(recording, "EnableHdrToggle"), "recording disables HDR toggle");
         AssertEqual(false, GetBoolProperty(recording, "EnableTrueHdrPreviewToggle"), "recording disables true-HDR preview toggle");
+        AssertEqual(false, GetBoolProperty(recording, "EnableMjpegGpuDecodeToggle"), "recording disables MJPEG GPU/CPU toggle");
+        AssertEqual(false, GetBoolProperty(recording, "EnableDecoderCountComboBox"), "recording disables MJPEG decoder thread combo");
 
         var unavailableHdr = Build("Auto", "NV12", null, null, 60d, isHdrAvailable: false);
         AssertEqual(false, GetBoolProperty(unavailableHdr, "EnableHdrToggle"), "HDR unavailable disables HDR toggle");

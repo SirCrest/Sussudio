@@ -280,10 +280,11 @@ public partial class CaptureService
         string? audioDeviceName,
         double recordingFrameRate,
         string videoInputPixelFormat,
-        bool isMjpegMode)
+        bool isSoftwareMjpegMode)
     {
         var d3dManager = unifiedVideoCapture.D3DManager;
-        var useGpuEncoding = !isMjpegMode && unifiedVideoCapture.IsD3DOutputEnabled;
+        var useGpuEncoding = !isSoftwareMjpegMode && unifiedVideoCapture.IsD3DOutputEnabled;
+        var isFullRangeInput = isSoftwareMjpegMode || unifiedVideoCapture.IsHighFrameRateMjpegMode;
         var recordingWidth = (uint)Math.Max(1, unifiedVideoCapture.Width);
         var recordingHeight = (uint)Math.Max(1, unifiedVideoCapture.Height);
         return await _artifactManager.CreateContextAsync(
@@ -298,7 +299,7 @@ public partial class CaptureService
                 EffectiveWidth = recordingWidth,
                 EffectiveHeight = recordingHeight,
                 VideoInputPixelFormat = videoInputPixelFormat,
-                IsFullRangeInput = isMjpegMode,
+                IsFullRangeInput = isFullRangeInput,
                 GpuHandles = new GpuPipelineHandles(
                     useGpuEncoding ? (d3dManager?.Device.NativePointer ?? IntPtr.Zero) : IntPtr.Zero,
                     useGpuEncoding ? (d3dManager?.ImmediateContext.NativePointer ?? IntPtr.Zero) : IntPtr.Zero)
@@ -323,7 +324,8 @@ public partial class CaptureService
                 EffectiveWidth = _actualWidth ?? settings.Width,
                 EffectiveHeight = _actualHeight ?? settings.Height,
                 VideoInputPixelFormat = _videoPipeline.Capture?.IsP010 == true ? "p010le" : "nv12",
-                IsFullRangeInput = _videoPipeline.Capture?.IsSoftwareMjpegPipelineActive == true,
+                IsFullRangeInput = _videoPipeline.Capture?.IsSoftwareMjpegPipelineActive == true ||
+                    _videoPipeline.Capture?.IsHighFrameRateMjpegMode == true,
                 GpuHandles = GpuPipelineHandles.None,
                 ReserveFinalOutputFile = false
             }).ConfigureAwait(false);
@@ -374,7 +376,7 @@ public partial class CaptureService
                 useMjpegHighFrameRateMode)
             .ConfigureAwait(false);
 
-        var isMjpegMode = unifiedVideoCapture.IsSoftwareMjpegPipelineActive;
+        var isSoftwareMjpegMode = unifiedVideoCapture.IsSoftwareMjpegPipelineActive;
         var recordingFrameRate = unifiedVideoCapture.Fps > 0 ? unifiedVideoCapture.Fps : effectiveFrameRate;
         rollback.RecordingContext = await CreateLibAvRecordingContextAsync(
             settings,
@@ -383,10 +385,10 @@ public partial class CaptureService
             audioDeviceName,
             recordingFrameRate,
             videoInputPixelFormat,
-            isMjpegMode).ConfigureAwait(false);
+            isSoftwareMjpegMode).ConfigureAwait(false);
 
         transitionToken.ThrowIfCancellationRequested();
-        _mfConvertersDisabled = requireP010 || isMjpegMode;
+        _mfConvertersDisabled = requireP010 || isSoftwareMjpegMode || unifiedVideoCapture.IsGpuMjpegPipelineActive;
         Logger.Log(
             "HDR_NEGOTIATION " +
             $"requested_hdr={hdrPipelineRequested} " +
@@ -422,7 +424,7 @@ public partial class CaptureService
         ResetAudioBaselineCounters(activeLibAvSink, settings);
 
         IGpuVideoFrameTryEncoder? gpuEncoder =
-            (!isMjpegMode && activeLibAvSink.GpuEncodingEnabled)
+            (!isSoftwareMjpegMode && activeLibAvSink.GpuEncodingEnabled)
                 ? activeLibAvSink
                 : null;
 
@@ -432,7 +434,7 @@ public partial class CaptureService
         // also covers a recording-only session, whose owned capture starts below.
         // A software recording on the D3D path needs the bytes, so restore the
         // readback for its duration; recording stop re-applies the preview policy.
-        if (unifiedVideoCapture.D3DManager != null)
+        if (unifiedVideoCapture.D3DManager != null && !unifiedVideoCapture.IsGpuMjpegPipelineActive)
         {
             // Remember the preview's policy so a failed start can put it back;
             // an owned capture is disposed on rollback and needs no restore.
@@ -442,6 +444,10 @@ public partial class CaptureService
             }
 
             unifiedVideoCapture.SetSkipCpuReadback(gpuEncoder != null);
+        }
+        else if (unifiedVideoCapture.IsGpuMjpegPipelineActive && gpuEncoder == null)
+        {
+            Logger.Log("GPU_MJPEG_RECORDING_CPU_READBACK_FALLBACK gpu_encoder=null");
         }
 
         activeLibAvSink.MarkRecordingBoundaryStarted();
@@ -534,7 +540,8 @@ public partial class CaptureService
                     RequestedPixelFormat: settings.RequestedPixelFormat,
                     Mode: useMjpegHighFrameRateMode
                         ? SourceNegotiationMode.HighFrameRateMjpegRequested
-                        : SourceNegotiationMode.Standard),
+                        : SourceNegotiationMode.Standard,
+                    PreferGpuMjpegDecode: settings.MjpegGpuDecode),
                 mjpegDecoderCount: settings.MjpegDecoderCount,
                 sharedD3DManager: GetOrCreateSharedD3DManager()).ConfigureAwait(false);
             rollback.OwnedUnifiedVideoCapture.SetPreviewSink(_isVideoPreviewActive ? _videoPipeline.PreviewFrameSink : null);

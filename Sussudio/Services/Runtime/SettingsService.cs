@@ -33,6 +33,7 @@ public class UserSettings
     public bool? FlashbackGpuDecode { get; set; }
     public int? FlashbackBufferMinutes { get; set; }
     public string? SelectedVideoFormat { get; set; }
+    public bool? MjpegGpuDecode { get; set; }
 }
 
 [JsonSerializable(typeof(UserSettings))]

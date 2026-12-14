@@ -295,7 +295,8 @@ public partial class CaptureService
                     RequestedPixelFormat: settings.RequestedPixelFormat,
                     Mode: useMjpegHighFrameRateMode
                         ? SourceNegotiationMode.HighFrameRateMjpegRequested
-                        : SourceNegotiationMode.Standard),
+                        : SourceNegotiationMode.Standard,
+                    PreferGpuMjpegDecode: settings.MjpegGpuDecode),
                 mjpegDecoderCount: settings.MjpegDecoderCount,
                 sharedD3DManager: GetOrCreateSharedD3DManager()).ConfigureAwait(false);
             Logger.LogFatalBreadcrumb($"PREVIEW_START phase=init_done");
@@ -602,7 +603,8 @@ public partial class CaptureService
                capture.Height == (int)settings.Height &&
                Math.Abs(capture.Fps - settings.FrameRate) < 0.01 &&
                capture.IsP010 == hdrRequested &&
-               capture.IsHighFrameRateMjpegMode == settings.UseMjpegHighFrameRateMode;
+               capture.IsHighFrameRateMjpegMode == settings.UseMjpegHighFrameRateMode &&
+               (!settings.UseMjpegHighFrameRateMode || capture.PreferGpuMjpegDecode == settings.MjpegGpuDecode);
     }
 
     private static bool CanReuseFlashbackBackend(CaptureSettings current, CaptureSettings next)
@@ -661,7 +663,8 @@ public partial class CaptureService
             ForceMjpegDecode = source.ForceMjpegDecode,
             FlashbackGpuDecode = source.FlashbackGpuDecode,
             FlashbackBufferMinutes = source.FlashbackBufferMinutes,
-            MjpegDecoderCount = source.MjpegDecoderCount
+            MjpegDecoderCount = source.MjpegDecoderCount,
+            MjpegGpuDecode = source.MjpegGpuDecode
         };
     }
 

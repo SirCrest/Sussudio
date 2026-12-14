@@ -20,10 +20,20 @@ internal static class CaptureOptionPresentationPolicy
     {
         var selectedFrameRate = ResolveSelectedFrameRate(input);
         var showCustomBitrate = input.IsCustomBitrateVisible;
+        var showMjpegDecodeOptions = ShouldShowMjpegDecodeOptions(
+            input.SelectedVideoFormat,
+            input.SelectedFormatPixelFormat,
+            selectedFrameRate,
+            input.SelectedFormatWidth,
+            input.SelectedFormatHeight,
+            input.IsHdrEnabled);
 
         return new CaptureOptionPresentationAffordances(
             InitialDecoderCount: Math.Clamp(input.MjpegDecoderCount, 1, 8),
-            ShowDecoderCount: ShouldShowDecoderCount(input.SelectedVideoFormat, input.SelectedFormatPixelFormat, selectedFrameRate),
+            ShowDecoderCount: showMjpegDecodeOptions && !input.MjpegGpuDecode,
+            ShowMjpegGpuDecode: showMjpegDecodeOptions,
+            EnableMjpegGpuDecodeToggle: !input.IsRecording,
+            EnableDecoderCountComboBox: !input.IsRecording,
             EnableHdrToggle: input.IsHdrAvailable && !input.IsRecording && input.SourceIsHdr != false,
             EnableTrueHdrPreviewToggle: input.IsHdrEnabled && !input.IsRecording,
             ShowCustomBitrate: showCustomBitrate,
@@ -46,15 +56,28 @@ internal static class CaptureOptionPresentationPolicy
         return input.SelectedFrameRateFallback;
     }
 
-    private static bool ShouldShowDecoderCount(string? selectedVideoFormat, string? selectedFormatPixelFormat, double selectedFrameRate)
+    private static bool ShouldShowMjpegDecodeOptions(
+        string? selectedVideoFormat,
+        string? selectedFormatPixelFormat,
+        double selectedFrameRate,
+        uint selectedFormatWidth,
+        uint selectedFormatHeight,
+        bool isHdrEnabled)
     {
-        // Show decoder count when MJPG is explicitly selected, or when Auto resolves
-        // to a device-native MJPG format at high frame rates.
+        // Show MJPEG decode controls when MJPG is explicitly selected at HFR,
+        // when Auto resolves to a device-native MJPG format at HFR, or when
+        // Auto on 4K/100+ fps SDR elevates to the HFR MJPEG capture path.
         var isExplicitMjpg = string.Equals(selectedVideoFormat, "MJPG", StringComparison.OrdinalIgnoreCase);
-        var isAutoWithMjpgDevice = string.Equals(selectedVideoFormat, "Auto", StringComparison.OrdinalIgnoreCase) &&
+        var isAuto = string.Equals(selectedVideoFormat, "Auto", StringComparison.OrdinalIgnoreCase);
+        var isAutoWithMjpgDevice = isAuto &&
                                    string.Equals(selectedFormatPixelFormat, "MJPG", StringComparison.OrdinalIgnoreCase);
+        var isAutoFourKHfr = isAuto &&
+                             !isHdrEnabled &&
+                             selectedFormatWidth >= 3840 &&
+                             selectedFormatHeight >= 2160 &&
+                             selectedFrameRate >= 100;
 
-        return (isExplicitMjpg || isAutoWithMjpgDevice) && selectedFrameRate >= 90;
+        return ((isExplicitMjpg || isAutoWithMjpgDevice) && selectedFrameRate >= 90) || isAutoFourKHfr;
     }
 }
 
@@ -70,11 +93,17 @@ internal readonly record struct CaptureOptionPresentationInput(
     bool? SourceIsHdr,
     bool IsHdrEnabled,
     bool IsCustomBitrateVisible,
-    bool AudioClipping);
+    bool AudioClipping,
+    bool MjpegGpuDecode = false,
+    uint SelectedFormatWidth = 0,
+    uint SelectedFormatHeight = 0);
 
 internal readonly record struct CaptureOptionPresentationAffordances(
     int InitialDecoderCount,
     bool ShowDecoderCount,
+    bool ShowMjpegGpuDecode,
+    bool EnableMjpegGpuDecodeToggle,
+    bool EnableDecoderCountComboBox,
     bool EnableHdrToggle,
     bool EnableTrueHdrPreviewToggle,
     bool ShowCustomBitrate,
@@ -88,6 +117,8 @@ internal sealed class CaptureOptionPresentationControllerContext
     public required ComboBox FrameRateComboBox { get; init; }
     public required FrameworkElement DecoderCountPanel { get; init; }
     public required ComboBox DecoderCountComboBox { get; init; }
+    public FrameworkElement? MjpegGpuDecodePanel { get; init; }
+    public ToggleSwitch? MjpegGpuDecodeToggle { get; init; }
     public required ToggleButton HdrToggle { get; init; }
     public required ToggleButton TrueHdrPreviewToggle { get; init; }
     public required FrameworkElement CustomBitratePanel { get; init; }
@@ -116,6 +147,16 @@ internal sealed class CaptureOptionPresentationController
     {
         var affordances = BuildAffordances();
         _context.DecoderCountPanel.Visibility = ToVisibility(affordances.ShowDecoderCount);
+        _context.DecoderCountComboBox.IsEnabled = affordances.EnableDecoderCountComboBox;
+        if (_context.MjpegGpuDecodePanel != null)
+        {
+            _context.MjpegGpuDecodePanel.Visibility = ToVisibility(affordances.ShowMjpegGpuDecode);
+        }
+
+        if (_context.MjpegGpuDecodeToggle != null)
+        {
+            _context.MjpegGpuDecodeToggle.IsEnabled = affordances.EnableMjpegGpuDecodeToggle;
+        }
     }
 
     public void HandleDecoderCountSelectionChanged()
@@ -159,6 +200,11 @@ internal sealed class CaptureOptionPresentationController
         var affordances = BuildAffordances();
         _context.HdrToggle.IsEnabled = affordances.EnableHdrToggle;
         _context.TrueHdrPreviewToggle.IsEnabled = affordances.EnableTrueHdrPreviewToggle;
+        _context.DecoderCountComboBox.IsEnabled = affordances.EnableDecoderCountComboBox;
+        if (_context.MjpegGpuDecodeToggle != null)
+        {
+            _context.MjpegGpuDecodeToggle.IsEnabled = affordances.EnableMjpegGpuDecodeToggle;
+        }
     }
 
     public void ApplyBitrateVisibility()
@@ -192,7 +238,10 @@ internal sealed class CaptureOptionPresentationController
             SourceIsHdr: _context.ViewModel.SourceIsHdr,
             IsHdrEnabled: _context.ViewModel.IsHdrEnabled,
             IsCustomBitrateVisible: _context.ViewModel.IsCustomBitrateVisible,
-            AudioClipping: _context.ViewModel.AudioClipping);
+            AudioClipping: _context.ViewModel.AudioClipping,
+            MjpegGpuDecode: _context.ViewModel.MjpegGpuDecode,
+            SelectedFormatWidth: _context.ViewModel.SelectedFormat?.Width ?? 0,
+            SelectedFormatHeight: _context.ViewModel.SelectedFormat?.Height ?? 0);
     }
 
     private static Visibility ToVisibility(bool isVisible)
@@ -210,6 +259,7 @@ internal sealed class CaptureOptionBindingControllerContext
     public required ComboBox SplitEncodeComboBox { get; init; }
     public required ComboBox VideoFormatComboBox { get; init; }
     public required ComboBox DecoderCountComboBox { get; init; }
+    public ToggleSwitch? MjpegGpuDecodeToggle { get; init; }
     public required NumberBox CustomBitrateNumberBox { get; init; }
     public required ToggleButton HdrToggle { get; init; }
     public required ToggleButton TrueHdrPreviewToggle { get; init; }
@@ -237,6 +287,7 @@ internal sealed class CaptureOptionBindingController
     private readonly CaptureOptionBindingControllerContext _context;
     private int _videoFormatSyncQueued;
     private bool _syncingVideoFormatSelection;
+    private bool _syncingMjpegGpuDecode;
 
     public CaptureOptionBindingController(CaptureOptionBindingControllerContext context)
     {
@@ -270,6 +321,7 @@ internal sealed class CaptureOptionBindingController
         _context.SplitEncodeComboBox.SelectedItem = _context.ViewModel.SelectedSplitEncodeMode;
         _context.VideoFormatComboBox.SelectedItem = _context.ViewModel.SelectedVideoFormat;
         _context.ApplyInitialDecoderCountSelection();
+        SyncMjpegGpuDecodeToggle();
         _context.CustomBitrateNumberBox.Value = _context.ViewModel.CustomBitrateMbps;
         _context.ApplyBitrateVisibility();
         _context.HdrToggle.IsChecked = _context.ViewModel.IsHdrEnabled;
@@ -343,6 +395,25 @@ internal sealed class CaptureOptionBindingController
             _context.UpdateDecoderCountVisibility();
         };
 
+        if (_context.MjpegGpuDecodeToggle != null)
+        {
+            _context.MjpegGpuDecodeToggle.Toggled += (s, e) =>
+            {
+                if (_syncingMjpegGpuDecode)
+                {
+                    return;
+                }
+
+                var isOn = _context.MjpegGpuDecodeToggle.IsOn;
+                if (_context.ViewModel.MjpegGpuDecode != isOn)
+                {
+                    _context.ViewModel.MjpegGpuDecode = isOn;
+                }
+
+                _context.UpdateDecoderCountVisibility();
+            };
+        }
+
         _context.CustomBitrateNumberBox.ValueChanged += (s, e) =>
         {
             if (!double.IsNaN(_context.CustomBitrateNumberBox.Value))
@@ -400,6 +471,16 @@ internal sealed class CaptureOptionBindingController
 
             case nameof(MainViewModel.SelectedVideoFormat):
                 EnsureVideoFormatSelection();
+                _context.UpdateDecoderCountVisibility();
+                return true;
+
+            case nameof(MainViewModel.MjpegGpuDecode):
+                SyncMjpegGpuDecodeToggle();
+                _context.UpdateDecoderCountVisibility();
+                return true;
+
+            case nameof(MainViewModel.SelectedFormat):
+            case nameof(MainViewModel.SelectedResolution):
                 _context.UpdateDecoderCountVisibility();
                 return true;
 
@@ -491,6 +572,26 @@ internal sealed class CaptureOptionBindingController
         }
 
         _context.ApplyHdrToggleEnabledState();
+        _context.UpdateDecoderCountVisibility();
+    }
+
+    private void SyncMjpegGpuDecodeToggle()
+    {
+        var toggle = _context.MjpegGpuDecodeToggle;
+        if (toggle == null || toggle.IsOn == _context.ViewModel.MjpegGpuDecode)
+        {
+            return;
+        }
+
+        _syncingMjpegGpuDecode = true;
+        try
+        {
+            toggle.IsOn = _context.ViewModel.MjpegGpuDecode;
+        }
+        finally
+        {
+            _syncingMjpegGpuDecode = false;
+        }
     }
 
     public void HandleTrueHdrPreviewEnabledChanged()

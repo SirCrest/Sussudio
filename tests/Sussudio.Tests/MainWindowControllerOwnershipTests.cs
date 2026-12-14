@@ -357,6 +357,7 @@ static partial class Program
             "AudioInputComboBox",
             "MicrophoneComboBox",
             "VideoFormatComboBox",
+            "MjpegGpuDecodeToggle",
             "ResolutionComboBox",
             "FrameRateComboBox",
             "FormatComboBox",
@@ -558,6 +559,41 @@ namespace Sussudio.Tests
             var result = method.Invoke(null, new[] { action, workArea, currentSize });
 
             Assert.Null(result);
+        }
+
+        [Fact]
+        public void WindowStartupPlacementPolicy_LowersMinimumWindowDimensions()
+        {
+            var policyType = SussudioAssembly.Load().GetType("Sussudio.Controllers.WindowStartupPlacementPolicy", throwOnError: true)!;
+            var minWidth = (int)policyType.GetField("MinWindowWidthDip", BindingFlags.Public | BindingFlags.Static)!.GetRawConstantValue()!;
+            var minHeight = (int)policyType.GetField("MinWindowHeightDip", BindingFlags.Public | BindingFlags.Static)!.GetRawConstantValue()!;
+
+            Assert.Equal(640, minWidth);
+            Assert.Equal(400, minHeight);
+        }
+
+        [Theory]
+        [InlineData(0, 0, 3840, 2088, 1950, 1450, 640, 400, 945, 319, 1950, 1450)]
+        [InlineData(0, 0, 2560, 1392, 1950, 1450, 640, 400, 305, 0, 1950, 1392)]
+        [InlineData(0, 0, 1920, 1040, 1950, 1450, 640, 400, 0, 0, 1920, 1040)]
+        [InlineData(-2560, 100, 2560, 1340, 1950, 1450, 960, 600, -2255, 100, 1950, 1340)]
+        [InlineData(1920, 40, 1280, 720, 500, 300, 640, 400, 2240, 200, 640, 400)]
+        public void WindowStartupPlacementPolicy_CentersAndClampsWithinMonitorWorkArea(
+            int workX, int workY, int workW, int workH,
+            int prefW, int prefH, int minW, int minH,
+            int expectedX, int expectedY, int expectedW, int expectedH)
+        {
+            var policyType = SussudioAssembly.Load().GetType("Sussudio.Controllers.WindowStartupPlacementPolicy", throwOnError: true)!;
+            var method = policyType.GetMethod("ResolveInitialBounds", BindingFlags.Public | BindingFlags.Static)!;
+            var parameterTypes = method.GetParameters();
+            var workArea = CreateStruct(parameterTypes[0].ParameterType, workX, workY, workW, workH);
+            var preferredSize = CreateStruct(parameterTypes[1].ParameterType, prefW, prefH);
+            var minPhysicalSize = CreateStruct(parameterTypes[2].ParameterType, minW, minH);
+
+            var bounds = method.Invoke(null, new[] { workArea, preferredSize, minPhysicalSize });
+
+            Assert.NotNull(bounds);
+            AssertRect(bounds!, expectedX, expectedY, expectedW, expectedH);
         }
 
         private static object CreateStruct(Type type, params int[] args)

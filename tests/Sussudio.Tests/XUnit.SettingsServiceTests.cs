@@ -22,7 +22,8 @@ public sealed class SettingsServiceTests
             ("IsAudioEnabled", false),
             ("SelectedDeviceAudioMode", "Analog"),
             ("FlashbackBufferMinutes", 7),
-            ("SelectedVideoFormat", "3840x2160 P010"));
+            ("SelectedVideoFormat", "3840x2160 P010"),
+            ("MjpegGpuDecode", false));
 
         Assert.True(Save(settings, path, out var failure), failure);
         Assert.Empty(failure);
@@ -45,6 +46,7 @@ public sealed class SettingsServiceTests
         AssertPreference(loaded, "SelectedDeviceAudioMode", "Analog");
         AssertPreference(loaded, "FlashbackBufferMinutes", 7);
         AssertPreference(loaded, "SelectedVideoFormat", "3840x2160 P010");
+        AssertPreference(loaded, "MjpegGpuDecode", false);
     }
 
     [Fact]
@@ -101,6 +103,7 @@ public sealed class SettingsServiceTests
         AssertPreference(loaded, "IsHdrEnabled", null);
         AssertPreference(loaded, "FlashbackBufferMinutes", null);
         AssertPreference(loaded, "SelectedVideoFormat", null);
+        AssertPreference(loaded, "MjpegGpuDecode", null);
     }
 
     [Fact]

@@ -21,7 +21,7 @@ namespace Sussudio.Services.Flashback;
 /// as normal recording, writes rolling MPEG-TS segments, and exposes a recording
 /// compatible sink contract when the user saves a retroactive clip.
 /// </summary>
-internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEncoder, IRawVideoFrameLeaseTryEncoder, IGpuVideoFrameTryEncoder
+internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEncoder, IRawVideoFrameLeaseTryEncoder, IGpuVideoFrameTryEncoder, IGpuVideoFrameLeaseTryEncoder
 {
     private const int DefaultVideoQueueCapacity = 180;
     private const int HighResolutionCpuVideoQueueCapacity = 128;
@@ -1268,24 +1268,40 @@ internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEn
     }
 
     public bool TryEnqueueGpuVideoFrame(IntPtr d3d11Texture2D, int subresourceIndex, long arrivalTick = -1)
+        => TryEnqueueGpuVideoFrameCore(d3d11Texture2D, subresourceIndex, lease: null, arrivalTick);
+
+    public bool TryEnqueueGpuVideoFrame(GpuVideoFrameLease frame, long arrivalTick = -1)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        return TryEnqueueGpuVideoFrameCore(frame.TexturePointer, frame.SubresourceIndex, frame, arrivalTick);
+    }
+
+    private bool TryEnqueueGpuVideoFrameCore(IntPtr d3d11Texture2D, int subresourceIndex, GpuVideoFrameLease? lease, long arrivalTick)
     {
         var queue = _gpuQueue;
         var rejectReason = GetGpuInputRejectReason(queue, d3d11Texture2D);
         if (rejectReason != null)
         {
+            ReleaseGpuLeaseBestEffort(lease);
             TrackGpuQueueRejected(rejectReason);
             return false;
         }
 
         if (subresourceIndex < 0)
         {
+            ReleaseGpuLeaseBestEffort(lease);
             TrackGpuQueueRejected("invalid_subresource");
             Logger.Log($"FLASHBACK_SINK_GPU_FRAME_INVALID_SUBRESOURCE subresource={subresourceIndex}");
             return false;
         }
 
         Marshal.AddRef(d3d11Texture2D);
-        var packet = new GpuFramePacket(d3d11Texture2D, subresourceIndex) { EnqueueQpc = Stopwatch.GetTimestamp(), ArrivalTick = arrivalTick };
+        var packet = new GpuFramePacket(d3d11Texture2D, subresourceIndex)
+        {
+            EnqueueQpc = Stopwatch.GetTimestamp(),
+            ArrivalTick = arrivalTick,
+            Lease = lease
+        };
         var enqueueResult = TryEnqueueGpuPacket(queue!, packet);
         if (enqueueResult != VideoEnqueueResult.Overloaded)
         {
@@ -1513,7 +1529,7 @@ internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEn
             var rejectReason = GetVideoEnqueueRejectReason(isGpu: true);
             if (rejectReason != null)
             {
-                ReleaseGpuTextureBestEffort(packet.Texture);
+                ReleaseGpuPacketBestEffort(packet);
                 TrackGpuQueueRejected(rejectReason);
                 return VideoEnqueueResult.Rejected;
             }
@@ -1528,12 +1544,12 @@ internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEn
             rejectReason = GetVideoEnqueueRejectReason(isGpu: true);
             if (rejectReason != null)
             {
-                ReleaseGpuTextureBestEffort(packet.Texture);
+                ReleaseGpuPacketBestEffort(packet);
                 TrackGpuQueueRejected(rejectReason);
                 return VideoEnqueueResult.Rejected;
             }
 
-            ReleaseGpuTextureBestEffort(packet.Texture);
+            ReleaseGpuPacketBestEffort(packet);
             TrackGpuQueueRejected("queue_full");
             return VideoEnqueueResult.Overloaded;
         }
@@ -1670,6 +1686,8 @@ internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEn
         public long EnqueueQpc { get; init; }
 
         public long ArrivalTick { get; init; }
+
+        public GpuVideoFrameLease? Lease { get; init; }
     }
     private sealed class RecordingBoundaryFence
     {
@@ -1776,6 +1794,29 @@ internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEn
         }
     }
 
+    private static void ReleaseGpuPacketBestEffort(GpuFramePacket packet)
+    {
+        ReleaseGpuTextureBestEffort(packet.Texture);
+        ReleaseGpuLeaseBestEffort(packet.Lease);
+    }
+
+    private static void ReleaseGpuLeaseBestEffort(GpuVideoFrameLease? lease)
+    {
+        if (lease == null)
+        {
+            return;
+        }
+
+        try
+        {
+            lease.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"FLASHBACK_SINK_RELEASE_GPU_LEASE_WARN type={ex.GetType().Name} msg={ex.Message}");
+        }
+    }
+
     private static void ReleaseGpuTextureBestEffort(IntPtr texture)
     {
         if (texture == IntPtr.Zero)
@@ -1872,7 +1913,7 @@ internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEn
 
         while (queue.Reader.TryRead(out var packet))
         {
-            ReleaseGpuTextureBestEffort(packet.Texture);
+            ReleaseGpuPacketBestEffort(packet);
         }
 
         Interlocked.Exchange(ref queueDepth, 0);
@@ -2188,7 +2229,7 @@ internal sealed class FlashbackEncoderSink : IRecordingSink, IRawVideoFrameTryEn
             }
             finally
             {
-                ReleaseGpuTextureBestEffort(packet.Texture);
+                ReleaseGpuPacketBestEffort(packet);
             }
 
             drainedAny = true;

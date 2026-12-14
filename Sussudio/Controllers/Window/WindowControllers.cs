@@ -313,12 +313,36 @@ internal static class WindowSnapRegionLayoutPolicy
     }
 }
 
+internal static class WindowStartupPlacementPolicy
+{
+    public const int MinWindowWidthDip = 640;
+    public const int MinWindowHeightDip = 400;
+    public const int PreferredInitialWidth = 1950;
+    public const int PreferredInitialHeight = 1450;
+
+    public static RectInt32 ResolveInitialBounds(
+        RectInt32 workArea,
+        SizeInt32 preferredSize,
+        SizeInt32 minPhysicalSize)
+    {
+        var maxWidth = Math.Max(1, workArea.Width);
+        var maxHeight = Math.Max(1, workArea.Height);
+        var minWidth = Math.Clamp(minPhysicalSize.Width, 1, maxWidth);
+        var minHeight = Math.Clamp(minPhysicalSize.Height, 1, maxHeight);
+
+        var width = Math.Clamp(preferredSize.Width, minWidth, maxWidth);
+        var height = Math.Clamp(preferredSize.Height, minHeight, maxHeight);
+
+        var x = workArea.X + (workArea.Width - width) / 2;
+        var y = workArea.Y + (workArea.Height - height) / 2;
+        return new RectInt32(x, y, width, height);
+    }
+}
+
 internal readonly record struct NativeWindowBootstrapResult(IntPtr Hwnd, AppWindow AppWindow);
 
 internal sealed class NativeWindowBootstrapController
 {
-    private const int MinWindowWidth = 1500;
-    private const int MinWindowHeight = 900;
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     private const int DWMWA_CLOAK = 13;
 
@@ -339,10 +363,13 @@ internal sealed class NativeWindowBootstrapController
         SetDarkMode(hwnd, enabled: true);
 
         // Enforce minimum window size via WM_GETMINMAXINFO.
-        _minSizeHandle = MinSizeWindowSubclass.Install(hwnd, MinWindowWidth, MinWindowHeight);
+        _minSizeHandle = MinSizeWindowSubclass.Install(
+            hwnd,
+            WindowStartupPlacementPolicy.MinWindowWidthDip,
+            WindowStartupPlacementPolicy.MinWindowHeightDip);
 
-        var appWindow = AppWindow.GetFromWindowId(
-            Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd));
+        var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+        var appWindow = AppWindow.GetFromWindowId(windowId);
 
         if (appWindow.Presenter is OverlappedPresenter presenter)
         {
@@ -352,8 +379,30 @@ internal sealed class NativeWindowBootstrapController
             presenter.Restore();
         }
 
-        // Accommodates a 1920x1080 preview, controls, spacing, and titlebar.
-        appWindow.Resize(new Windows.Graphics.SizeInt32(1950, 1450));
+        // Accommodates a 1920x1080 preview, controls, spacing, and titlebar while
+        // clamping to the active monitor work area and opening centered on screen.
+        var preferredSize = new SizeInt32(
+            WindowStartupPlacementPolicy.PreferredInitialWidth,
+            WindowStartupPlacementPolicy.PreferredInitialHeight);
+        var dpi = GetDpiForWindow(hwnd);
+        var dpiScale = dpi > 0 ? dpi / 96.0 : 1.0;
+        var minPhysicalSize = new SizeInt32(
+            (int)Math.Ceiling(WindowStartupPlacementPolicy.MinWindowWidthDip * dpiScale),
+            (int)Math.Ceiling(WindowStartupPlacementPolicy.MinWindowHeightDip * dpiScale));
+
+        if (DisplayArea.GetFromWindowId(windowId, DisplayAreaFallback.Primary) is { } displayArea)
+        {
+            var initialBounds = WindowStartupPlacementPolicy.ResolveInitialBounds(
+                displayArea.WorkArea,
+                preferredSize,
+                minPhysicalSize);
+            appWindow.MoveAndResize(initialBounds);
+        }
+        else
+        {
+            appWindow.Resize(preferredSize);
+        }
+
         appWindow.SetIcon("Assets\\AppIcon.ico");
 
         window.ExtendsContentIntoTitleBar = true;
@@ -424,6 +473,9 @@ internal sealed class NativeWindowBootstrapController
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
 }
 
 internal readonly record struct WindowCloseLifecycleSnapshot(

@@ -586,7 +586,8 @@ internal static class CaptureSettingsProjectionBuilder
             PreviewMode = input.IsTrueHdrPreviewEnabled ? PreviewMode.TrueHdr : PreviewMode.GpuFast,
             OutputPath = input.OutputPath,
             AudioEnabled = input.IsAudioEnabled,
-            MjpegDecoderCount = Math.Clamp(input.MjpegDecoderCount, 1, 8)
+            MjpegDecoderCount = Math.Clamp(input.MjpegDecoderCount, 1, 8),
+            MjpegGpuDecode = input.MjpegGpuDecode
         };
 
         settings.UseCustomAudioInput = input.IsCustomAudioInputEnabled;
@@ -754,6 +755,7 @@ internal sealed class CaptureSettingsProjectionInput
     public bool IsHdrEnabled { get; init; }
     public bool IsTrueHdrPreviewEnabled { get; init; }
     public int MjpegDecoderCount { get; init; }
+    public bool MjpegGpuDecode { get; init; } = true;
     public string? SelectedRecordingFormat { get; init; }
     public string? SelectedQuality { get; init; }
     public string? SelectedPreset { get; init; }
