@@ -24,35 +24,7 @@ It started as a side project and grew into a dedicated capture app. It is still 
 
 ## Requirements
 
-- Windows 10 or 11 (x64).
-- An NVIDIA GPU for recording (encoding is currently NVENC-only, with no software fallback yet).
 - Primary hardware target: **Elgato 4K X**. Other UVC capture cards may work, with broader device support planned for the future.
-
-## Building from source
-
-Install the .NET 8 SDK and Visual Studio (or Build Tools) with Windows desktop and Windows App SDK support.
-
-```powershell
-dotnet build Sussudio.slnx -p:Platform=x64
-```
-
-Run the test suite:
-
-```powershell
-dotnet test tests\Sussudio.Tests\Sussudio.Tests.csproj
-```
-
-For full pre-release verification, run `tools\reliability-gates.ps1`. It builds the full x64 solution and shared-contract tools, runs the xUnit test suite (requiring nonzero executed tests), runs the offline assembly/freshness check separately, and verifies the working diff.
-
-The desktop app lives in `Sussudio/`, automation tools and operational helpers in `tools/`, repository analysis and measurement scripts in `scripts/`, and tests in `tests/`. See [release-process.md](docs/release-process.md) for the release guide. Local debug logs are written to `temp/logs/Sussudio_Debug.log`.
-
-## Releases
-
-Official builds ship as a signed, self-contained Windows x64 prerelease ZIP containing the app, `ssctl`, the MCP server, and `AutomationClient`. First-party binaries are Authenticode-signed and Microsoft-timestamped via Azure Artifact Signing; bundled third-party FFmpeg DLLs are verified against the tracked hash manifest and keep their original signatures.
-
-Official archives are built only from a clean commit with an exact `v<SemVer-prerelease>` tag (any `0.y.z` before 1.0), and every ZIP is published alongside a SHA-256 checksum. See [`docs/release-process.md`](docs/release-process.md) for the full release workflow.
-
-MSIX packaging and the Stream Deck plugin are on the future roadmap and are not included in the current ZIP.
 
 ## License
 
