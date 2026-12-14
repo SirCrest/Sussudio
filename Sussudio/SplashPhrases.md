@@ -30,7 +30,6 @@ Formatting rules:
 - Massaging metadata
 - Running around the ring buffer
 - Flashing back, wait where am I?
-- Asking Claude Code to make no mistakes
 - Buffing the chrome
 - Whispering to the GPU
 - Asking the capture card

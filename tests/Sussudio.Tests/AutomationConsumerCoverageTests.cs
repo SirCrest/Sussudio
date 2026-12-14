@@ -12,8 +12,8 @@ namespace Sussudio.Tests;
 /// A new <see cref="AutomationCommandKind"/> must be handled by the app dispatcher and
 /// projected by both external consumers (ssctl and the MCP server). The pipe protocol has no
 /// compile-time seam between those three projects, so completeness is checked by requiring each
-/// consumer to name the typed command. AutomationClient and send-automation-command.ps1 resolve
-/// any catalog command by name and need no per-command wiring.
+/// consumer to name the typed command. AutomationClient resolves any catalog command
+/// by name and needs no per-command wiring.
 /// </summary>
 public sealed class AutomationConsumerCoverageTests
 {

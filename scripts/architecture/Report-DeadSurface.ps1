@@ -42,7 +42,7 @@ $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path -LiteralPath $Root).Path
 
 $productionRoots = @("Sussudio", "Sussudio.Automation.Contracts", "tools")
-$excludePattern = '\\(obj|bin|artifacts|node_modules)\\|\.desloppify\\|\\\.claude\\worktrees\\'
+$excludePattern = '\\(obj|bin|artifacts|node_modules|\.worktrees)\\'
 $corpusExtensions = @('.cs', '.ps1', '.md', '.json', '.yml', '.yaml', '.xaml')
 
 function Get-FilteredFiles {
@@ -61,8 +61,8 @@ function Get-FilteredFiles {
         $childDirectories = @(Get-ChildItem -LiteralPath $directory -Directory)
         foreach ($child in $childDirectories) {
             $relative = $child.FullName.Substring($Root.Length).TrimStart('\\')
-            if ($relative -match '(?i)(?:^|\\)(?:obj|bin|artifacts|node_modules|\.desloppify)(?:\\|$)' -or
-                $relative -match '(?i)(?:^|\\)\.claude\\worktrees(?:\\|$)') {
+            if ($relative -match '(?i)(?:^|\\)(?:obj|bin|artifacts|node_modules|\.worktrees)(?:\\|$)' -or
+                $relative -match '(?i)(?:^|\\)\.[^\\]+\\worktrees(?:\\|$)') {
                 continue
             }
             $pending.Push($child.FullName)

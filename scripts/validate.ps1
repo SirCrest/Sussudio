@@ -3,8 +3,8 @@
 Runs the Sussudio validation sequence and writes a machine-readable result.
 
 .DESCRIPTION
-Run from the repository root. This is the single validation entry point for
-agents: it builds the solution, runs the xUnit suite, performs the
+Run from the repository root. This is the single validation entry point:
+it builds the solution, runs the xUnit suite, performs the
 assembly-load smoke check, and checks the working tree for whitespace
 damage, then writes artifacts/validation.json describing exactly what ran,
 what passed, and what the run does NOT prove.
@@ -16,14 +16,12 @@ The smoke step loads the built app assembly. It executes zero tests and must
 never be read as regression coverage, so it is reported as its own step kind
 rather than folded into the test totals.
 
-Use -Restore only outside a confined agent sandbox. NuGet writes to the
-global package cache, which a workspace-scoped sandbox denies silently.
+Use -Restore only when NuGet has write access to the global package cache.
 
 A running copy of the app or of McpServer locks the binaries those projects
 copy into their own output directories, which fails the build with MSB3027
 rather than anything wrong in the source. Pass -ClearToolLocks to stop known
-lockers first; the JSON records what was stopped. The Codex desktop app
-relaunches McpServer whenever it opens, so this recurs.
+lockers first; the JSON records what was stopped.
 #>
 
 param(
@@ -272,7 +270,7 @@ else {
 $steps += Invoke-Step -Name "whitespace" -Kind "diff" -Command @(
     "git", "diff", "--check")
 
-# Repository-policy lints. Each replaces prose that used to ask agents to remember the rule:
+# Repository-policy lints:
 #   dead-surface    every unused symbol is deleted or annotated with a `dead-surface:` comment
 #   text-hygiene    UTF-8 and BOM integrity, PowerShell parse errors, dangling doc links and paths
 $steps += Invoke-Step -Name "dead-surface" -Kind "lint" -Command @(
@@ -335,8 +333,8 @@ if ($outputDir -and -not (Test-Path -LiteralPath $outputDir)) {
 
 $result | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $outputPath -Encoding utf8
 
-# Console summary. Failures print their captured output so an agent does not
-# have to re-run a step to see the error.
+# Console summary. Failures print their captured output directly so errors
+# are visible without re-running the step.
 foreach ($step in $steps) {
     $marker = if ($step.succeeded) { "PASS" } else { "FAIL" }
     Write-Host ("[{0}] {1} ({2} ms)" -f $marker, $step.name, $step.durationMs)
@@ -360,7 +358,7 @@ Write-Host ("not covered by this run: {0}" -f ($notCovered -join "; "))
 if ($result.environmentLockDetected) {
     Write-Host ""
     Write-Host "A build output was locked by a running tool, which is an environment problem and not a source problem."
-    Write-Host "Re-run with -ClearToolLocks to stop it first, or close the Codex desktop app, which relaunches McpServer."
+    Write-Host "Re-run with -ClearToolLocks to stop it first, or close any MCP host that relaunches McpServer."
 }
 
 if (-not $result.succeeded) { exit 1 }

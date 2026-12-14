@@ -182,9 +182,7 @@ public static class RuntimePaths
         {
             var full = current.FullName;
             if (Directory.Exists(Path.Combine(full, ".git")) ||
-                File.Exists(Path.Combine(full, ".git")) ||
-                Directory.Exists(Path.Combine(full, ".claude")) ||
-                File.Exists(Path.Combine(full, "AGENTS.md")))
+                File.Exists(Path.Combine(full, ".git")))
             {
                 repoRoot = full;
                 return true;

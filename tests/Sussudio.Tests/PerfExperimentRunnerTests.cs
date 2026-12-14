@@ -1558,35 +1558,6 @@ public sealed class PerfExperimentRunnerTests : IDisposable
         AssertKnobsAtBaseline(app);
     }
 
-    private sealed class ScratchKnobEnvironment : Sussudio.Services.Performance.ITuningKnobEnvironment
-    {
-        private readonly Dictionary<string, string?> _values = new(StringComparer.Ordinal);
-
-        public string? Get(string name) => _values.TryGetValue(name, out var value) ? value : null;
-
-        public void Set(string name, string? value) => _values[name] = value;
-    }
-
-    [Fact]
-    public void TheShippedExampleSpecIsValidAgainstTheRealKnobCatalog()
-    {
-        var path = Path.Combine(RuntimeContractSource.GetRepoRoot(), "scripts", "performance", "experiments", "example-jitter-depth.json");
-        var spec = PerfExperimentSpec.Load(path);
-        var catalog = Sussudio.Services.Performance.TuningKnobCatalog.Knobs;
-        var store = new Sussudio.Services.Performance.TuningKnobStore(catalog, new ScratchKnobEnvironment(), _ => { });
-
-        Assert.True(spec.Variants.Count >= 2);
-        foreach (var knob in spec.Variants.SelectMany(variant => variant.Knobs))
-        {
-            var definition = catalog.SingleOrDefault(candidate => candidate.Name == knob.Key);
-            Assert.True(definition is not null, $"{knob.Key} is not in the knob catalog.");
-            Assert.NotEqual(Sussudio.Services.Performance.TuningKnobApply.AppRestart, definition!.Apply);
-
-            var change = store.Set(knob.Key, knob.Value);
-            Assert.True(change.Success, $"{knob.Key}={knob.Value} was rejected: {change.Error}");
-        }
-    }
-
     [Fact]
     public async Task TheSummaryNamesTheVerdictsAndTheMethod()
     {

@@ -12,11 +12,11 @@ dotnet build tools/AutomationClient/AutomationClient.csproj -c Debug
 ## Usage
 
 ```powershell
-.\tools\AutomationClient\bin\Debug\net8.0\AutomationClient.exe --command GetSnapshot --token codex-local --pretty
-.\tools\AutomationClient\bin\Debug\net8.0\AutomationClient.exe --command SetPreviewEnabled --token codex-local --payload '{"enabled":true}'
-.\tools\AutomationClient\bin\Debug\net8.0\AutomationClient.exe --command SetFrameRate --token codex-local --payload-kv frameRate=60
-.\tools\AutomationClient\bin\Debug\net8.0\AutomationClient.exe --command SetVideoFormat --token codex-local --payload-kv videoFormat=MJPG
-.\tools\AutomationClient\bin\Debug\net8.0\AutomationClient.exe --command GetLogTail --token codex-local --payload-kv maxEntries=50 --payload-kv exclude=NATIVEXU_AT --pretty
+.\tools\AutomationClient\bin\Debug\net8.0\AutomationClient.exe --command GetSnapshot --token <token> --pretty
+.\tools\AutomationClient\bin\Debug\net8.0\AutomationClient.exe --command SetPreviewEnabled --token <token> --payload '{"enabled":true}'
+.\tools\AutomationClient\bin\Debug\net8.0\AutomationClient.exe --command SetFrameRate --token <token> --payload-kv frameRate=60
+.\tools\AutomationClient\bin\Debug\net8.0\AutomationClient.exe --command SetVideoFormat --token <token> --payload-kv videoFormat=MJPG
+.\tools\AutomationClient\bin\Debug\net8.0\AutomationClient.exe --command GetLogTail --token <token> --payload-kv maxEntries=50 --payload-kv exclude=NATIVEXU_AT --pretty
 ```
 
 ## Notes
