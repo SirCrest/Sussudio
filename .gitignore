@@ -1,0 +1,65 @@
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Build results
+**/bin/
+**/obj/
+[Dd]ebug/
+[Rr]elease/
+!tools/release/
+!tools/release/*.ps1
+x64/
+x86/
+ARM64/
+
+# NuGet
+packages/
+*.nupkg
+project.lock.json
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# IDE
+.idea/
+*.swp
+*~
+
+# Project specific
+*.log
+*.pcap
+
+# App packages (generated build artifacts)
+AppPackages/
+
+# Root-level staged app builds for local testing convenience
+builds/
+latest-build/
+/Sussudio.exe
+
+# Generated validation, test, and release artifacts
+artifacts/
+results/
+
+# Local temp tooling/dotnet cache folders
+.tmp*
+.dotnet/
+.dotnet-cli/
+.dotnet-cli-home/
+.dotnet_cli/
+.dotnet_cli_home/
+.tmp_dotnet_home/
+
+# Repo-local temp folder (keep folder, ignore contents)
+temp/*
+!temp/.gitkeep
+
+# Third-party native binaries (tracked via manifest.json, not committed)
+Sussudio/ffmpeg/*.dll
+tools/PresentMon/*.exe
